@@ -185,7 +185,7 @@ function waitForForeground(signal?: AbortSignal): Promise<void> {
 }
 
 async function request<T>(url: string, options?: RequestInit, background = false): Promise<T> {
-  const protectedPath = /^\/api\/(actions(?:\/|$)|automation(?:\/|$)|jobs(?:\/|$))/.test(url);
+  const protectedPath = url.startsWith('/api/');
   const authStore = protectedPath ? (await import('@/stores/automationStore')).useAutomationAuth : null;
   const auth = authStore?.getState();
   if (protectedPath) options = { ...options, credentials: 'same-origin', headers: {

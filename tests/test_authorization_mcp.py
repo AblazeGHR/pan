@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import provision
 """Real stdio -> existing private IPC -> ASGI object routes, with no user credential in MCP."""
 import asyncio
 import copy
@@ -127,7 +128,7 @@ async def test_real_stdio_grants_no_user_bearer_and_four_object_operations(tmp_p
 async def test_user_management_ignores_grants_forged_http_rejected_system_definitions_immutable(tmp_path,monkeypatch):
     h=await harness(tmp_path,monkeypatch)
     try:
-        token=h.svc.auth.login(h.svc.auth.key());headers={'Authorization':'Bearer '+token}
+        token=h.svc.auth.login(provision(h.svc.auth));headers={'Authorization':'Bearer '+token}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(h.app),base_url='http://owned') as client:
             for forged in ({}, {'X-Pan-Agent':'true'}, {'X-Pan-Caller':h.session.id}, {'X-Pan-Plugin-IPC':h.bridge.address}):
                 r=await client.post('/api/actions/actions',headers=forged,json={'item':action()})
@@ -220,7 +221,7 @@ async def test_job_reads_do_not_emit_mutations_and_writes_have_complete_gui_proj
     try:
         job=h.rt.create(config(),True)
         emitted.clear()
-        headers={'Authorization':'Bearer '+h.svc.auth.login(h.svc.auth.key())}
+        headers={'Authorization':'Bearer '+h.svc.auth.login(provision(h.svc.auth))}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(h.app),base_url='http://owned') as client:
             assert (await client.get('/api/jobs/action-jobs/'+job['jobId']+'/runs',headers=headers)).status_code==200
             assert not emitted

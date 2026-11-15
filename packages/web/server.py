@@ -282,6 +282,7 @@ async def lifespan(app: FastAPI):
     # Init CharacterManager with manifest
     global _character_manager
     config = load_config()
+    app.state.global_auth_origins = config.get('global_auth', {}).get('origins', [])
     plugin_paths = config.get("plugin_manifests", DEFAULT_PLUGIN_MANIFESTS)
     _character_manager = CharacterManager(str(DATA_DIR))
     try:
@@ -324,6 +325,8 @@ async def lifespan(app: FastAPI):
                     app.state.automation = automation
                     from packages.automation.authorization import bind_objects
                     bind_objects(plugin_runtime, app)
+                    from packages.web.machine_ipc import bind as bind_core_ipc
+                    bind_core_ipc(plugin_runtime, app, sess.get)
                     try:
                         await automation.start()
                         from packages.interactions.runtime import bind as bind_interactions
@@ -15374,3 +15377,8 @@ def api_put_login_startup(data: dict = Body(...)):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (OSError, UnicodeError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+# Registered last to surround all HTTP/WS routes and mounted/dynamic apps.
+from packages.web.global_auth import GlobalAuthMiddleware
+app.add_middleware(GlobalAuthMiddleware, server=app)

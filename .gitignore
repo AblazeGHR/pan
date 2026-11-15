@@ -149,3 +149,8 @@ packages/web/test-results/
 /audit/cc-switch-panel-cache-20261019/tmp/
 /audit/cc-switch-non-manual-gate-20261025/vite-cache/
 /audit/cc-switch-non-manual-gate-20261025/tmp/
+
+# Owned authentication fixtures contain test credentials and runtime state.
+
+# Owned auth acceptance logs, transient credentials and browser profiles stay local.
+/artifacts/global-auth/

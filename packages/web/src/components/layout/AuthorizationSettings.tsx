@@ -69,7 +69,7 @@ export function AuthorizationSettings() {
   return <div className="space-y-4">
     <section className="rounded border border-border-default p-3 text-xs space-y-2">
       <h3 className="font-semibold text-text-primary">Local Authorization</h3>
-      <p className="text-text-secondary">The local user key is stored in the profile as <code>automation/user.key</code>. Sessions are restored by an HttpOnly cookie and all sessions are revoked after a password change.</p>
+      <p className="text-text-secondary">The administrator password is stored as a salted verifier in this profile. Sessions are restored by an HttpOnly cookie and all sessions are revoked after a password change.</p>
       <p role="status" className="text-text-secondary">Login status: {token ? 'Logged in' : 'Logged out'} · key configured: {status?.configured ? 'Yes' : token ? 'Unknown' : 'Log in to check'}</p>
       {token && <Button disabled={busy} onClick={() => void automationLogout().catch(() => setError('Server logout could not be confirmed.'))}>Log out</Button>}
       {!token && <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); void login(); }}><Field label="Current local password"><input className={inputClass} type="password" autoComplete="current-password" value={key} onChange={(event) => setKey(event.target.value)} required /></Field><Button type="submit" disabled={busy}>Log in</Button></form>}

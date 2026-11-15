@@ -271,7 +271,11 @@ class Service:
         set_observer(observe_issue)
         if self.stopping:
             return
-        await self.engine.io(self.auth.key)
+        # An unconfigured instance serves only the login shell until explicit
+        # local provisioning. Starting background infrastructure never creates
+        # or reveals an administrator password.
+        if self.auth.path.exists():
+            await self.engine.io(self.auth.key)
         await self.engine.io(self.events.initialize)
         if self.stopping:
             return

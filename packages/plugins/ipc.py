@@ -41,16 +41,24 @@ class Bridge:
         self.stopping = threading.Event()
         self.slots = threading.BoundedSemaphore(32)
         unique = uuid.uuid4().hex
+        self.endpoint = None
         if os.name == "nt":
             self.address = rf"\\.\pipe\pan-plugins-{os.getpid()}-{unique}"
         else:
-            # Keep the socket pathname short, while staying in the owning worktree.
-            path = Path(directory) / "plugin-ipc"
-            path.mkdir(parents=True, exist_ok=True)
-            self.address = str(path / f"{unique[:12]}.sock")
-        self.listener = Listener(self.address, family=_family(), authkey=None)
-        self.thread = threading.Thread(target=self._accept, name="pan-plugin-ipc", daemon=True)
-        self.thread.start()
+            # The newly trusted Core IPC must have a same-user POSIX boundary.
+            from packages.core.platform.plugin_ipc import UnixEndpoint
+            self.endpoint = UnixEndpoint()
+            self.address = self.endpoint.address
+        try:
+            self.listener = Listener(self.address, family=_family(), authkey=None)
+            self.thread = threading.Thread(target=self._accept, name="pan-plugin-ipc", daemon=True)
+            self.thread.start()
+        except BaseException:
+            if hasattr(self, 'listener'):
+                self.listener.close()
+            if self.endpoint is not None:
+                self.endpoint.close()
+            raise
 
     def _accept(self):
         while not self.stopping.is_set():
@@ -99,13 +107,34 @@ class Bridge:
             self.listener.close()
             self.thread.join(3)
         await asyncio.to_thread(wake)
-        await self.runtime.close()
+        if self.thread.is_alive():
+            raise RuntimeError('Plugin IPC accept thread cleanup unconfirmed')
+        try:
+            await self.runtime.close()
+        finally:
+            if self.endpoint is not None:
+                self.endpoint.close()
 
 
 @asynccontextmanager
 async def plugin_lifespan(get_manifest, get_session, directory, on_native_change=None):
     runtime = Runtime(get_manifest, get_session, on_native_change, data_root=directory)
     bridge = Bridge(runtime, directory)
+    try:
+        # Locator only, not an HTTP credential. The existing OS-local pipe/socket
+        # remains the provenance boundary; CLI operations have their own scope.
+        locator = Path(directory) / 'core-ipc.json'
+        locator.parent.mkdir(parents=True, exist_ok=True)
+        temporary = locator.with_name(locator.name + '.' + uuid.uuid4().hex + '.tmp')
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump({'address': bridge.address, 'pid': os.getpid()}, stream)
+        os.replace(temporary, locator)
+    except BaseException:
+        if 'temporary' in locals():
+            temporary.unlink(missing_ok=True)
+        await bridge.close()
+        raise
     previous = os.environ.get(ENV)
     os.environ[ENV] = bridge.address
     runtime.start()
@@ -117,3 +146,8 @@ async def plugin_lifespan(get_manifest, get_session, directory, on_native_change
         else:
             os.environ[ENV] = previous
         await bridge.close()
+        try:
+            if json.loads(locator.read_text(encoding='utf-8')).get('address') == bridge.address:
+                locator.unlink()
+        except FileNotFoundError:
+            pass

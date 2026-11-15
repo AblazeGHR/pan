@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import provision
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -11,12 +12,12 @@ from packages.automation.service import Service
 
 def test_password_change_revokes_bearers_and_preserves_old_on_conflict(tmp_path):
     auth = UserAuth(tmp_path)
-    old = auth.key()
+    old = provision(auth)
     token = auth.login(old)
     revision = auth.authorization_status()['revision']
     with pytest.raises(RuntimeError):
         auth.change_password(old, 'NewPassword!234567', 'NewPassword!234567', 'stale')
-    assert auth.path.read_text() == old
+    assert auth._verify_password(old, auth.path.read_text())
     auth.change_password(old, 'NewPassword!234567', 'NewPassword!234567', revision)
     assert not auth.authorized('Bearer ' + token)
     with pytest.raises(PermissionError):
@@ -26,7 +27,7 @@ def test_password_change_revokes_bearers_and_preserves_old_on_conflict(tmp_path)
 
 def test_password_change_concurrent_cas_has_one_winner(tmp_path):
     auth = UserAuth(tmp_path)
-    old = auth.key()
+    old = provision(auth)
     revision = auth.authorization_status()['revision']
     def attempt(value):
         try:
@@ -41,12 +42,12 @@ def test_password_change_concurrent_cas_has_one_winner(tmp_path):
 
 def test_password_change_storage_failure_rolls_back(tmp_path, monkeypatch):
     auth = UserAuth(tmp_path)
-    old = auth.key()
+    old = provision(auth)
     revision = auth.authorization_status()['revision']
     monkeypatch.setattr('packages.automation.auth.os.replace', lambda *_: (_ for _ in ()).throw(OSError('denied')))
     with pytest.raises(OSError, match='storage failed'):
         auth.change_password(old, 'NewPassword!234567', 'NewPassword!234567', revision)
-    assert auth.path.read_text() == old
+    assert auth._verify_password(old, auth.path.read_text())
     assert not list(tmp_path.glob('user.key.tmp-*'))
 
 
@@ -62,7 +63,7 @@ def async_test(fn):
 async def test_authorization_http_requires_bearer_and_distinguishes_errors(tmp_path):
     svc = Service(tmp_path, type('Worker', (), {'workers': {}})(), None)
     app = FastAPI(); app.state.automation = svc; install(type('Server', (), {'app': app})())
-    old = svc.auth.key(); token = svc.auth.login(old)
+    old = provision(svc.auth); token = svc.auth.login(old)
     headers = {'Authorization': 'Bearer ' + token}
     async with AsyncClient(transport=ASGITransport(app), base_url='http://test') as client:
         assert (await client.get('/api/automation/authorization')).status_code == 401
