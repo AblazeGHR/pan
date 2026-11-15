@@ -24,6 +24,22 @@ def test_settings_override_survives_cold_restart(runtime):
     assert synced["behavior"]["autoLockIllegalQueue"] is False
 
 
+def test_terminal_behavior_error_type_policy_survives_reload(runtime):
+    initial = runtime.request("GET", "/api/settings/ui")
+    assert initial["terminalBehavior"] == {"autoReportByErrorType": {}}
+    saved = runtime.request("PUT", "/api/settings/ui", json={
+        "terminalBehavior": {"autoReportByErrorType": {"provider_rate_limited": False}},
+    })
+    assert saved["terminalBehavior"]["autoReportByErrorType"] == {"provider_rate_limited": False}
+    runtime.stop(); runtime.start()
+    reloaded = runtime.request("GET", "/api/settings/ui")
+    assert reloaded["terminalBehavior"]["autoReportByErrorType"] == {"provider_rate_limited": False}
+    unknown = runtime.request("PUT", "/api/settings/ui", json={
+        "terminalBehavior": {"autoReportByErrorType": {"unknown": True}},
+    })
+    assert unknown["terminalBehavior"]["autoReportByErrorType"]["unknown"] is True
+
+
 def test_disabled_policy_does_not_lock_preincident_queue(runtime):
     runtime.request("PUT", "/api/settings/ui", json={"behavior": {"autoLockIllegalQueue": False}})
     target = _create(runtime, "real-fifo-behavior-disabled")
