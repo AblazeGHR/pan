@@ -11414,6 +11414,8 @@ async def api_get_settings_ui():
     from packages.core import auto_report
     ui = dict(load_config().get("ui") or {})
     ui["autoReport"] = auto_report.normalize(ui.get("autoReport"))
+    from packages.core import terminal_behavior
+    ui["terminalBehavior"] = terminal_behavior.normalize(ui.get("terminalBehavior"))
     from packages.core.source_notifications import normalize_error_exclusions
     ui['errorNotificationExclusions'] = normalize_error_exclusions(ui.get('errorNotificationExclusions'))
     return ui
@@ -11510,6 +11512,12 @@ async def api_put_settings_ui(data: dict, request: Request = None):
     if "autoReport" in data:
         try:
             data = {**data, "autoReport": auto_report.normalize(data["autoReport"], strict=True)}
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+    if "terminalBehavior" in data:
+        from packages.core import terminal_behavior
+        try:
+            data = {**data, "terminalBehavior": terminal_behavior.normalize(data["terminalBehavior"], strict=True)}
         except ValueError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
     if 'errorNotificationExclusions' in data:
