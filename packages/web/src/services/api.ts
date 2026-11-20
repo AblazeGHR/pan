@@ -2365,6 +2365,19 @@ export async function deleteFs(sessionId: string, path: string): Promise<ApiFsGe
   return data;
 }
 
+// ── Runtime issue classification schema ──
+
+/** Read-only classification vocabulary shared with runtime issue reporting. */
+export interface RuntimeIssueSchema {
+  version: number;
+  eventType: string;
+  classification: string[];
+}
+
+export async function fetchRuntimeIssueSchema(): Promise<RuntimeIssueSchema> {
+  return request<RuntimeIssueSchema>(`${BASE}/diagnostics/runtime-issues/schema`);
+}
+
 // ── App settings (config.json ui) ──
 
 export interface PluginMessageSource {
