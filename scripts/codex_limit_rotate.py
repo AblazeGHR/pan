@@ -5,6 +5,8 @@ Supply explicit ``--api``, ``--ledger`` and ``--bridge-data``. Default mode
 only observes; ``--execute`` enables durable records and effects. An existing
 user Bearer may be supplied in the PAN_ROTATION_BEARER environment variable;
 never put credentials in command arguments. Run periodically with one ledger.
+The continuation uses the Session Wake message and is queued after restart
+acceptance. Pan gives the accepted restart priority over queue dispatch.
 """
 from __future__ import annotations
 
@@ -85,9 +87,16 @@ class Pan:
     def restart_state(self, sid):
         return self.get(f"/api/sessions/{quote(sid, safe='')}/worker/delayed-restart").get("delayedRestart")
 
-    def send(self, sid, key):
-        return self.request("POST", "/api/send", {"sessionId": sid, "text": "继续原任务",
-                            "source": "automation", "force": False, "clientMessageId": key})
+    def enqueue_continuation(self, sid, key):
+        response = self.request("POST", "/api/sessions/wake", {
+            "sessionIds": [sid], "source": "automation", "clientMessageId": key,
+        })
+        results = response.get("results")
+        if (response.get("ok") is not True or not isinstance(results, list)
+                or len(results) != 1 or not isinstance(results[0], dict)
+                or results[0].get("sessionId") != sid):
+            raise Uncertain("continuation receipt unconfirmed")
+        return results[0]
 
     def events(self, cursor):
         return self.get(f"/api/automation/events?after={cursor}&limit={PAGE}")
@@ -322,22 +331,16 @@ def observe(api, ledger):
                 else:
                     candidate = {"trigger": issue, "terminalKey": terminal_key,
                         "targetSessionId": detail["id"], "historyEpoch": last.get("historyEpoch"),
-                        "historyRevision": last.get("historyRevision"),
-                        "queueRevision": detail.get("queueRevision")}
+                        "historyRevision": last.get("historyRevision")}
                     active = next((b for b in reversed(state["batches"])
                                    if b["status"] in {"observed_only", "waiting_reset", "restarting"}), None)
                     if active is None:
                         state["batches"].append({"targets": [candidate], "workers": inventory,
                                                  "status": "observed_only"})
                     else:
-                        for sid, worker in inventory.items():
-                            previous = active["workers"].get(sid)
-                            if previous and active["status"] != "restarting" and (previous["workerId"], previous["generation"]) != (worker["workerId"], worker["generation"]):
-                                active["status"] = "identity_conflict"
-                            elif active["status"] != "restarting":
-                                active["workers"].setdefault(sid, worker)
-                        owned = active["workers"].get(detail["id"])
-                        if owned and (owned["workerId"], owned["generation"]) == (c["workerId"], c["generation"]):
+                        if active["status"] != "restarting":
+                            active["workers"].update(inventory)
+                        if detail["id"] in active["workers"]:
                             active["targets"].append(candidate)
                         else:
                             outcome = "stale"
@@ -374,54 +377,19 @@ def inspect_quota(ledger, bridge, now=time.time):
     return decision
 
 
-def _receipt_matches(receipt, sid, worker):
-    return (isinstance(receipt, dict) and receipt.get("sessionId") == sid
-            and receipt.get("workerId") == worker["workerId"]
-            and receipt.get("generation") == worker["generation"]
-            and receipt.get("action") == "restart" and type(receipt.get("revision")) is int)
-
-
-def _progress_receipt(old, new, sid, worker, known):
-    if not _receipt_matches(new, sid, worker) or not _receipt_matches(old, sid, worker):
-        return False
-    if new["revision"] < old["revision"]:
-        return False
-    if new["revision"] == old["revision"]:
-        return new == old
-    # Revisions are process-global. A missing intervening revision could be a
-    # failed old intent followed by another intent for the very same Worker.
-    # Only revisions already observed for other receipts can fill such gaps.
-    if new["revision"] - old["revision"] > MAX_PENDING:
-        return False
-    owner = [sid, worker["workerId"], worker["generation"]]
-    if any(str(rev) not in known or known[str(rev)] == owner
-           for rev in range(old["revision"] + 1, new["revision"])):
-        return False
-    transitions = {"pending": {"restarting", "failed", "cancelled"},
-                   "restarting": {"completed", "failed", "cancelled"}}
-    return new.get("status") in transitions.get(old.get("status"), set())
-
-
-def _continuation_safe(detail, target, live, receipt):
+def _continuation_safe(detail, target):
     last = detail.get("lastResult")
     return (detail.get("id") == target["targetSessionId"] and detail.get("adapter") == "codex"
             and isinstance(last, dict) and last.get("terminalKey") == target["terminalKey"]
             and detail.get("historyEpoch") == target["historyEpoch"]
             and detail.get("historyRevision") == target["historyRevision"]
-            and type(target.get("queueRevision")) is int
-            and detail.get("queueRevision") == target["queueRevision"]
-            and detail.get("queuePendingCount") == 0 and detail.get("queuePaused") is False
-            and detail.get("illegalOffline") is False and detail.get("activeTaskId") is None
-            and live is not None and live.get("status") == "idle"
-            and live.get("workerId") == receipt.get("replacementWorkerId")
-            and live.get("generation") == receipt.get("replacementGeneration"))
+            and detail.get("queuePaused") is False and detail.get("illegalOffline") is False)
 
 
 def reconcile(api, bridge, ledger, now=time.time):
     """Advance each persisted effect once; uncertain dispatches are not replayed."""
     if not ledger.execute:
         return
-    known = ledger.data.setdefault("restartRevisions", {})
     for batch in ledger.data["batches"]:
         status = batch["status"]
         if status == "switching":
@@ -483,17 +451,18 @@ def reconcile(api, bridge, ledger, now=time.time):
         for sid, worker in batch["workers"].items():
             record = worker.setdefault("restart", {"status": "ready"})
             if record["status"] == "ready":
+                live = api.inventory().get(sid)
+                if not live:
+                    record["status"] = "skipped_changed"
+                    ledger.save()
+                    continue
+                worker.update(live)
                 duplicate = any(other is not batch and any(
                     item.get("workerId") == worker["workerId"] and item.get("generation") == worker["generation"]
                     and item.get("restart", {}).get("status") not in {None, "ready", "skipped_changed"}
                     for item in other.get("workers", {}).values()) for other in ledger.data["batches"])
                 if duplicate:
                     record["status"] = "unknown_duplicate"
-                    ledger.save()
-                    continue
-                live = api.inventory().get(sid)
-                if not live or (live["workerId"], live["generation"]) != (worker["workerId"], worker["generation"]):
-                    record["status"] = "skipped_changed"
                     ledger.save()
                     continue
                 prior = api.restart_state(sid)
@@ -522,45 +491,22 @@ def reconcile(api, bridge, ledger, now=time.time):
                     ledger.save()
                     continue
                 receipt = result.get("delayedRestart")
-                if not _receipt_matches(receipt, sid, worker) or receipt.get("status") not in {"pending", "restarting", "completed"}:
+                if (not isinstance(receipt, dict) or receipt.get("sessionId") != sid
+                        or receipt.get("action") != "restart"
+                        or not isinstance(receipt.get("workerId"), str) or not receipt["workerId"]
+                        or type(receipt.get("generation")) is not int
+                        or type(receipt.get("revision")) is not int
+                        or receipt.get("status") not in {"pending", "restarting", "completed"}):
                     record["status"] = "unknown"
                 else:
-                    record.update(status="accepted", acceptedReceipt=receipt, receipt=receipt)
-                    revision = str(receipt["revision"])
-                    owner = [sid, worker["workerId"], worker["generation"]]
-                    if revision in known and known[revision] != owner:
-                        record["status"] = "unknown"
-                    else:
-                        known[revision] = owner
+                    # Pan captures the current Worker when it accepts the Session request.
+                    worker.update(workerId=receipt["workerId"], generation=receipt["generation"])
+                    record.update(status="accepted", acceptedReceipt=receipt)
                 ledger.save()
             if record["status"] == "dispatching":
                 # The response was lost before the original receipt was stored.
                 record["observedReceipt"] = api.restart_state(sid)
                 record["status"] = "unknown"
-                ledger.save()
-            if record["status"] == "accepted":
-                receipt = api.restart_state(sid)
-                old = record["receipt"]
-                if not _progress_receipt(old, receipt, sid, worker, known):
-                    record["status"] = "unknown"
-                else:
-                    revision = str(receipt["revision"])
-                    owner = [sid, worker["workerId"], worker["generation"]]
-                    if revision in known and known[revision] != owner:
-                        record["status"] = "unknown"
-                        ledger.save()
-                        continue
-                    known[revision] = owner
-                    record["receipt"] = receipt
-                    if receipt.get("status") == "completed":
-                        if (not isinstance(receipt.get("replacementWorkerId"), str)
-                                or type(receipt.get("replacementGeneration")) is not int
-                                or receipt["replacementGeneration"] <= worker["generation"]):
-                            record["status"] = "unknown"
-                        else:
-                            record["status"] = "completed"
-                    elif receipt.get("status") in {"failed", "cancelled"}:
-                        record["status"] = receipt["status"]
                 ledger.save()
         for target in batch["targets"]:
             if target.get("continuation") is not None:
@@ -568,25 +514,18 @@ def reconcile(api, bridge, ledger, now=time.time):
             sid = target["targetSessionId"]
             worker = batch["workers"].get(sid, {})
             restart = worker.get("restart", {})
-            if restart.get("status") != "completed":
+            if restart.get("status") not in {"accepted", "completed"}:
                 continue
-            receipt = restart["receipt"]
-            if api.restart_state(sid) != receipt:
-                restart["status"] = "unknown"
-                target["continuation"] = {"status": "unknown_receipt"}
-                ledger.save()
-                continue
-            live = api.inventory().get(sid)
             detail = api.session(sid)
-            if not _continuation_safe(detail, target, live, receipt):
-                target["continuation"] = {"status": "skipped_changed_or_busy"}
+            if not _continuation_safe(detail, target):
+                target["continuation"] = {"status": "skipped_changed_or_blocked"}
                 ledger.save()
                 continue
             key = "codex-limit:" + hashlib.sha256((sid + "\0" + target["terminalKey"]).encode()).hexdigest()
             target["continuation"] = {"status": "dispatching", "clientMessageId": key}
             ledger.save()
             try:
-                result = api.send(sid, key)
+                result = api.enqueue_continuation(sid, key)
             except AuthDenied:
                 target["continuation"]["status"] = "unknown"
                 ledger.save()
@@ -595,7 +534,7 @@ def reconcile(api, bridge, ledger, now=time.time):
                 target["continuation"]["status"] = "unknown"
                 ledger.save()
                 continue
-            target["continuation"]["status"] = "queued" if result.get("status") == "queued" and not result.get("error") else "unknown"
+            target["continuation"]["status"] = "queued" if result.get("status") == "queued" and isinstance(result.get("queueItemId"), str) and bool(result["queueItemId"]) else "unknown"
             if target["continuation"]["status"] == "queued":
                 target["continuation"]["queueItemId"] = result.get("queueItemId")
             ledger.save()
@@ -604,7 +543,7 @@ def reconcile(api, bridge, ledger, now=time.time):
             if (target.get("continuation") or {}).get("status") == "dispatching":
                 target["continuation"]["status"] = "unknown"
                 ledger.save()
-        if all(w.get("restart", {}).get("status") not in {"ready", "accepted", "dispatching"}
+        if all(w.get("restart", {}).get("status") not in {"ready", "dispatching"}
                for w in batch["workers"].values()):
             batch["status"] = "settled"
             ledger.save()

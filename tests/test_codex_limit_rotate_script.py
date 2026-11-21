@@ -48,16 +48,22 @@ def service():
             pass
 
         def do_POST(self):
+            # Drain the request body before returning rejection, so Windows
+            # does not reset the socket before the client receives the status.
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
             if not self.authorized():
                 return
             if state["reject_posts"] is not None:
                 self.send_error(state["reject_posts"])
                 return
             parsed = urlsplit(self.path)
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
             state["posts"].append((parsed.path, body))
-            if parsed.path == "/api/send":
-                value = {"status": "queued", "queueItemId": "fixture-q"}
+            if parsed.path == "/api/sessions/wake":
+                sid, = body["sessionIds"]
+                assert sid in state["receipts"]
+                value = {"ok": True, "results": [
+                    {"status": "queued", "sessionId": sid, "queueItemId": "fixture-q-" + sid},
+                ]}
             elif parsed.path.endswith("/worker/delayed-restart"):
                 assert parse_qs(parsed.query).get("existing_worker_only") == ["true"]
                 sid = parsed.path.split("/")[3]
@@ -191,9 +197,10 @@ def test_concurrent_limit_targets_remain_in_same_batch(service, tmp_path):
     rotate.inspect_quota(ledger, bridge, now=lambda: bridge.at)
     run_reconcile(api, bridge, ledger)
     assert bridge.switches == [("a", "b")]
-    assert [p for p, _ in state["posts"]] == ["/api/sessions/s1/worker/delayed-restart", "/api/sessions/s2/worker/delayed-restart"]
+    assert [p for p, _ in state["posts"][:2]] == ["/api/sessions/s1/worker/delayed-restart", "/api/sessions/s2/worker/delayed-restart"]
+    assert [body["sessionIds"] for p, body in state["posts"][2:] if p == "/api/sessions/wake"] == [["s1"], ["s2"]]
     run_reconcile(api, bridge, ledger)
-    assert len(state["posts"]) == 2 and len(bridge.switches) == 1
+    assert len(state["posts"]) == 4 and len(bridge.switches) == 1
 
 
 def test_real_runtime_issue_mapping_can_be_correlated():
@@ -368,25 +375,7 @@ def begin_recovery(api, state, path, bridge):
     return ledger
 
 
-def complete_restart(state, sid, status="idle"):
-    receipt = state["receipts"][sid]
-    state["revision"] += 1
-    receipt.update(status="completed", revision=state["revision"],
-                   replacementWorkerId="new-" + sid,
-                   replacementGeneration=receipt["generation"] + 1)
-    worker = next(w for w in state["workers"] if w["sessionId"] == sid)
-    worker.update(workerId=receipt["replacementWorkerId"], generation=receipt["replacementGeneration"], status=status)
-    if sid in state["details"]:
-        state["details"][sid].update(workerId=worker["workerId"], workerStatus=status)
-
-
-def mark_restarting(api, state, ledger, bridge, sid):
-    state["revision"] += 1
-    state["receipts"][sid].update(status="restarting", revision=state["revision"])
-    run_reconcile(api, bridge, ledger)
-
-
-def test_http_recovery_switch_then_restart_and_targeted_send(service, tmp_path):
+def test_http_recovery_switch_then_restart_and_enqueue_once(service, tmp_path):
     api, state = service
     secret = secrets.token_urlsafe(24)
     state["auth"] = secret
@@ -395,58 +384,44 @@ def test_http_recovery_switch_then_restart_and_targeted_send(service, tmp_path):
     path = tmp_path / "ledger.json"
     ledger = begin_recovery(api, state, path, bridge)
     assert bridge.switches == [("a", "b")]
-    assert [p[0] for p in state["posts"]] == ["/api/sessions/s1/worker/delayed-restart", "/api/sessions/s2/worker/delayed-restart"]
-    assert all(item["restart"]["status"] == "accepted" for item in ledger.data["batches"][0]["workers"].values())
-    mark_restarting(api, state, ledger, bridge, "s1")
-    mark_restarting(api, state, ledger, bridge, "s2")
-    # Recreate the script process from the durable ledger.
-    recovered = rotate.Ledger(path, True)
-    complete_restart(state, "s1")
-    run_reconcile(api, bridge, recovered)
-    complete_restart(state, "s2")
-    run_reconcile(api, bridge, recovered)
-    sends = [body for path, body in state["posts"] if path == "/api/send"]
-    assert len(sends) == 1 and sends[0]["sessionId"] == "s1" and sends[0]["force"] is False
-    assert sends[0]["clientMessageId"].startswith("codex-limit:")
-    assert recovered.data["batches"][0]["targets"][0]["continuation"]["status"] == "queued"
+    assert [p for p, _ in state["posts"]] == [
+        "/api/sessions/s1/worker/delayed-restart",
+        "/api/sessions/s2/worker/delayed-restart",
+        "/api/sessions/wake",
+    ]
+    assert all(r["status"] == "pending" for r in state["receipts"].values())
+    wake = state["posts"][-1][1]
+    assert wake["sessionIds"] == ["s1"] and wake["source"] == "automation"
+    assert wake["clientMessageId"].startswith("codex-limit:")
+    target, = ledger.data["batches"][0]["targets"]
+    assert target["continuation"]["status"] == "queued"
     assert secret not in path.read_text(encoding="utf-8")
     run_reconcile(api, bridge, rotate.Ledger(path, True))
     assert len(state["posts"]) == 3 and bridge.switches == [("a", "b")]
 
 
-@pytest.mark.parametrize("change", ["running", "history", "queue"])
-def test_continuation_skips_running_or_new_input(service, tmp_path, change):
+@pytest.mark.parametrize("change,value", [
+    ("historyRevision", 8), ("illegalOffline", True), ("queuePaused", True),
+])
+def test_continuation_skips_changed_or_blocked_session(service, tmp_path, change, value):
     api, state = service
     bridge = RecoveryBridge(10, 10)
-    ledger = begin_recovery(api, state, tmp_path / "ledger.json", bridge)
+
+    class ChangeAfterRestart:
+        def __getattr__(self, name):
+            return getattr(api, name)
+
+        def restart(self, sid):
+            response = api.restart(sid)
+            if sid == "s1":
+                state["details"][sid][change] = value
+            return response
+
+    ledger = begin_recovery(ChangeAfterRestart(), state, tmp_path / "ledger.json", bridge)
     assert not bridge.switches
-    mark_restarting(api, state, ledger, bridge, "s1")
-    mark_restarting(api, state, ledger, bridge, "s2")
-    complete_restart(state, "s1", "running" if change == "running" else "idle")
-    if change == "history":
-        state["details"]["s1"]["historyRevision"] += 1
-    if change == "queue":
-        state["details"]["s1"]["queueRevision"] += 1
-    run_reconcile(api, bridge, ledger)
-    complete_restart(state, "s2")
-    run_reconcile(api, bridge, ledger)
-    assert not any(path == "/api/send" for path, _ in state["posts"])
-    assert ledger.data["batches"][0]["targets"][0]["continuation"]["status"] == "skipped_changed_or_busy"
-
-
-def test_overwritten_receipt_is_unknown_and_never_replayed(service, tmp_path):
-    api, state = service
-    bridge = RecoveryBridge(10, 10)
-    path = tmp_path / "ledger.json"
-    ledger = begin_recovery(api, state, path, bridge)
-    # A second pending intent at a later revision is not the accepted receipt.
-    state["revision"] += 1
-    state["receipts"]["s1"]["revision"] = state["revision"]
-    run_reconcile(api, bridge, rotate.Ledger(path, True))
-    saved = rotate.Ledger(path, True)
-    assert saved.data["batches"][0]["workers"]["s1"]["restart"]["status"] == "unknown"
-    run_reconcile(api, bridge, saved)
-    assert len(state["posts"]) == 2
+    assert not any(path == "/api/sessions/wake" for path, _ in state["posts"])
+    target, = ledger.data["batches"][0]["targets"]
+    assert target["continuation"]["status"] == "skipped_changed_or_blocked"
 
 
 def test_all_exhausted_waits_then_refreshes_before_restarts(service, tmp_path):
@@ -463,7 +438,7 @@ def test_all_exhausted_waits_then_refreshes_before_restarts(service, tmp_path):
     bridge.usage["a"] = 5
     rotate.inspect_quota(ledger, bridge, now=lambda: 1500)
     run_reconcile(api, bridge, ledger)
-    assert len(state["posts"]) == 2 and not bridge.switches
+    assert len(state["posts"]) == 3 and not bridge.switches
 
 
 def test_restart_response_loss_queries_receipt_without_replay(service, tmp_path):
@@ -491,26 +466,21 @@ def test_send_response_loss_is_never_replayed(service, tmp_path):
     api, state = service
     bridge = RecoveryBridge(10, 10)
     path = tmp_path / "ledger.json"
-    ledger = begin_recovery(api, state, path, bridge)
-    mark_restarting(api, state, ledger, bridge, "s1")
-    mark_restarting(api, state, ledger, bridge, "s2")
-    complete_restart(state, "s1")
-
     class LoseSend:
         def __getattr__(self, name):
             return getattr(api, name)
 
-        def send(self, sid, key):
-            api.send(sid, key)
+        def enqueue_continuation(self, sid, key):
+            api.enqueue_continuation(sid, key)
             raise OSError("synthetic response loss")
 
-    run_reconcile(LoseSend(), bridge, ledger)
+    ledger = begin_recovery(LoseSend(), state, path, bridge)
     assert ledger.data["batches"][0]["targets"][0]["continuation"]["status"] == "unknown"
     run_reconcile(api, bridge, rotate.Ledger(path, True))
-    assert len([p for p, _ in state["posts"] if p == "/api/send"]) == 1
+    assert len([p for p, _ in state["posts"] if p == "/api/sessions/wake"]) == 1
 
 
-def test_worker_replaced_between_check_and_restart_is_unknown(service, tmp_path):
+def test_restart_accepts_current_worker_for_same_session(service, tmp_path):
     api, state = service
     bridge = RecoveryBridge(10, 10)
 
@@ -524,27 +494,10 @@ def test_worker_replaced_between_check_and_restart_is_unknown(service, tmp_path)
             return api.restart(sid)
 
     ledger = begin_recovery(RaceRestart(), state, tmp_path / "ledger.json", bridge)
-    assert ledger.data["batches"][0]["workers"]["s1"]["restart"]["status"] == "unknown"
-    assert not any(path == "/api/send" for path, _ in state["posts"])
-
-
-def test_missing_restart_revision_is_unknown():
-    worker = {"workerId": "w", "generation": 1}
-    old = {"sessionId": "s", "workerId": "w", "generation": 1,
-           "action": "restart", "status": "pending", "revision": 4}
-    later = {**old, "status": "restarting", "revision": 7}
-    # Missing revisions could include failure and a later intent for the same generation.
-    assert not rotate._progress_receipt(old, later, "s", worker, {"5": ["other", "x", 1]})
-
-
-def test_provider_changed_before_pending_restarts_stops_effects(service, tmp_path):
-    api, state = service
-    bridge = RecoveryBridge(10, 10)
-    ledger = begin_recovery(api, state, tmp_path / "ledger.json", bridge)
-    bridge.current = "b"
-    run_reconcile(api, bridge, ledger)
-    assert ledger.data["batches"][0]["status"] == "unknown"
-    assert len(state["posts"]) == 2
+    batch, = ledger.data["batches"]
+    receipt = batch["workers"]["s1"]["restart"]["acceptedReceipt"]
+    assert receipt["workerId"] == "unexpected" and receipt["generation"] == 2
+    assert batch["targets"][0]["continuation"]["status"] == "queued"
 
 
 def test_expired_quota_decision_does_not_dispatch(service, tmp_path):
