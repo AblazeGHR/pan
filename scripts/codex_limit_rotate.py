@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Observe structured Codex quota failures with a durable cursor.
+"""Monitor Codex quota failures and optionally recover existing Workers.
 
-This partial candidate observes only. Supply explicit ``--api``, ``--ledger``
-and ``--bridge-data``. ``--execute`` persists observations; it does not enable
-provider switching or Worker effects. Run periodically with the same ledger.
+Supply explicit ``--api``, ``--ledger`` and ``--bridge-data``. Default mode
+only observes; ``--execute`` enables durable records and effects. An existing
+user Bearer may be supplied in the PAN_ROTATION_BEARER environment variable;
+never put credentials in command arguments. Run periodically with one ledger.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -17,7 +19,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, HTTPRedirectHandler, build_opener
+from urllib.error import HTTPError
 
 
 PAGE = 100
@@ -30,6 +33,15 @@ class Uncertain(RuntimeError):
     """The available facts do not justify an automatic action."""
 
 
+class AuthDenied(Uncertain):
+    pass
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _object(value, label):
     if not isinstance(value, dict):
         raise Uncertain(f"{label}: expected object")
@@ -37,16 +49,45 @@ def _object(value, label):
 
 
 class Pan:
-    def __init__(self, base):
+    def __init__(self, base, bearer=None):
         parsed = urlsplit(base)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment):
             raise ValueError("--api must be an HTTP URL")
+        if bearer is not None and (not bearer or "\r" in bearer or "\n" in bearer):
+            raise ValueError("invalid Bearer configuration")
         self.base = base.rstrip("/")
+        self._bearer = bearer
+
+    def request(self, method, path, body=None):
+        headers = {"Accept": "application/json"}
+        if self._bearer:
+            headers["Authorization"] = "Bearer " + self._bearer
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        request = Request(self.base + path, data=data, headers=headers, method=method)
+        try:
+            with build_opener(_NoRedirect()).open(request, timeout=10) as response:
+                return _object(json.load(response), path)
+        except HTTPError as exc:
+            if exc.code in (401, 403):
+                raise AuthDenied(f"Pan authorization denied ({exc.code})") from None
+            raise Uncertain(f"Pan HTTP error ({exc.code})") from None
 
     def get(self, path):
-        request = Request(self.base + path, headers={"Accept": "application/json"})
-        with urlopen(request, timeout=10) as response:
-            return _object(json.load(response), path)
+        return self.request("GET", path)
+
+    def restart(self, sid):
+        return self.request("POST", f"/api/sessions/{quote(sid, safe='')}/worker/delayed-restart?existing_worker_only=true", {})
+
+    def restart_state(self, sid):
+        return self.get(f"/api/sessions/{quote(sid, safe='')}/worker/delayed-restart").get("delayedRestart")
+
+    def send(self, sid, key):
+        return self.request("POST", "/api/send", {"sessionId": sid, "text": "继续原任务",
+                            "source": "automation", "force": False, "clientMessageId": key})
 
     def events(self, cursor):
         return self.get(f"/api/automation/events?after={cursor}&limit={PAGE}")
@@ -281,20 +322,25 @@ def observe(api, ledger):
                 else:
                     candidate = {"trigger": issue, "terminalKey": terminal_key,
                         "targetSessionId": detail["id"], "historyEpoch": last.get("historyEpoch"),
-                        "historyRevision": last.get("historyRevision")}
+                        "historyRevision": last.get("historyRevision"),
+                        "queueRevision": detail.get("queueRevision")}
                     active = next((b for b in reversed(state["batches"])
-                                   if b["status"] in {"observed_only", "waiting_reset"}), None)
+                                   if b["status"] in {"observed_only", "waiting_reset", "restarting"}), None)
                     if active is None:
                         state["batches"].append({"targets": [candidate], "workers": inventory,
                                                  "status": "observed_only"})
                     else:
                         for sid, worker in inventory.items():
                             previous = active["workers"].get(sid)
-                            if previous and (previous["workerId"], previous["generation"]) != (worker["workerId"], worker["generation"]):
+                            if previous and active["status"] != "restarting" and (previous["workerId"], previous["generation"]) != (worker["workerId"], worker["generation"]):
                                 active["status"] = "identity_conflict"
-                            else:
+                            elif active["status"] != "restarting":
                                 active["workers"].setdefault(sid, worker)
-                        active["targets"].append(candidate)
+                        owned = active["workers"].get(detail["id"])
+                        if owned and (owned["workerId"], owned["generation"]) == (c["workerId"], c["generation"]):
+                            active["targets"].append(candidate)
+                        else:
+                            outcome = "stale"
         state["seen"][iid] = {"outcome": outcome, "sessionId": detail.get("id"),
                               "terminalKey": (detail.get("lastResult") or {}).get("terminalKey")}
         if len(state["seen"]) > MAX_PENDING:
@@ -307,8 +353,11 @@ def inspect_quota(ledger, bridge, now=time.time):
     """Sample through the existing read-only bridge; never issue a switch."""
     from packages.automation.quota_provider import sample
 
-    waiting = [b for b in ledger.data["batches"] if b["status"] == "waiting_reset"]
-    if waiting and all(now() < b["quotaDecision"]["until"] for b in waiting):
+    actionable = [b for b in ledger.data["batches"] if b["status"] in {"observed_only", "waiting_reset"}]
+    if not actionable:
+        return {"decision": "none"}
+    waiting = [b for b in actionable if b["status"] == "waiting_reset"]
+    if len(waiting) == len(actionable) and all(now() < b["quotaDecision"]["until"] for b in waiting):
         return {"decision": "wait", "until": min(b["quotaDecision"]["until"] for b in waiting)}
     gates = bridge.settings.gates("codex")
     disabled = {pid for pid, value in gates.items() if value}
@@ -319,9 +368,246 @@ def inspect_quota(ledger, bridge, now=time.time):
             if batch["status"] == "waiting_reset" and now() < batch["quotaDecision"]["until"]:
                 continue
             batch["quotaDecision"] = decision
+            batch["quotaCheckedAt"] = now()
             batch["status"] = "waiting_reset" if decision["decision"] == "wait" else "observed_only"
     ledger.save()
     return decision
+
+
+def _receipt_matches(receipt, sid, worker):
+    return (isinstance(receipt, dict) and receipt.get("sessionId") == sid
+            and receipt.get("workerId") == worker["workerId"]
+            and receipt.get("generation") == worker["generation"]
+            and receipt.get("action") == "restart" and type(receipt.get("revision")) is int)
+
+
+def _progress_receipt(old, new, sid, worker, known):
+    if not _receipt_matches(new, sid, worker) or not _receipt_matches(old, sid, worker):
+        return False
+    if new["revision"] < old["revision"]:
+        return False
+    if new["revision"] == old["revision"]:
+        return new == old
+    # Revisions are process-global. A missing intervening revision could be a
+    # failed old intent followed by another intent for the very same Worker.
+    # Only revisions already observed for other receipts can fill such gaps.
+    if new["revision"] - old["revision"] > MAX_PENDING:
+        return False
+    owner = [sid, worker["workerId"], worker["generation"]]
+    if any(str(rev) not in known or known[str(rev)] == owner
+           for rev in range(old["revision"] + 1, new["revision"])):
+        return False
+    transitions = {"pending": {"restarting", "failed", "cancelled"},
+                   "restarting": {"completed", "failed", "cancelled"}}
+    return new.get("status") in transitions.get(old.get("status"), set())
+
+
+def _continuation_safe(detail, target, live, receipt):
+    last = detail.get("lastResult")
+    return (detail.get("id") == target["targetSessionId"] and detail.get("adapter") == "codex"
+            and isinstance(last, dict) and last.get("terminalKey") == target["terminalKey"]
+            and detail.get("historyEpoch") == target["historyEpoch"]
+            and detail.get("historyRevision") == target["historyRevision"]
+            and type(target.get("queueRevision")) is int
+            and detail.get("queueRevision") == target["queueRevision"]
+            and detail.get("queuePendingCount") == 0 and detail.get("queuePaused") is False
+            and detail.get("illegalOffline") is False and detail.get("activeTaskId") is None
+            and live is not None and live.get("status") == "idle"
+            and live.get("workerId") == receipt.get("replacementWorkerId")
+            and live.get("generation") == receipt.get("replacementGeneration"))
+
+
+def reconcile(api, bridge, ledger, now=time.time):
+    """Advance each persisted effect once; uncertain dispatches are not replayed."""
+    if not ledger.execute:
+        return
+    known = ledger.data.setdefault("restartRevisions", {})
+    for batch in ledger.data["batches"]:
+        status = batch["status"]
+        if status == "switching":
+            # There is no queryable command receipt in the provider bridge.
+            try:
+                current = bridge.read_only("list", {"app": "codex"}).get("currentProviderId")
+            except Exception:
+                current = None
+            batch["switchReadback"] = current
+            batch["status"] = "unknown"
+            ledger.save()
+            continue
+        if status == "observed_only":
+            decision = batch.get("quotaDecision") or {}
+            kind = decision.get("decision")
+            if kind not in {"current", "switch"}:
+                continue
+            checked = batch.get("quotaCheckedAt")
+            if type(checked) not in (int, float) or not 0 <= now() - checked <= MAX_AGE:
+                batch["quotaDecision"] = {"decision": "unknown"}
+                ledger.save()
+                continue
+            if kind == "switch":
+                batch["status"] = "switching"
+                batch["switch"] = {"from": decision["expected"], "to": decision["provider"], "status": "dispatching"}
+                ledger.save()
+                try:
+                    response = bridge.invoke("auto_switch", {"app": "codex", "id": decision["provider"],
+                                             "expectedCurrentId": decision["expected"]})
+                    current = bridge.read_only("list", {"app": "codex"}).get("currentProviderId")
+                    if response.get("currentProviderId") != decision["provider"] or current != decision["provider"]:
+                        raise Uncertain("provider switch unconfirmed")
+                    batch["switch"].update(status="confirmed", readback=current)
+                except Exception:
+                    batch["switch"]["status"] = "unknown"
+                    try:
+                        batch["switch"]["readback"] = bridge.read_only("list", {"app": "codex"}).get("currentProviderId")
+                    except Exception:
+                        pass
+                    batch["status"] = "unknown"
+                    ledger.save()
+                    continue
+            else:
+                batch["switch"] = {"status": "not_required", "provider": decision["provider"]}
+            batch["status"] = "restarting"
+            batch["provider"] = decision["provider"]
+            ledger.save()
+        if batch["status"] != "restarting":
+            continue
+        try:
+            if bridge.read_only("list", {"app": "codex"}).get("currentProviderId") != batch.get("provider"):
+                batch["status"] = "unknown"
+                ledger.save()
+                continue
+        except Exception:
+            batch["status"] = "unknown"
+            ledger.save()
+            continue
+        for sid, worker in batch["workers"].items():
+            record = worker.setdefault("restart", {"status": "ready"})
+            if record["status"] == "ready":
+                duplicate = any(other is not batch and any(
+                    item.get("workerId") == worker["workerId"] and item.get("generation") == worker["generation"]
+                    and item.get("restart", {}).get("status") not in {None, "ready", "skipped_changed"}
+                    for item in other.get("workers", {}).values()) for other in ledger.data["batches"])
+                if duplicate:
+                    record["status"] = "unknown_duplicate"
+                    ledger.save()
+                    continue
+                live = api.inventory().get(sid)
+                if not live or (live["workerId"], live["generation"]) != (worker["workerId"], worker["generation"]):
+                    record["status"] = "skipped_changed"
+                    ledger.save()
+                    continue
+                prior = api.restart_state(sid)
+                if isinstance(prior, dict) and (prior.get("status") in {"pending", "restarting"}
+                        or (prior.get("workerId"), prior.get("generation")) == (worker["workerId"], worker["generation"])):
+                    record["status"] = "unknown"
+                    ledger.save()
+                    continue
+                record["status"] = "dispatching"
+                ledger.save()
+                try:
+                    result = api.restart(sid)
+                except AuthDenied:
+                    record["status"] = "unknown"
+                    ledger.save()
+                    raise
+                except Exception:
+                    record["status"] = "unknown"
+                    try:
+                        record["observedReceipt"] = api.restart_state(sid)
+                    except AuthDenied:
+                        ledger.save()
+                        raise
+                    except Exception:
+                        pass
+                    ledger.save()
+                    continue
+                receipt = result.get("delayedRestart")
+                if not _receipt_matches(receipt, sid, worker) or receipt.get("status") not in {"pending", "restarting", "completed"}:
+                    record["status"] = "unknown"
+                else:
+                    record.update(status="accepted", acceptedReceipt=receipt, receipt=receipt)
+                    revision = str(receipt["revision"])
+                    owner = [sid, worker["workerId"], worker["generation"]]
+                    if revision in known and known[revision] != owner:
+                        record["status"] = "unknown"
+                    else:
+                        known[revision] = owner
+                ledger.save()
+            if record["status"] == "dispatching":
+                # The response was lost before the original receipt was stored.
+                record["observedReceipt"] = api.restart_state(sid)
+                record["status"] = "unknown"
+                ledger.save()
+            if record["status"] == "accepted":
+                receipt = api.restart_state(sid)
+                old = record["receipt"]
+                if not _progress_receipt(old, receipt, sid, worker, known):
+                    record["status"] = "unknown"
+                else:
+                    revision = str(receipt["revision"])
+                    owner = [sid, worker["workerId"], worker["generation"]]
+                    if revision in known and known[revision] != owner:
+                        record["status"] = "unknown"
+                        ledger.save()
+                        continue
+                    known[revision] = owner
+                    record["receipt"] = receipt
+                    if receipt.get("status") == "completed":
+                        if (not isinstance(receipt.get("replacementWorkerId"), str)
+                                or type(receipt.get("replacementGeneration")) is not int
+                                or receipt["replacementGeneration"] <= worker["generation"]):
+                            record["status"] = "unknown"
+                        else:
+                            record["status"] = "completed"
+                    elif receipt.get("status") in {"failed", "cancelled"}:
+                        record["status"] = receipt["status"]
+                ledger.save()
+        for target in batch["targets"]:
+            if target.get("continuation") is not None:
+                continue
+            sid = target["targetSessionId"]
+            worker = batch["workers"].get(sid, {})
+            restart = worker.get("restart", {})
+            if restart.get("status") != "completed":
+                continue
+            receipt = restart["receipt"]
+            if api.restart_state(sid) != receipt:
+                restart["status"] = "unknown"
+                target["continuation"] = {"status": "unknown_receipt"}
+                ledger.save()
+                continue
+            live = api.inventory().get(sid)
+            detail = api.session(sid)
+            if not _continuation_safe(detail, target, live, receipt):
+                target["continuation"] = {"status": "skipped_changed_or_busy"}
+                ledger.save()
+                continue
+            key = "codex-limit:" + hashlib.sha256((sid + "\0" + target["terminalKey"]).encode()).hexdigest()
+            target["continuation"] = {"status": "dispatching", "clientMessageId": key}
+            ledger.save()
+            try:
+                result = api.send(sid, key)
+            except AuthDenied:
+                target["continuation"]["status"] = "unknown"
+                ledger.save()
+                raise
+            except Exception:
+                target["continuation"]["status"] = "unknown"
+                ledger.save()
+                continue
+            target["continuation"]["status"] = "queued" if result.get("status") == "queued" and not result.get("error") else "unknown"
+            if target["continuation"]["status"] == "queued":
+                target["continuation"]["queueItemId"] = result.get("queueItemId")
+            ledger.save()
+        # A dispatching send is uncertain after a process crash. Never replay it.
+        for target in batch["targets"]:
+            if (target.get("continuation") or {}).get("status") == "dispatching":
+                target["continuation"]["status"] = "unknown"
+                ledger.save()
+        if all(w.get("restart", {}).get("status") not in {"ready", "accepted", "dispatching"}
+               for w in batch["workers"].values()):
+            batch["status"] = "settled"
+            ledger.save()
 
 
 def main(argv=None):
@@ -329,16 +615,21 @@ def main(argv=None):
     parser.add_argument("--api", required=True, help="explicit Pan base URL")
     parser.add_argument("--ledger", required=True, type=Path, help="dedicated durable ledger")
     parser.add_argument("--bridge-data", required=True, type=Path, help="cc-switch bridge data directory")
-    parser.add_argument("--execute", action="store_true", help="enable durable ledger writes")
+    parser.add_argument("--execute", action="store_true", help="enable ledger and account/Worker effects")
     args = parser.parse_args(argv)
     try:
         with ledger_lock(args.ledger, args.execute):
             ledger = Ledger(args.ledger, args.execute)
-            observe(Pan(args.api), ledger)
+            # Do not pass the user's Bearer to the cc-switch child process.
+            bearer = os.environ.pop("PAN_ROTATION_BEARER", None)
+            api = Pan(args.api, bearer)
+            observe(api, ledger)
             if ledger.data["batches"]:
                 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
                 from packages.cc_switch_bridge.provider import Bridge
-                inspect_quota(ledger, Bridge(str(args.bridge_data)))
+                bridge = Bridge(str(args.bridge_data))
+                inspect_quota(ledger, bridge)
+                reconcile(api, bridge, ledger)
             print(json.dumps(ledger.data, ensure_ascii=False, sort_keys=True))
     except (OSError, ValueError, Uncertain) as exc:
         print(f"observation stopped: {exc}", file=sys.stderr)
