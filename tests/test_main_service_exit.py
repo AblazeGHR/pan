@@ -38,7 +38,7 @@ def test_exit_job_records_choice_and_exact_pre_exit_running_snapshot(monkeypatch
         "available": True, "pending": False, "port": 8765,
     })
     monkeypatch.setattr(srv, "_main_restart_status", lambda: {"pending": False})
-    monkeypatch.setattr(srv.main_lifecycle, "listener_owner", lambda port: 41)
+    monkeypatch.setattr(srv.main_lifecycle, "listener_owner", lambda port: pytest.fail("host must not scan a port for its own PID"))
     monkeypatch.setattr(srv.main_lifecycle, "process_create_time", lambda pid: 12.5)
     monkeypatch.setattr(srv.sess, "list_all", lambda **kwargs: [
         SimpleNamespace(id="running-b", last_legal_worker_state="idle", execution_operations={"run": {"state": "running", "safeTerminal": False}}),
@@ -60,6 +60,8 @@ def test_exit_job_records_choice_and_exact_pre_exit_running_snapshot(monkeypatch
         result["requestId"], srv._main_restart_registry_root(),
     )
     assert result["ok"] is True
+    assert job["oldPid"] == srv.os.getpid()
+    assert job["oldPidCreatedAt"] == 12.5
     assert job["options"] == {
         "exitStrategy": "ask",
         "markRunningSessionsOffline": False,
@@ -83,6 +85,18 @@ def test_exit_ask_requires_explicit_choice_before_job_or_worker_gate(monkeypatch
 
     assert caught.value.status_code == 400
     assert caught.value.detail["code"] == "lifecycle_choice_required"
+    assert background_jobs.list_jobs(srv._main_restart_registry_root()) == []
+
+
+def test_host_creation_time_unavailable_rejects_before_job_or_worker_gate(monkeypatch):
+    monkeypatch.setattr(srv, "_main_exit_status", lambda: {"available": True, "pending": False, "port": 25431})
+    monkeypatch.setattr(srv, "_main_restart_status", lambda: {"pending": False})
+    monkeypatch.setattr(srv.main_lifecycle, "process_create_time", lambda pid: None)
+    monkeypatch.setattr(worker, "begin_shutdown", lambda: pytest.fail("must not close worker gate"))
+    monkeypatch.setattr(srv.asyncio, "create_task", lambda *a, **kw: pytest.fail("must not schedule"))
+    with pytest.raises(srv.HTTPException) as caught:
+        asyncio.run(srv.api_main_exit({"options": {"markRunningSessionsOffline": False}}))
+    assert caught.value.status_code == 503
     assert background_jobs.list_jobs(srv._main_restart_registry_root()) == []
 
 

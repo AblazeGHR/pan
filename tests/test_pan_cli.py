@@ -117,6 +117,25 @@ def test_lifecycle_does_not_promote_failed_job(tmp_path, monkeypatch, phase, err
         cli.lifecycle(tmp_path, "exit", 1)
 
 
+def test_exit_final_check_keeps_original_binding_after_pid_state_is_cleared(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "verified", lambda root: (25431, {"pid": 5, "createdAt": 1}, {}))
+    launcher.save_state(tmp_path, {"bindHost": "::1"})
+    path = tmp_path / "data/background_jobs/jobs/job_test.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"operation": "exit", "root": str(tmp_path), "port": 25431,
+                               "oldPid": 5, "oldPidCreatedAt": 1, "requestId": "request",
+                               "phase": "offline", "error": None}))
+    def request(*args, **kwargs):
+        launcher.clear_state(tmp_path)
+        return {"ok": True, "jobId": "job_test", "requestId": "request"}
+    monkeypatch.setattr(cli, "request", request)
+    monkeypatch.setattr(launcher, "process_alive", lambda *a: False)
+    hosts = []
+    monkeypatch.setattr(launcher, "listener_owner", lambda port, host: hosts.append(host))
+    assert cli.lifecycle(tmp_path, "exit", 1)["ok"] is True
+    assert hosts == ["::1"]
+
+
 def test_start_lock_refuses_second_start(tmp_path):
     with cli.start_lock(tmp_path):
         with pytest.raises(launcher.LauncherError, match="in progress"):

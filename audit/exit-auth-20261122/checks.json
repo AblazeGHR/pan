@@ -1,0 +1,38 @@
+{
+  "base": "1f3f525d282697e1a9a614a42a1c8aa74142421f",
+  "targetBranch": "practical",
+  "mainChanged": false,
+  "tests": {
+    "name": "pytest",
+    "errors": "0",
+    "failures": "0",
+    "skipped": "0",
+    "tests": "169",
+    "time": "58.509",
+    "timestamp": "2026-11-22T13:26:10.904865+08:00",
+    "hostname": "ablaze"
+  },
+  "build": {
+    "scope": "isolated worktree only",
+    "compressedAssets": 94,
+    "exitCode": 0
+  },
+  "realExit": {
+    "unauthenticatedHttpExit": 401,
+    "ipcCliExitJob": "offline/completed",
+    "differentAddressSamePortForeignProcessSurvived": true
+  },
+  "originalReproductionFailures": 3,
+  "crossPlatformRemoteCi": "not run",
+  "productionServiceOperations": false,
+  "practicalFrontendBuild": "pending explicit user confirmation",
+  "sourceSha256": {
+    "packages/core/platform/listeners.py": "9787638f17c2bd3f167c12340b30b5d630458c086c26bef77c898096f50c31b8",
+    "packages/core/launcher.py": "1c875ac56f2244c44aae016f454a2d2d86349d2097fa80d01a9cf6529f21d2ae",
+    "packages/core/cli.py": "e56abb8e90c03ac4ef884e217f3540dcbfe701b3fd5fe4523149db4e0c2e7071",
+    "packages/core/main_lifecycle.py": "ca1ec99eb3e71ba64996537dccdadaaf69d04dac5aa29747dc8550faf1a98664",
+    "packages/web/server.py": "8005cfc5ffccdf482a5a095b1b2d29bf538575f26b0ee7c9bc06f6b65989bb83",
+    "scripts/stop.bat": "ad6e9ddb1d71e07f1feb349506690c2fd98d3b10edc8a27be858ec2e8e180b6a",
+    "scripts/diagnose_pan.py": "5b9f4d08907896a9de889df2081cc58fd277394cbc9e282950bf49b2afdac9c3"
+  }
+}

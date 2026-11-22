@@ -40,6 +40,7 @@ def test_restart_returns_scheduled_before_python_supervisor_finishes(monkeypatch
         "available": True, "pending": False, "port": 8765,
     })
     monkeypatch.setattr(srv, "_main_exit_pending", False)
+    monkeypatch.setattr(srv.main_lifecycle, "listener_owner", lambda port: pytest.fail("must snapshot requesting host PID"))
     monkeypatch.setattr(srv.sess, "list_all", lambda **kwargs: [])
 
     def close_gate_after_snapshot():
@@ -62,6 +63,9 @@ def test_restart_returns_scheduled_before_python_supervisor_finishes(monkeypatch
     }))
     assert result["ok"] is True
     assert result["status"] == "scheduled"
+    job = background_jobs.find_service_job(result["requestId"], srv._main_restart_registry_root())
+    assert job["oldPid"] == srv.os.getpid()
+    assert job["oldPidCreatedAt"] is not None
     assert calls == [("gate", True)]
     assert len(tasks) == 1
     assert tasks[0].cr_code.co_name == "_perform_main_restart"

@@ -37,7 +37,7 @@ def service_process_identity(pid: int | None, root: str,
 def ready_checks(*, root: str, port: int, old_pid: int | None,
                  old_pid_created_at: float | None) -> dict[str, Any]:
     """Require a new verified listener and the historical HTTP readiness path."""
-    pid = launcher.listener_owner(port)
+    pid = launcher.listener_owner(port, host=launcher.binding_host(root))
     created = process_create_time(pid)
     result: dict[str, Any] = {
         "port": int(port), "listenerOwner": pid,
