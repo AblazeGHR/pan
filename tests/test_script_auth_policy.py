@@ -113,6 +113,23 @@ def test_actual_script_pipe_instances_reject_remote_flag_and_owner_acl(tmp_path,
         runtime.script_http = handler
         bridge = Bridge(runtime, tmp_path, script_only=True)
         try:
+            # Loopback remote syntax exercises the redirector without starting
+            # SMB or contacting another host. An unavailable redirector is
+            # recorded separately from a server-side rejection.
+            import subprocess
+            import sys
+            remote = bridge.address.replace('\\\\.\\pipe\\', '\\\\127.0.0.1\\pipe\\', 1)
+            probe = ("import _winapi,sys\n"
+                "try:\n"
+                " h=_winapi.CreateFile(sys.argv[1],0xC0000000,0,0,3,0,0)\n"
+                "except OSError as e:\n"
+                " print('remote_alias_error',e.winerror); sys.exit(0)\n"
+                "_winapi.CloseHandle(h); print('unexpected_remote_open'); sys.exit(9)\n")
+            checked = subprocess.run([sys.executable, '-c', probe, remote], capture_output=True,
+                                     text=True, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+            assert checked.returncode == 0, checked.stdout + checked.stderr
+            assert 'remote_alias_error' in checked.stdout
+            print(checked.stdout.strip())
             message = {'session_id': '', 'operation': 'script_http', 'profile': 'x',
                        'credential': 'test', 'method': 'GET', 'path': '/api/list', 'body': {}}
             for _ in range(2):
