@@ -10,6 +10,10 @@ const profile = path.join(out, 'tmp-browser-profile');
 const errors = [];
 const launch = () => chromium.launchPersistentContext(profile, { headless: true, viewport: { width: 1280, height: 850 } });
 let context = await launch();
+let blockedSockets = 0;
+if (phase === 'http401') {
+  await context.routeWebSocket(/.*/, () => { blockedSockets += 1; });
+}
 let page = context.pages()[0] || await context.newPage();
 page.on('pageerror', error => errors.push(error.message));
 const checks = {};
@@ -55,6 +59,25 @@ try {
     expect((await page.request.get(base + '/api/sessions')).status()).toBe(200);
     checks.browserReopen = true;
     await page.screenshot({ path: path.join(out, 'authenticated.png') });
+  } else if (phase === 'http401') {
+    await page.goto(base + '/react/jobs');
+    await expect(page.getByRole('heading', { name: 'Jobs', exact: true })).toBeVisible();
+    await expect.poll(() => blockedSockets).toBeGreaterThan(0);
+    // Revoke the actual cookie through the owned server; the browser's WS
+    // connections are intercepted before opening and cannot report 4401.
+    const revoked = await page.request.post(base + '/api/automation/logout', { headers: { Origin: base } });
+    expect(revoked.status()).toBe(200);
+    await expect(page.getByRole('heading', { name: '登录 Pan', exact: true })).toHaveCount(0);
+    const denied = page.waitForResponse(r => r.url().includes('/api/') && r.status() === 401);
+    await page.getByRole('button', { name: 'Back', exact: true }).click();
+    expect((await denied).status()).toBe(401);
+    await expect(page.getByRole('heading', { name: '登录 Pan', exact: true })).toBeVisible();
+    await page.getByLabel('管理员密码', { exact: true }).fill(process.env.PAN_TEST_AUTH_PASSWORD);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '登录 Pan', exact: true })).toHaveCount(0);
+    expect((await page.request.get(base + '/api/sessions')).status()).toBe(200);
+    checks.http401Recovery = true;
+    checks.interceptedWebSockets = blockedSockets;
   } else if (phase === 'restart') {
     expect((await page.request.get(base + '/api/sessions')).status()).toBe(200);
     await expect(page.getByRole('heading', { name: '登录 Pan', exact: true })).toHaveCount(0);

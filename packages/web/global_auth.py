@@ -5,7 +5,7 @@ its existing narrow allowlist and Agent authorization; it is not a user login.
 """
 import asyncio
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote_from_bytes
 
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, Response, RedirectResponse
@@ -121,7 +121,7 @@ class GlobalAuthMiddleware:
             valid = state is not None and state['authenticated']
             if not public and not valid:
                 if navigation and path == '/react':
-                    query = scope.get('query_string', b'').decode('ascii', 'strict')
+                    query = quote_from_bytes(scope.get('query_string', b''), safe="!$&'()*+,-./;=?@_~%")
                     return await RedirectResponse('/react/' + ('?' + query if query else ''), status_code=303)(scope, receive, send)
                 return await reject(401, 'User login required')
             if valid:
