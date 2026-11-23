@@ -118,6 +118,24 @@ def test_unconfigured_login_never_creates_password(tmp_path):
     assert not auth.path.exists()
 
 
+def test_known_react_navigation_preserves_destination(tmp_path):
+    from packages.web.global_auth import GlobalAuthMiddleware
+    async def run():
+        app = FastAPI()
+        app.state.automation = SimpleNamespace(auth=UserAuth(tmp_path))
+        app.add_middleware(GlobalAuthMiddleware, server=app)
+        @app.get('/react/jobs')
+        async def jobs():
+            return {'shell': True}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://owned.test', follow_redirects=False) as client:
+            assert (await client.get('/react', headers={'Accept': 'text/html'})).status_code in (303, 307)
+            assert (await client.get('/react/jobs', headers={'Accept': 'text/html'})).status_code == 200
+            assert (await client.get('/react/jobs', headers={'Accept': 'application/json'})).status_code == 401
+            assert (await client.get('/react/not-a-route', headers={'Accept': 'text/html'})).status_code == 401
+            assert (await client.get('/api/sessions', headers={'Accept': 'text/html'})).status_code == 401
+    asyncio.run(run())
+
+
 def test_default_deny_covers_dynamic_mount_and_non_api(tmp_path):
     from packages.web.global_auth import GlobalAuthMiddleware
     async def run():
