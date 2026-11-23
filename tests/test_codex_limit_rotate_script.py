@@ -37,6 +37,74 @@ def detail(event):
                 "reportDiagnostic": {"runtimeIssue": copy.deepcopy(event["payload"])}}}
 
 
+class FilteredIPC(rotate.PanScriptIPC):
+    def __init__(self, pages):
+        self.pages = pages
+        self.calls = []
+
+    def events(self, cursor):
+        self.calls.append(cursor)
+        return self.pages[cursor]
+
+    def session(self, sid):
+        return detail(issue('new'))
+
+    def inventory(self):
+        return {}
+
+
+def test_filtered_ipc_pagination_existing_and_new_ledger(tmp_path):
+    new = issue('new')
+    pages = {4696: {'events': [], 'nextAfter': 4796},
+             4796: {'events': [{'seq': 4800, 'event': {'type': 'other'}}], 'nextAfter': 4896},
+             4896: {'events': [{'seq': 4900, 'event': new}], 'nextAfter': 4900},
+             4900: {'events': [], 'nextAfter': 4900}}
+    api = FilteredIPC(pages)
+    ledger = rotate.Ledger(tmp_path / 'existing.json', True)
+    ledger.data['cursor'] = 4696
+    rotate.observe(api, ledger)
+    assert api.calls == [4696, 4796, 4896, 4900]
+    assert ledger.data['cursor'] == 4900 and 'new' in ledger.data['seen']
+    fresh = rotate.Ledger(tmp_path / 'new.json', True)
+    api = FilteredIPC({0: pages[4696], **pages})
+    rotate.observe(api, fresh)
+    assert fresh.data['cursor'] == 4900 and not fresh.data['seen'] and not fresh.data['batches']
+
+
+@pytest.mark.parametrize('response', [
+    {'events': [], 'nextAfter': 9},
+    {'events': [], 'nextAfter': True},
+    {'events': [{'seq': 12}, {'seq': 11}], 'nextAfter': 12},
+    {'events': [{'seq': 12}], 'nextAfter': 11},
+    {'events': [{'seq': 10}], 'nextAfter': 10},
+])
+def test_filtered_ipc_rejects_malformed_cursors(response):
+    with pytest.raises(rotate.Uncertain):
+        rotate.page(FilteredIPC({10: response}), 10)
+
+
+def test_http_cursor_remains_strict():
+    class HTTP:
+        def events(self, cursor): return {'events': [], 'nextAfter': cursor + 100}
+    with pytest.raises(rotate.Uncertain): rotate.page(HTTP(), 10)
+
+
+def test_filtered_ipc_bounded_scan_and_observe_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(rotate, 'MAX_PAGES', 2)
+    path = tmp_path / 'ledger.json'
+    original = {'version': 1, 'cursor': 10, 'pending': {}, 'seen': {}, 'batches': []}
+    path.write_text(json.dumps(original))
+    api = FilteredIPC({10: {'events': [], 'nextAfter': 110}, 110: {'events': [], 'nextAfter': 210}})
+    with pytest.raises(rotate.Uncertain, match='backlog'):
+        rotate.observe(api, rotate.Ledger(path, False))
+    assert json.loads(path.read_text()) == original
+    api = FilteredIPC({0: {'events': [], 'nextAfter': 100}, 100: {'events': [], 'nextAfter': 200}})
+    fresh = rotate.Ledger(tmp_path / 'fresh.json', True)
+    with pytest.raises(rotate.Uncertain, match='tip'):
+        rotate.observe(api, fresh)
+    assert fresh.data['cursor'] is None and not fresh.path.exists()
+
+
 @pytest.fixture
 def service():
     state = {"events": [], "details": {}, "workers": [

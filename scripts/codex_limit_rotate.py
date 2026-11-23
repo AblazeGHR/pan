@@ -308,7 +308,7 @@ def page(api, cursor):
         if not isinstance(row, dict) or type(row.get("seq")) is not int or row["seq"] <= previous:
             raise Uncertain("invalid event sequence")
         previous = row["seq"]
-    if next_cursor != previous:
+    if (next_cursor < previous if isinstance(api, PanScriptIPC) else next_cursor != previous):
         raise Uncertain("invalid next cursor")
     return rows, next_cursor
 
@@ -319,8 +319,9 @@ def observe(api, ledger):
         # Start at the current tip. Never treat retained historical events as new.
         cursor = 0
         for _ in range(MAX_PAGES):
+            old_cursor = cursor
             rows, cursor = page(api, cursor)
-            if len(rows) < PAGE:
+            if (cursor == old_cursor if isinstance(api, PanScriptIPC) else len(rows) < PAGE):
                 state["cursor"] = cursor
                 ledger.save()
                 return
@@ -328,6 +329,7 @@ def observe(api, ledger):
     cursor = state["cursor"]
     for _ in range(MAX_PAGES):
         rows, next_cursor = page(api, cursor)
+        at_tip = next_cursor == cursor if isinstance(api, PanScriptIPC) else len(rows) < PAGE
         for row in rows:
             issue = valid_issue(row.get("event"))
             if issue and issue["issueId"] not in state["seen"]:
@@ -336,7 +338,7 @@ def observe(api, ledger):
                     raise Uncertain("pending issue capacity reached")
         state["cursor"] = cursor = next_cursor
         ledger.save()
-        if len(rows) < PAGE:
+        if at_tip:
             break
     else:
         raise Uncertain("event backlog exceeds bounded scan")

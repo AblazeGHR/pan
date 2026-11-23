@@ -341,6 +341,47 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         secret = script_auth.load_client(root, 'watcher')
         assert secret not in log and secret not in json.dumps(job) and secret not in json.dumps(argv)
         assert secret not in json.dumps(dict(os.environ))
+        # Seed only this isolated service's event store: one fully filtered
+        # page, one partially visible page, then another visible quota event.
+        from packages.automation.event_store import EventStore
+        from tests.test_codex_limit_rotate_script import issue
+        store = EventStore(root / 'automation')
+        start = 0
+        while True:
+            raw = store.page(start, 100)
+            if raw['nextAfter'] == start:
+                break
+            start = raw['nextAfter']
+        for n in range(201):
+            if n in (100, 200):
+                event = issue('fixture-quota-' + str(n))
+                event['system']['sessionId'] = event['payload']['correlation']['sessionId'] = sid
+            else:
+                event = {'id': 'fixture-filtered-' + str(n), 'type': 'fixture.other', 'payload': {}}
+            store.append(event, [])
+        first = api.events(start)
+        assert first['events'] == [] and first['nextAfter'] > start
+        second = api.events(first['nextAfter'])
+        assert len(second['events']) == 1 and second['nextAfter'] > second['events'][0]['seq']
+        third = api.events(second['nextAfter'])
+        assert len(third['events']) == 1
+        runner_ledger = root / 'readonly-ledger.json'
+        original = {'version': 1, 'cursor': start, 'pending': {}, 'seen': {}, 'batches': []}
+        runner_ledger.write_text(json.dumps(original))
+        argv = [sys.executable, str(h.ROOT / 'scripts/codex_limit_rotate.py'), '--script-profile', 'watcher',
+                '--script-data-dir', str(root), '--ledger', str(runner_ledger), '--bridge-data', str(root / 'fake-bridge')]
+        job = client.post('/api/background-jobs', headers=auth, json={'targetSessionId': sid,
+            'name': 'Owned filtered IPC scan', 'argv': argv, 'cwd': str(h.ROOT)}).json()
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            job = client.get('/api/background-jobs/' + job['jobId'], headers=auth).json()
+            if job.get('status') in {'completed', 'failed', 'cancelled'}: break
+            time.sleep(.1)
+        assert job.get('status') == 'completed' and job.get('exitCode') == 0
+        output = (root / 'background_jobs' / 'logs' / (job['jobId'] + '.log')).read_text(encoding='utf-8')
+        health = next(json.loads(line) for line in output.splitlines() if '"scan_complete"' in line)
+        assert health['cursor'] >= third['nextAfter'] and health['pendingCount'] == 2
+        assert json.loads(runner_ledger.read_text()) == original and not (root / 'fake-bridge').exists()
         script_auth.revoke(root, 'watcher')
         from scripts.codex_limit_rotate import AuthDenied
         with pytest.raises(AuthDenied): api.events(0)
