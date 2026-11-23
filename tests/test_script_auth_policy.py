@@ -48,6 +48,10 @@ def test_disabled_and_unsupported_rules_fail_closed():
     assert not script_auth.permit(p, 'GET', '/api/list', {})
     with pytest.raises(ValueError):
         script_auth.validate_profile({'enabled': True, 'sessions': [], 'rules': [{'method': 'GET', 'path': '/api/**'}]})
+    for extra in ({'targetMode': '*'}, {'targetMode': 'codex', 'sessions': ['s1']},
+                  {'targetMode': 'codex', 'adapter': 'codex'}):
+        with pytest.raises(ValueError):
+            script_auth.validate_profile({'enabled': True, 'sessions': [], 'rules': [], **extra})
 
 
 def test_duplicate_policy_keys_refused(tmp_path):
@@ -57,13 +61,28 @@ def test_duplicate_policy_keys_refused(tmp_path):
 
 
 def test_collection_projection_preserves_cursor_without_global_counts():
+    from tests.test_codex_limit_rotate_script import issue
+    event = issue()
+    event['system']['sessionId'] = event['payload']['correlation']['sessionId'] = 'ses_allowed'
+    event['payload']['observation'] = {'arbitrary': {'secret': 'private-payload-canary'}}
     response = {'events': [
-        {'seq': 1, 'event': {'system': {'sessionId': 'ses_allowed'}, 'payload': {'correlation': {'sessionId': 'ses_allowed'}}}},
+        {'seq': 1, 'event': event},
         {'seq': 2, 'event': {'system': {'sessionId': 'ses_other'}, 'payload': {'sessionId': 'ses_allowed'}}},
         {'seq': 3, 'event': {'payload': {'sessionId': 'ses_allowed'}}},
     ], 'nextAfter': 3, 'storage': {'events': 99}}
     result = script_auth.project_collection(profile(), '/api/automation/events?after=0', response)
     assert [row['seq'] for row in result['events']] == [1]
+    assert 'private-payload-canary' not in json.dumps(result)
+    poisoned = issue()
+    poisoned['system']['sessionId'] = poisoned['payload']['correlation']['sessionId'] = 'ses_allowed'
+    poisoned['payload']['correlation']['extra'] = {'value': 'private-correlation-canary'}
+    assert script_auth.project_collection(profile(), '/api/automation/events',
+        {'events': [{'seq': 4, 'event': poisoned}], 'nextAfter': 4}) == {'events': [], 'nextAfter': 4}
+    conflict = issue()
+    conflict['system']['sessionId'] = conflict['payload']['correlation']['sessionId'] = 'ses_allowed'
+    conflict['system']['sourceSessionId'] = 'ses_other'
+    assert script_auth.project_collection(profile(), '/api/automation/events',
+        {'events': [{'seq': 5, 'event': conflict}], 'nextAfter': 5}) == {'events': [], 'nextAfter': 5}
     assert result['nextAfter'] == 3 and 'storage' not in result
     sessions = script_auth.project_collection(profile(), '/api/sessions?summary=1',
         {'sessions': [{'id': 'ses_allowed'}, {'id': 'ses_other'}], 'total': 2})
@@ -179,8 +198,10 @@ def test_private_profile_and_real_local_ipc_read_revoke(tmp_path, monkeypatch):
         assert secret not in (root / 'script-api/watcher/profile.json').read_text()
         assert secret.encode() not in (root / 'script-api/watcher/client.secret').read_bytes()
         async def io(fn, *args): return fn(*args)
-        event = {'seq': 1, 'event': {'type': 'runtime.issue.v1', 'system': {'sessionId': 'ses_allowed'},
-            'payload': {'correlation': {'sessionId': 'ses_allowed'}}}}
+        from tests.test_codex_limit_rotate_script import issue
+        valid = issue()
+        valid['system']['sessionId'] = valid['payload']['correlation']['sessionId'] = 'ses_allowed'
+        event = {'seq': 1, 'event': valid}
         other = {'seq': 2, 'event': {'system': {'sessionId': 'ses_other'},
             'payload': {'correlation': {'sessionId': 'ses_other'}}}}
         svc = SimpleNamespace(engine=SimpleNamespace(io=io), events=SimpleNamespace(page=lambda after, limit:
@@ -239,7 +260,8 @@ def test_private_profile_and_real_local_ipc_read_revoke(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='owner-only DPAPI profile is Windows-only')
-def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeypatch):
+@pytest.mark.parametrize('target_mode', ['fixed', 'codex'])
+def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeypatch, target_mode):
     import secrets
     import socket
     import httpx
@@ -276,10 +298,22 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         sid = created.json()['id']
         policy = {'enabled': True, 'sessions': [sid], 'rules': [
             {'method': method, 'path': path} for method, path in sorted(script_auth.RULES)]}
+        if target_mode == 'codex':
+            policy.update(targetMode='codex', sessions=[])
         script_auth.initialize(root, 'watcher', policy)
+        if target_mode == 'codex':
+            added = client.post('/api/sessions', json={'name': 'New-Codex-Fixture', 'adapter': 'codex',
+                'mcpServers': []}, headers={'Authorization': 'Bearer ' + login.json()['token']}).json()['id']
+            unrelated = client.post('/api/sessions', json={'name': 'Other-Fixture', 'adapter': 'cbc',
+                'mcpServers': []}, headers={'Authorization': 'Bearer ' + login.json()['token']}).json()['id']
         api = PanScriptIPC(root, 'watcher')
         assert api.session(sid)['id'] == sid
         assert any(item['id'] == sid for item in api.get('/api/sessions?summary=1')['sessions'])
+        if target_mode == 'codex':
+            ids = {item['id'] for item in api.get('/api/sessions?summary=1')['sessions']}
+            assert added in ids and unrelated not in ids
+            from scripts.codex_limit_rotate import AuthDenied
+            with pytest.raises(AuthDenied): api.session(unrelated)
         assert isinstance(api.events(0)['nextAfter'], int)
         ledger = Ledger(root / 'owned-ledger.json', True)
         observe(api, ledger)
@@ -318,7 +352,8 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='owner-only DPAPI profile is Windows-only')
-def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize('target_mode', ['fixed', 'codex'])
+def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target_mode):
     from packages.plugins.ipc import Bridge
     from packages.plugins.runtime import Runtime
     from packages.web import server
@@ -330,6 +365,8 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch):
         root.mkdir()
         policy = {'enabled': True, 'sessions': ['s1', 's2'], 'rules': [
             {'method': method, 'path': path} for method, path in sorted(script_auth.RULES)]}
+        if target_mode == 'codex':
+            policy.update(targetMode='codex', sessions=[])
         script_auth.initialize(root, 'watcher', policy)
         events, effects, receipts = [], [], {}
         async def io(fn, *args): return fn(*args)
@@ -339,10 +376,17 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch):
         monkeypatch.setattr(server.app.state, 'automation', SimpleNamespace(engine=SimpleNamespace(io=io),
             events=SimpleNamespace(page=page)), raising=False)
         workers = [{'sessionId': 's1', 'workerId': 'w1', 'generation': 1, 'status': 'idle'},
-                   {'sessionId': 's2', 'workerId': 'w2', 'generation': 1, 'status': 'running'}]
+                   {'sessionId': 's2', 'workerId': 'w2', 'generation': 1, 'status': 'running'},
+                   {'sessionId': 's3', 'workerId': 'private-other-worker', 'generation': 1, 'status': 'idle'}]
         async def inventory(): return {'workers': workers}
-        async def read(sid, historyLimit=0): return detail(issue()) if sid == 's1' else {'id': sid}
+        async def read(sid, historyLimit=0):
+            if sid != 's1':
+                return {'id': sid}
+            result = detail(issue())
+            result['lastResult']['reportDiagnostic']['runtimeIssue']['observation'] = {'raw': {'text': 'private-diagnostic-canary'}}
+            return result
         async def store(fn, *args, **kwargs): return fn(*args, **kwargs)
+        registry = {'s1': 'codex', 's2': 'codex', 's3': 'cbc'}
         async def restart(sid, existing_worker_only=False):
             assert existing_worker_only
             w = next(w for w in workers if w['sessionId'] == sid)
@@ -357,7 +401,8 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch):
         monkeypatch.setattr(server, 'api_list', inventory)
         monkeypatch.setattr(server, 'api_get_session', read)
         monkeypatch.setattr(server, '_store_read', store)
-        monkeypatch.setattr(server, '_summary_session_get', lambda sid: SimpleNamespace(id=sid, adapter='codex'))
+        monkeypatch.setattr(server, '_summary_session_get', lambda sid: SimpleNamespace(id=sid, adapter=registry[sid]) if sid in registry else None)
+        monkeypatch.setattr(server.sess, 'list_all', lambda load_history=False: [SimpleNamespace(id=sid, adapter=adapter) for sid, adapter in registry.items()])
         monkeypatch.setattr(server, 'api_delayed_restart', restart)
         monkeypatch.setattr(server, 'api_delayed_restart_state', restart_state)
         monkeypatch.setattr(server, 'api_sessions_wake', wake)
@@ -369,6 +414,14 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch):
         ledger = rotate.Ledger(root / 'owned-ledger.json', True)
         switcher = RecoveryBridge()
         try:
+            from scripts.codex_limit_rotate import AuthDenied
+            visible = await asyncio.to_thread(api.get, '/api/list')
+            assert 'private-other-worker' not in json.dumps(visible)
+            assert 'private-diagnostic-canary' not in json.dumps(await asyncio.to_thread(api.session, 's1'))
+            with pytest.raises(AuthDenied):
+                await asyncio.to_thread(api.request, 'POST', '/api/sessions/wake', {'sessionIds': ['s3'], 'source': 'automation', 'clientMessageId': 'denied'})
+            with pytest.raises(AuthDenied):
+                await asyncio.to_thread(api.request, 'POST', '/api/sessions/wake', {'sessionIds': ['s1'], 'source': 'automation', 'clientMessageId': 'denied', 'adapter': 'codex'})
             await asyncio.to_thread(rotate.observe, api, ledger)
             events.append({'seq': 1, 'event': issue()})
             await asyncio.to_thread(rotate.observe, api, ledger)
@@ -378,6 +431,13 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch):
             assert effects == [('restart', 's1'), ('restart', 's2'), ('wake', 's1')]
             await asyncio.to_thread(rotate.reconcile, api, switcher, rotate.Ledger(root / 'owned-ledger.json', True), lambda: 1000)
             assert len(effects) == 3
+            if target_mode == 'codex':
+                registry['s2'] = 'cbc'
+                with pytest.raises(AuthDenied):
+                    await asyncio.to_thread(api.restart, 's2')
+                del registry['s1']
+                with pytest.raises(AuthDenied):
+                    await asyncio.to_thread(api.session, 's1')
         finally:
             await transport.close()
     asyncio.run(run())

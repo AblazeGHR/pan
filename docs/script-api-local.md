@@ -31,6 +31,16 @@ list cannot be replaced by a wildcard.
 }
 ```
 
+For the rotation watcher, a separate explicit mode can include newly created
+Codex Sessions without editing IDs. Replace the `sessions` line above with
+`"sessions": [], "targetMode": "codex",` and retain only the enumerated
+rules needed by the watcher. This grants those operations for **all** current
+and future Sessions whose server registry adapter is Codex, including offline
+ones; the watcher itself selects online idle/running Workers and only wakes a
+qualifying limit target. The server re-evaluates the registry on each request.
+Other adapters and deleted Sessions are excluded. This mode cannot be combined
+with fixed IDs, and it is not a general adapter selector or wildcard.
+
 From the reviewed checkout, with an explicit Pan **data directory** and a
 private policy file, initialize once as the OS user running Pan and the watcher:
 
@@ -57,7 +67,9 @@ python scripts/codex_limit_rotate.py --script-profile codex-watcher --script-dat
 
 It defaults to observation; `--execute` enables effects. An IPC denial never
 falls back to the existing Bearer HTTP mode. Event reads are bounded and filter
-out unbound/other-Session events while retaining the upstream cursor. Inventory
+out unbound/other-Session and non-structured-quota events while retaining the upstream cursor.
+Only bounded identity and structured quota fields are returned; raw observation
+and arbitrary event payload fields are excluded. Inventory
 and details are restricted to the configured Sessions and projected to the
 watcher's required fields. The IPC profile does not change cc-switch permissions
 or prove Worker binding or Wake consumption. Review the retained ledger and

@@ -132,11 +132,16 @@ def revoke(root, name):
 
 def validate_profile(profile):
     """Fail closed on unsupported operations or malformed target lists."""
-    if not isinstance(profile, dict) or set(profile) != {'enabled', 'sessions', 'rules'}:
+    if not isinstance(profile, dict) or set(profile) not in ({'enabled', 'sessions', 'rules'}, {'enabled', 'sessions', 'rules', 'targetMode'}):
         raise ValueError('invalid profile')
+    mode = profile.get('targetMode', 'fixed')
+    if mode not in ('fixed', 'codex'):
+        raise ValueError('invalid target mode')
     if type(profile['enabled']) is not bool or not isinstance(profile['sessions'], list):
         raise ValueError('invalid profile')
     sessions = profile['sessions']
+    if mode == 'codex' and sessions:
+        raise ValueError('dynamic targets cannot include fixed sessions')
     if len(sessions) > 256 or any(not isinstance(s, str) or not SESSION.fullmatch(s) for s in sessions) or len(set(sessions)) != len(sessions):
         raise ValueError('invalid sessions')
     rules = profile['rules']
@@ -150,7 +155,21 @@ def validate_profile(profile):
         if not all(isinstance(v, str) for v in pair) or pair not in RULES or pair in result:
             raise ValueError('invalid rule')
         result.add(pair)
-    return {'enabled': profile['enabled'], 'sessions': frozenset(sessions), 'rules': frozenset(result)}
+    return {'enabled': profile['enabled'], 'sessions': frozenset(sessions), 'rules': frozenset(result), 'targetMode': mode}
+
+
+def _correlation(value, sid):
+    # Reject unexpected fields rather than dropping identity differences.  The
+    # terminal and event correlations must remain exactly comparable.
+    from packages.core.system_fields import SYSTEM_FIELD_NAMES
+    keys = set(SYSTEM_FIELD_NAMES) | {'generation', 'accountId', 'taskSeq', 'executionSeq', 'runtimeEpoch'}
+    if (not isinstance(value, dict) or set(value) - keys or value.get('sessionId') != sid
+            or value.get('sourceSessionId') not in (None, sid)):
+        return None
+    if any(not ((isinstance(v, str) and 0 < len(v) <= 256) or type(v) is int)
+           for v in value.values()):
+        return None
+    return dict(value)
 
 
 def permit(profile, method, path, body):
@@ -230,14 +249,25 @@ def project_collection(profile, path, response):
             sid = row.get('sessionId') if key == 'workers' else row.get('id')
         if isinstance(sid, str) and sid in allowed:
             if key == 'events':
-                correlation = event.get('payload', {}).get('correlation', {}) if isinstance(event.get('payload'), dict) else {}
-                if not isinstance(correlation, dict) or correlation.get('sessionId') != sid:
+                payload = event.get('payload')
+                if (event.get('type') != 'runtime.issue.v1' or not isinstance(payload, dict)
+                        or (payload.get('adapter'), payload.get('classification'), payload.get('confidence'))
+                        != ('codex', 'codex_quota_exhausted', 'structured')):
                     continue
-                if any(correlation.get(k) not in (None, sid) for k in ('sourceSessionId',)):
+                correlation = _correlation(payload.get('correlation'), sid)
+                issue_id = payload.get('issueId')
+                if correlation is None or not isinstance(issue_id, str) or not 0 < len(issue_id) <= 256 or event.get('id') != issue_id:
                     continue
                 if isinstance(system, dict) and system.get('sourceSessionId') not in (None, sid):
                     continue
-                rows.append({k: row[k] for k in ('seq', 'event', 'receivedAt', 'status') if k in row})
+                if (type(row.get('seq')) is not int or row['seq'] < 0
+                        or any(k in system and system[k] != correlation.get(k) for k in ('workerId', 'taskId'))):
+                    continue
+                projected = {'id': issue_id, 'type': 'runtime.issue.v1',
+                    'payload': {'issueId': issue_id, 'adapter': 'codex', 'classification': 'codex_quota_exhausted',
+                                'confidence': 'structured', 'correlation': correlation},
+                    'system': {k: system[k] for k in ('sessionId', 'sourceSessionId', 'workerId', 'taskId') if k in system}}
+                rows.append({'seq': row.get('seq'), 'event': projected})
             else:
                 rows.append(row)
     # Return only deliberately supported fields. Global storage/count metadata
@@ -259,9 +289,13 @@ def bind(runtime, root):
         try:
             profile = await io(authenticate, root, name, credential)
             body = {} if body is None else body
+            from packages.web import server
+            if profile['targetMode'] == 'codex':
+                # Shallow server-owned registry, evaluated for every request.
+                sessions = await server._store_read(server.sess.list_all, load_history=False)
+                profile = dict(profile, sessions=frozenset(s.id for s in sessions if s.adapter == 'codex'))
             if not permit(profile, method, path, body):
                 return {'ok': False, 'error': {'code': 403, 'message': 'Script operation refused'}}
-            from packages.web import server
             parsed = urlsplit(path)
             route = parsed.path
             query = dict(parse_qsl(parsed.query))
@@ -290,6 +324,8 @@ def bind(runtime, root):
             detail = await server.api_get_session(sid, historyLimit=1)
             if not isinstance(detail, dict) or detail.get('id') != sid:
                 return {'error': 'Session not found'}
+            if profile['targetMode'] == 'codex' and detail.get('adapter') != 'codex':
+                return {'ok': False, 'error': {'code': 403, 'message': 'Script operation refused'}}
             keys = ('id', 'adapter', 'workerId', 'workerStatus', 'historyEpoch',
                     'historyRevision', 'queuePaused', 'illegalOffline')
             result = {key: detail[key] for key in keys if key in detail}
@@ -301,10 +337,10 @@ def bind(runtime, root):
                 diagnostic = last.get('reportDiagnostic')
                 if isinstance(diagnostic, dict) and isinstance(diagnostic.get('runtimeIssue'), dict):
                     issue = diagnostic['runtimeIssue']
-                    corr = issue.get('correlation')
-                    if (isinstance(corr, dict) and corr.get('sessionId') == sid
-                            and corr.get('sourceSessionId') in (None, sid)):
-                        result['lastResult']['reportDiagnostic'] = {'runtimeIssue': issue}
+                    corr = _correlation(issue.get('correlation'), sid)
+                    issue_id = issue.get('issueId')
+                    if corr is not None and isinstance(issue_id, str) and 0 < len(issue_id) <= 256:
+                        result['lastResult']['reportDiagnostic'] = {'runtimeIssue': {'issueId': issue_id, 'correlation': corr}}
             else:
                 result['lastResult'] = None
             return result
