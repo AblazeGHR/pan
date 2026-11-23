@@ -113,6 +113,7 @@ POSIX 实现（`setsid`/进程组、SIGTERM→SIGKILL、`ps`/`libproc` 身份）
 | `service.lifecycle` | 可用 | 不可用 | 不可用 | UI Exit/Restart 依赖 main_lifecycle supervisor |
 | `processOwner` | 可用 | 不可用 | 不可用 | POSIX `ProcessOwner` 由 Phase B/C 实现后改表 |
 | `secretStore` | 可用 | 不可用 | 不可用 | 终端秘密存储使用 DPAPI |
+| `script.localIpc` | 可用 | 不可用 | 不可用 | 独立 owner-only 管道，创建时拒绝远程客户端；凭据使用用户域 DPAPI |
 | `fileManager.reveal` | 运行时探测 | 运行时探测 | 运行时探测 | 需要 Explorer / `open` / xdg-open 与桌面会话；探针为 false 时 API `501`、按钮禁用 |
 | `fileDialog.native` | 可用 | 不可用 | 不可用 | 原生文件/目录选择框依赖固定 PowerShell + WinForms(STA) helper 与交互式桌面；不支持时 UI 禁用新按钮，API 返回 `status: unavailable` |
 

@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -123,6 +124,33 @@ class Pan:
                     raise Uncertain("ambiguous worker inventory")
                 result[sid] = {"workerId": worker["workerId"], "generation": worker["generation"],
                                "status": worker["status"]}
+        return result
+
+
+class PanScriptIPC(Pan):
+    """Explicit IPC mode: never fall back to Bearer or network HTTP."""
+    def __init__(self, root, profile):
+        self.root = Path(root)
+        self.profile = profile
+
+    def request(self, method, path, body=None):
+        from packages.web.script_auth import load_client
+        from packages.plugins.ipc import request as ipc_request
+        try:
+            locator = json.loads((self.root / 'script-ipc.json').read_text(encoding='utf-8'))
+            address = locator['address']
+            pid = locator.get('pid')
+            if (os.name != 'nt' or type(pid) is not int or pid <= 0 or not isinstance(address, str)
+                    or not re.fullmatch(r'\\\\\.\\pipe\\pan-script-' + str(pid) + r'-[0-9a-f]{32}', address)):
+                raise ValueError('invalid locator')
+            result = ipc_request({'operation': 'script_http', 'session_id': '',
+                'profile': self.profile, 'credential': load_client(self.root, self.profile),
+                'method': method, 'path': path, 'body': body or {}}, address=address)
+        except Exception:
+            raise Uncertain('Script IPC request unconfirmed') from None
+        result = _object(result, 'Script IPC')
+        if result.get('ok') is False and isinstance(result.get('error'), dict) and result['error'].get('code') == 403:
+            raise AuthDenied('Script IPC authorization denied')
         return result
 
 
@@ -585,6 +613,8 @@ def main(argv=None):
     parser.add_argument("--api", help="explicit Pan base URL")
     parser.add_argument("--ledger", required=True, type=Path, help="dedicated durable ledger")
     parser.add_argument("--bridge-data", type=Path, help="cc-switch bridge data directory")
+    parser.add_argument('--script-profile', help='named local IPC profile')
+    parser.add_argument('--script-data-dir', type=Path, help='Pan data root for script profile and IPC locator')
     parser.add_argument("--preflight-ledger", action="store_true", help="read-only historical reconciliation list; no network or writes")
     parser.add_argument("--execute", action="store_true", help="enable ledger and account/Worker effects")
     args = parser.parse_args(argv)
@@ -599,14 +629,20 @@ def main(argv=None):
         except (OSError, ValueError, KeyError, TypeError, Uncertain) as exc:
             print(f'preflight stopped: {type(exc).__name__}', file=sys.stderr)
             return 1
-    if not args.api or not args.bridge_data:
-        parser.error('--api and --bridge-data are required for scanning')
+    if not args.bridge_data or (not args.script_profile and not args.api):
+        parser.error('--bridge-data and either --api or --script-profile are required')
+    if args.script_profile and (not args.script_data_dir or args.api):
+        parser.error('--script-profile requires --script-data-dir and excludes --api')
     try:
         with ledger_lock(args.ledger, args.execute):
             ledger = Ledger(args.ledger, args.execute)
             # Do not pass the user's Bearer to the cc-switch child process.
             bearer = os.environ.pop("PAN_ROTATION_BEARER", None)
-            api = Pan(args.api, bearer)
+            if args.script_profile:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                api = PanScriptIPC(args.script_data_dir, args.script_profile)
+            else:
+                api = Pan(args.api, bearer)
             observe(api, ledger)
             if ledger.data["batches"]:
                 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

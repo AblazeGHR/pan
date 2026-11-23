@@ -327,6 +327,8 @@ async def lifespan(app: FastAPI):
                     bind_objects(plugin_runtime, app)
                     from packages.web.machine_ipc import bind as bind_core_ipc
                     bind_core_ipc(plugin_runtime, app, sess.get)
+                    from packages.web.script_auth import bind as bind_script_ipc
+                    bind_script_ipc(plugin_runtime, DATA_DIR)
                     try:
                         await automation.start()
                         from packages.interactions.runtime import bind as bind_interactions
