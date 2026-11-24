@@ -122,16 +122,25 @@ def revoke(root, name):
     _private(directory)
     _private(config)
     value = _read_json(config)
-    validate_profile(value['policy'])
+    policy = validate_profile(value['policy'])
     value['policy']['enabled'] = False
     temporary = directory / ('.revoke-' + secrets.token_hex(12))
     win_pipe.create_file_exclusive_owner_only(str(temporary), json.dumps(value).encode())
     _private(temporary)
     win_pipe.replace_file_atomic(str(temporary), str(config))
+    if policy.get('mode') == 'full-api':
+        from packages.automation.auth import UserAuth
+        from .script_full_api import _user_token
+        token = _user_token(root, name)
+        UserAuth(Path(root) / 'automation').logout('Bearer ' + token)
 
 
 def validate_profile(profile):
     """Fail closed on unsupported operations or malformed target lists."""
+    if isinstance(profile, dict) and set(profile) == {'enabled', 'mode'}:
+        if type(profile['enabled']) is not bool or profile['mode'] != 'full-api':
+            raise ValueError('invalid full API profile')
+        return {'enabled': profile['enabled'], 'mode': 'full-api'}
     if not isinstance(profile, dict) or set(profile) not in ({'enabled', 'sessions', 'rules'}, {'enabled', 'sessions', 'rules', 'targetMode'}):
         raise ValueError('invalid profile')
     mode = profile.get('targetMode', 'fixed')
@@ -289,6 +298,9 @@ def bind(runtime, root):
         try:
             profile = await io(authenticate, root, name, credential)
             body = {} if body is None else body
+            if profile.get('mode') == 'full-api':
+                from .script_full_api import dispatch
+                return await dispatch(root, name, method, path, body)
             from packages.web import server
             if profile['targetMode'] == 'codex':
                 # Shallow server-owned registry, evaluated for every request.

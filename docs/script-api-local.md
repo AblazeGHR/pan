@@ -1,5 +1,71 @@
 # Local script API profile (Windows)
 
+## Full API profile
+
+An owner may explicitly create a separate **full-api** profile for local
+scripts. It has the same effective authority as the authenticated Pan user,
+including operations outside the rotation watcher; use it only for trusted
+scripts. No full profile exists by default. Existing fixed and Codex-scoped
+profiles keep their rules and are never implicitly promoted.
+
+Run the following as the same Windows user as Pan, using its data directory:
+
+```powershell
+python -m packages.web.script_full_api init --data-dir <pan-data-dir> --profile my-script
+```
+
+The helper prompts for the Pan administrator password without putting it in
+arguments, creates the usual owner-only script credential, and logs in through
+the existing UserAuth service. The resulting separate UserAuth session is
+encrypted with user-scoped DPAPI in the private profile directory. Requests
+must pass both the local-only script pipe's profile check and the normal ASGI
+user authentication and endpoint gates. No administrator browser token is
+needed. A password change or UserAuth session revocation also invalidates the
+profile's UserAuth session. A session may expire (normally after 12 hours if
+the user session duration is unset); renew interactively with:
+
+```powershell
+python -m packages.web.script_full_api renew --data-dir <pan-data-dir> --profile my-script
+```
+
+From the reviewed checkout, an external Python script can use the existing
+local instance locator without accessing a token directly:
+
+```python
+import json
+from packages.web.script_full_api import request
+
+reply = request(r'C:\path\to\pan-data', 'my-script', 'GET', '/api/automation/authorization')
+print(reply['status'], json.loads(reply['content']))
+reply = request(r'C:\path\to\pan-data', 'my-script', 'POST', '/api/sessions',
+                json.dumps({'name': 'Example', 'adapter': 'codex'}).encode(),
+                {'Content-Type': 'application/json'})
+print(reply['status'], json.loads(reply['content']))
+```
+
+The selected `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`
+methods dispatch to the normal `/api/` routes, with query strings and byte
+bodies (including multipart). The return value contains the actual HTTP status,
+body bytes, and selected response headers. The existing IPC frame bounds each
+request and response body to 1,200,000 bytes; there is no streaming, WebSocket,
+redirect following, non-API routing or TCP listener. Authorization, Cookie,
+Origin, Host, hop-by-hop, proxy and caller identity headers are not accepted;
+the lifecycle expected-instance headers are allowed. Endpoints requiring an
+excluded header retain their normal denial; API routes that require a session
+or an Origin beyond ordinary UserAuth may therefore not be usable through this
+transport. HTTP 401/403 and application errors remain real responses, not
+success. If a response is lost or exceeds the IPC limit, an earlier write may
+already have occurred; check the original operation before any retry. No profile credential or user session is passed in argv, general Job
+environment, logs or child process environment.
+
+Revoke with `python -m packages.web.script_auth revoke --data-dir <pan-data-dir>
+--profile my-script`. This disables the profile and logs out its UserAuth
+session; in-flight calls may already have passed authentication. If setup is
+interrupted, inspect the private profile directory rather than automatically
+overwriting an existing identity.
+
+## Scoped watcher profile
+
 This optional profile is disabled until an owner creates it. It uses the
 dedicated local-only IPC, not the general plugin pipe, a network HTTP credential or browser login.
 It does not change Agent, Browser, QQ or WeChat permissions. The supported
