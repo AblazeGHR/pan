@@ -380,6 +380,92 @@ def test_real_runtime_issue_mapping_can_be_correlated():
     assert rotate.correlate(rotate.valid_issue(event), detail(event)) == "matched"
 
 
+def ordinary_issue(i='ordinary'):
+    from packages.core.runtime_issues import map_runtime_issue
+    return map_runtime_issue({'type':'error', 'error':{'code':'usage_limit_reached'}},
+        adapter='codex', metadata={'sessionId':'s1', 'workerId':'w1', 'generation':1,
+            'executionSeq':3, 'runtimeEpoch':'e1', 'threadId':'thread', 'turnId':'turn'})['event']
+
+
+def ordinary_detail(event):
+    c = event['payload']['correlation']
+    return {'id':'s1', 'adapter':'codex', 'workerId':'w1', 'workerStatus':'idle',
+        'historyEpoch':'history1', 'historyRevision':7, 'queuePaused':False, 'illegalOffline':False,
+        'lastResult':{'status':'error', 'terminalKey':'term1', 'workerId':c['workerId'],
+            'generation':c['generation'], 'executionSeq':c['executionSeq'], 'taskSeq':None, 'taskId':None,
+            'historyEpoch':'history1', 'historyRevision':7,
+            'reportDiagnostic':{'runtimeIssue':copy.deepcopy(event['payload'])}}}
+
+
+def test_ordinary_no_task_sequence_batches_only_new_matching_terminal(service, tmp_path):
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
+    event = ordinary_issue()
+    state['events'] = [{'seq':1, 'event':event}]
+    rotate.observe(api, ledger)
+    assert ledger.data['cursor'] == 1 and not ledger.data['batches']
+    event2 = copy.deepcopy(event)
+    event2['id'] = event2['payload']['issueId'] = 'new-issue'
+    state['events'].append({'seq':2, 'event':event2})
+    state['details']['s1'] = ordinary_detail(event2)
+    rotate.observe(api, ledger)
+    assert ledger.data['seen']['new-issue']['outcome'] == 'matched'
+    assert len(ledger.data['batches']) == 1
+    assert len(ledger.data['batches'][0]['targets']) == 1
+    rotate.observe(api, rotate.Ledger(tmp_path / 'ledger.json', True))
+    assert len(state['posts']) == 0
+
+
+def test_ordinary_projected_event_and_duplicate_terminal(service, tmp_path):
+    from packages.web.script_auth import project_collection
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
+    rotate.observe(api, ledger)
+    first = ordinary_issue()
+    first['id'] = first['payload']['issueId'] = 'ordinary-first'
+    second = copy.deepcopy(first)
+    second['id'] = second['payload']['issueId'] = 'ordinary-second'
+    profile = {'sessions':frozenset({'s1'})}
+    rows = project_collection(profile, '/api/automation/events?after=0&limit=100', {
+        'events':[{'seq':1, 'event':first}, {'seq':2, 'event':second}], 'nextAfter':2})['events']
+    assert len(rows) == 2 and all(rotate.valid_issue(row['event']) for row in rows)
+    state['events'], state['details']['s1'] = rows[:1], ordinary_detail(first)
+    rotate.observe(api, ledger)
+    state['events'], state['details']['s1'] = rows, ordinary_detail(second)
+    rotate.observe(api, ledger)
+    assert len(ledger.data['batches']) == 1
+    assert len(ledger.data['batches'][0]['targets']) == 1
+    assert ledger.data['cursor'] == 2 and len(ledger.data['seen']) == 2
+
+
+@pytest.mark.parametrize('field,value', [
+    ('workerId','other'), ('generation',2), ('executionSeq',4), ('taskSeq',2), ('taskId','other'),
+])
+def test_ordinary_terminal_conflicting_identity_is_stale(field, value):
+    event = ordinary_issue()
+    candidate = rotate.valid_issue(event)
+    assert candidate is not None
+    result = ordinary_detail(event)
+    result['lastResult'][field] = value
+    assert rotate.correlate(candidate, result) == 'stale'
+
+
+def test_ordinary_epoch_and_optional_task_fields_fail_closed():
+    event = ordinary_issue()
+    candidate = rotate.valid_issue(event)
+    assert candidate is not None
+    result = ordinary_detail(event)
+    del result['lastResult']['taskSeq']
+    del result['lastResult']['taskId']
+    assert rotate.correlate(candidate, result) == 'matched'
+    result['lastResult']['reportDiagnostic']['runtimeIssue']['correlation']['runtimeEpoch'] = 'different'
+    assert rotate.correlate(candidate, result) == 'stale'
+    for field, invalid in [('taskSeq', None), ('taskSeq', True), ('taskSeq', 0), ('taskId', ''), ('taskId', 4)]:
+        bad = copy.deepcopy(event)
+        bad['payload']['correlation'][field] = invalid
+        assert rotate.valid_issue(bad) is None
+
+
 @pytest.mark.parametrize("changes", [
     {"adapter": "cbc"}, {"confidence": "adapter_text"},
     {"classification": "codex_capacity"}, {"classification": "provider_rate_limited"},

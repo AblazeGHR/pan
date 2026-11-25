@@ -162,11 +162,16 @@ def valid_issue(event):
             "codex", "codex_quota_exhausted", "structured"):
         return None
     c = p.get("correlation")
-    if not isinstance(c, dict) or not isinstance(p.get("issueId"), str) or event.get("id") != p["issueId"]:
+    if not isinstance(c, dict) or not isinstance(p.get("issueId"), str) or not p["issueId"] or event.get("id") != p["issueId"]:
         return None
     if any(not isinstance(c.get(k), str) or not c[k] for k in ("sessionId", "workerId", "runtimeEpoch")):
         return None
-    if any(type(c.get(k)) is not int or c[k] < 1 for k in ("generation", "taskSeq", "executionSeq")):
+    if any(type(c.get(k)) is not int or c[k] < 1 for k in ("generation", "executionSeq")):
+        return None
+    # Ordinary executions omit taskSeq/taskId from runtime.issue; a supplied
+    # task identity must still be well formed and match the persisted result.
+    if ("taskSeq" in c and (type(c["taskSeq"]) is not int or c["taskSeq"] < 1)
+            or "taskId" in c and (not isinstance(c["taskId"], str) or not c["taskId"])):
         return None
     system = event.get("system", {})
     if not isinstance(system, dict) or any(k in system and system[k] != c.get(k) for k in ("sessionId", "workerId", "taskId")):
@@ -182,8 +187,10 @@ def correlate(issue, detail):
     last = detail.get("lastResult")
     if not isinstance(last, dict):
         return "pending"
-    keys = ("workerId", "generation", "taskSeq", "executionSeq")
-    if any(last.get(k) != c[k] for k in keys) or (c.get("taskId") is not None and last.get("taskId") != c["taskId"]):
+    keys = ("workerId", "generation", "executionSeq", "taskSeq", "taskId")
+    if (any(last.get(k) != c.get(k) for k in keys)
+            or any(type(last.get(k)) is not int for k in ("generation", "executionSeq"))
+            or (last.get("taskSeq") is not None and type(last["taskSeq"]) is not int)):
         # The worker may still be finishing and lastResult can be the previous run.
         if detail.get("workerId") == c["workerId"] and detail.get("workerStatus") == "running":
             return "pending"
