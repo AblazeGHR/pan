@@ -56,7 +56,7 @@ def access_key():
 
 
 @pytest.fixture(scope="module")
-def remote_gateway(access_key):
+def remote_gateway_server(access_key):
     """Run the real gateway app once with a locally generated Access key."""
     import uvicorn
 
@@ -129,7 +129,7 @@ def remote_gateway(access_key):
         evidence.write_text(json.dumps({"host": "127.0.0.1", "port": port, "pid": os.getpid(), "synthetic_access_key": True}), encoding="utf-8")
         # Expose only the fixture JWKS address, never a production override.
         mp.setenv('PAN_TEST_REMOTE_JWKS_URL', f'http://127.0.0.1:{jwks.server_port}/cdn-cgi/access/certs')
-        yield f"http://127.0.0.1:{port}/mcp", _access_token(key)
+        yield f"http://127.0.0.1:{port}/mcp"
     finally:
         if server is not None:
             server.should_exit = True
@@ -154,6 +154,45 @@ def remote_gateway(access_key):
         jwks.server_close()
         jwks_thread.join(5)
         assert not jwks_thread.is_alive()
+
+
+@pytest.fixture
+def remote_gateway(remote_gateway_server, access_key):
+    # Gateway/JWKS startup is shared; authentication lifetime is per test.
+    # A whole module can exceed the unchanged synthetic token's 300s TTL.
+    return remote_gateway_server, _access_token(access_key)
+
+
+def test_remote_gateway_refreshes_identity_after_module_age(
+        remote_gateway_server, access_key, monkeypatch, request):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    old = _access_token(access_key)
+    old_claims = pyjwt.decode(old, options={'verify_signature': False})
+    future = old_claims['iat'] + 301
+
+    class VerificationClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(future, tz=tz)
+
+    # Advance only this test module's minting clock and PyJWT's verifier,
+    # leaving OS time, transport deadlines and the shared server untouched.
+    monkeypatch.setattr(sys.modules[__name__], 'time', SimpleNamespace(time=lambda: future))
+    monkeypatch.setattr(pyjwt.api_jwt, 'datetime', VerificationClock)
+    expired = httpx.post(remote_gateway_server, json={}, headers={TOKEN_HEADER: old})
+    assert expired.status_code == 401
+    assert expired.json() == {'error': 'Invalid Access identity'}
+    url, fresh = request.getfixturevalue('remote_gateway')
+    assert url == remote_gateway_server
+    claims = pyjwt.decode(fresh, access_key.public_key(), algorithms=['RS256'],
+                         issuer=ISSUER, audience=AUDIENCE)
+    assert claims['iat'] == future and claims['exp'] == future + 300
+    assert fresh != old
+    assert _mcp_list_tools(url, fresh)
+    # Minting a fresh fixture identity must not revive the expired one.
+    assert httpx.post(url, json={}, headers={TOKEN_HEADER: old}).status_code == 401
 
 
 def _mcp_call(url, token, name, arguments):
