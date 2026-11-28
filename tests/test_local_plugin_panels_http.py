@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+from urllib.parse import urlsplit
 
 import psutil
 import pytest
@@ -77,6 +79,31 @@ def _open_entry(page, name: str) -> None:
     raise AssertionError(f"view entry {name!r} was not reachable")
 
 
+def _open_settings(page, browser_events, page_errors):
+    """Keep the original click deadline; explain a failed shell entry."""
+    try:
+        page.get_by_title("App settings", exact=True).click()
+    except Exception as exc:
+        # Capture only the owned page's rendered text and request metadata.
+        # Never retain input values, Cookies, credentials or response bodies.
+        diagnostic = {"url": page.url, "title": page.title(),
+                      "renderedText": page.locator("body").inner_text(),
+                      "pageErrors": list(page_errors), "events": list(browser_events)}
+        for path in ("/api/automation/session", "/api/job-maintenance/status"):
+            try:
+                response = page.request.get(urlsplit(page.url)._replace(path=path, query="", fragment="").geturl(), timeout=5000)
+                state = {"status": response.status}
+                if response.ok:
+                    body = response.json()
+                    state.update({key: body[key] for key in ("authenticated", "mode", "ready") if key in body})
+                diagnostic[path] = state
+            except Exception as probe_error:
+                diagnostic[path] = {"probeError": type(probe_error).__name__}
+        (EVIDENCE / "shell-failure.json").write_text(json.dumps(diagnostic, indent=2), encoding="utf-8")
+        page.screenshot(path=str(EVIDENCE / "shell-failure.png"), full_page=True)
+        raise AssertionError("App settings entry failed: " + json.dumps(diagnostic, ensure_ascii=True)) from exc
+
+
 def _owned_processes(root: Path) -> list[int]:
     needle = str(root).lower()
     found = []
@@ -91,8 +118,9 @@ def _owned_processes(root: Path) -> list[int]:
 
 
 @pytest.mark.timeout(180)
-def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tmp_path):
+def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tmp_path, monkeypatch):
     assert PORT not in {8767, 8768}, "run via scripts/run_tests_isolated.py"
+    monkeypatch.setattr(sys.modules[__name__], 'EVIDENCE', tmp_path / 'browser-evidence')
     data = tmp_path / "owned-local-panel"
     data.mkdir()
     plugin_dir = _copy_react_example(tmp_path / "react-console")
@@ -126,10 +154,17 @@ def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tm
                 browser = playwright.chromium.launch(headless=True, executable_path=executable)
             page = browser.new_page(viewport={"width": 1280, "height": 960})
             page.on("pageerror", lambda error: page_errors.append(str(error)))
+            browser_events = []
+            page.on("response", lambda response: browser_events.append({
+                "path": urlsplit(response.url).path, "status": response.status}))
+            page.on("requestfailed", lambda request: browser_events.append({
+                "failedPath": urlsplit(request.url).path, "error": request.failure}))
+            page.on("console", lambda message: browser_events.append({"consoleError": message.text})
+                    if message.type == "error" else None)
             page.goto(runtime.base_url + "/react/")
             from tests.support.auth_credentials import login_page
             login_page(page, runtime.test_password)
-            page.get_by_title("App settings", exact=True).click()
+            _open_settings(page, browser_events, page_errors)
             dialog = page.get_by_role("dialog", name="App Settings")
             dialog.get_by_role("tab", name="Plugins", exact=True).click()
             region = dialog.get_by_role("region", name="Local plugin panels")
@@ -160,7 +195,7 @@ def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tm
             # Rebuild while the old page is open. Its lazy chunk was never
             # requested, so requesting it after the rebuild exercises A's URL.
             (plugin_dir / "src" / "lazy.jsx").write_text("export default 'Bundle B';\n", encoding="utf-8")
-            page.get_by_title("App settings", exact=True).click()
+            _open_settings(page, browser_events, page_errors)
             dialog = page.get_by_role("dialog", name="App Settings")
             dialog.get_by_role("tab", name="Plugins", exact=True).click()
             region = dialog.get_by_role("region", name="Local plugin panels")
@@ -194,7 +229,7 @@ def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tm
             # A failing rebuild keeps the active B build and its URL.
             (plugin_dir / "build.mjs").write_text(
                 "console.error('intentional build failure');\nprocess.exit(3);\n", encoding="utf-8")
-            page.get_by_title("App settings", exact=True).click()
+            _open_settings(page, browser_events, page_errors)
             dialog = page.get_by_role("dialog", name="App Settings")
             dialog.get_by_role("tab", name="Plugins", exact=True).click()
             region = dialog.get_by_role("region", name="Local plugin panels")
@@ -210,7 +245,7 @@ def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tm
             expect(frame.get_by_text("Bundle B", exact=True)).to_be_visible(timeout=10_000)
 
             # Disable removes serving; Unbuild drops only host copies.
-            page.get_by_title("App settings", exact=True).click()
+            _open_settings(page, browser_events, page_errors)
             dialog = page.get_by_role("dialog", name="App Settings")
             dialog.get_by_role("tab", name="Plugins", exact=True).click()
             region = dialog.get_by_role("region", name="Local plugin panels")
