@@ -79,29 +79,99 @@ def _open_entry(page, name: str) -> None:
     raise AssertionError(f"view entry {name!r} was not reachable")
 
 
+def _diagnostic_path(url):
+    path = urlsplit(url).path
+    allowed = {'/react/', '/api/automation/login', '/api/automation/session',
+               '/api/job-maintenance/status', '/api/plugin-panels', '/api/plugins/panels'}
+    if path in allowed:
+        return path
+    if path.startswith('/react/assets/'):
+        return '/react/assets/<asset>'
+    return '<other-path>'
+
+
 def _open_settings(page, browser_events, page_errors):
-    """Keep the original click deadline; explain a failed shell entry."""
+    """Best-effort bounded diagnostics must never replace the click failure."""
     try:
         page.get_by_title("App settings", exact=True).click()
     except Exception as exc:
-        # Capture only the owned page's rendered text and request metadata.
-        # Never retain input values, Cookies, credentials or response bodies.
-        diagnostic = {"url": page.url, "title": page.title(),
-                      "renderedText": page.locator("body").inner_text(),
-                      "pageErrors": list(page_errors), "events": list(browser_events)}
-        for path in ("/api/automation/session", "/api/job-maintenance/status"):
-            try:
-                response = page.request.get(urlsplit(page.url)._replace(path=path, query="", fragment="").geturl(), timeout=5000)
-                state = {"status": response.status}
-                if response.ok:
-                    body = response.json()
-                    state.update({key: body[key] for key in ("authenticated", "mode", "ready") if key in body})
-                diagnostic[path] = state
-            except Exception as probe_error:
-                diagnostic[path] = {"probeError": type(probe_error).__name__}
-        (EVIDENCE / "shell-failure.json").write_text(json.dumps(diagnostic, indent=2), encoding="utf-8")
-        page.screenshot(path=str(EVIDENCE / "shell-failure.png"), full_page=True)
-        raise AssertionError("App settings entry failed: " + json.dumps(diagnostic, ensure_ascii=True)) from exc
+        diagnostic = {'pageErrorCount': len(page_errors), 'events': browser_events[-40:]}
+        try:
+            diagnostic['path'] = _diagnostic_path(page.url)
+            for name, locator in (
+                ('settingsVisible', page.get_by_title('App settings', exact=True)),
+                ('loginVisible', page.get_by_role('heading', name='登录 Pan', exact=True)),
+                ('maintenanceVisible', page.get_by_role('heading', name='Job Maintenance mode', exact=True)),
+                ('unverifiedVisible', page.get_by_text('Startup state is unverified. Refresh to check again.', exact=True))):
+                try:
+                    diagnostic[name] = locator.is_visible()
+                except Exception:
+                    diagnostic[name] = 'probe-failed'
+            for path in ('/api/automation/session', '/api/job-maintenance/status'):
+                try:
+                    response = page.request.get(urlsplit(page.url)._replace(path=path, query='', fragment='').geturl(), timeout=5000)
+                    state = {'status': response.status}
+                    if response.ok:
+                        body = response.json()
+                        for key in ('authenticated', 'ready'):
+                            if type(body.get(key)) is bool:
+                                state[key] = body[key]
+                        if body.get('mode') in ('active', 'maintenance', 'unverified'):
+                            state['mode'] = body['mode']
+                    diagnostic[path] = state
+                except Exception:
+                    diagnostic[path] = {'probe': 'failed'}
+        except Exception:
+            diagnostic['pageProbe'] = 'failed'
+        try:
+            (EVIDENCE / 'shell-failure.json').write_text(json.dumps(diagnostic, indent=2), encoding='utf-8')
+        except Exception:
+            diagnostic['artifactWrite'] = 'failed'
+        exc.add_note('App settings diagnostic: ' + json.dumps(diagnostic, ensure_ascii=True))
+        raise
+
+
+@pytest.mark.parametrize('broken_probes', [False, True])
+def test_settings_failure_diagnostic_preserves_timeout_and_excludes_secrets(tmp_path, monkeypatch, broken_probes):
+    from types import SimpleNamespace
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+    secret = 'synthetic-password-cookie-token-private-query'
+    original = BrowserTimeout('original App settings click timeout')
+    class Control:
+        def click(self):
+            raise original
+        def is_visible(self):
+            if broken_probes:
+                raise RuntimeError(secret)
+            return False
+    def probe(url, **kwargs):
+        assert secret not in url
+        if broken_probes:
+            raise RuntimeError(secret)
+        return SimpleNamespace(status=200, ok=True, json=lambda: {
+            'authenticated':False, 'ready':True, 'mode':'active', 'token':secret,
+            'message':secret})
+    page = SimpleNamespace(url='http://127.0.0.1:12345/react/?key='+secret+'#'+secret,
+        get_by_title=lambda *a, **kw: Control(), get_by_role=lambda *a, **kw: Control(),
+        get_by_text=lambda *a, **kw: Control(), request=SimpleNamespace(get=probe))
+    destination = tmp_path/'diagnostic'
+    if broken_probes:
+        destination.write_text('not a directory', encoding='utf-8')
+    else:
+        destination.mkdir()
+    monkeypatch.setattr(sys.modules[__name__], 'EVIDENCE', destination)
+    with pytest.raises(BrowserTimeout) as caught:
+        _open_settings(page, [{'path':'/api/automation/session', 'status':401}], ['pageerror'])
+    assert caught.value is original
+    notes = ''.join(original.__notes__)
+    assert 'App settings diagnostic' in notes and 'original App settings click timeout' in str(caught.value)
+    assert secret not in notes and '?key=' not in notes and '#' not in notes
+    if broken_probes:
+        assert 'probe-failed' in notes and 'artifactWrite' in notes
+    else:
+        saved = (destination/'shell-failure.json').read_text(encoding='utf-8')
+        assert secret not in saved
+        assert json.loads(saved)['path'] == '/react/'
 
 
 def _owned_processes(root: Path) -> list[int]:
@@ -153,13 +223,13 @@ def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tm
                 assert executable, "no production Chromium is installed for this Playwright revision"
                 browser = playwright.chromium.launch(headless=True, executable_path=executable)
             page = browser.new_page(viewport={"width": 1280, "height": 960})
-            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.on("pageerror", lambda error: page_errors.append("pageerror"))
             browser_events = []
             page.on("response", lambda response: browser_events.append({
-                "path": urlsplit(response.url).path, "status": response.status}))
+                "path": _diagnostic_path(response.url), "status": response.status}))
             page.on("requestfailed", lambda request: browser_events.append({
-                "failedPath": urlsplit(request.url).path, "error": request.failure}))
-            page.on("console", lambda message: browser_events.append({"consoleError": message.text})
+                "failedPath": _diagnostic_path(request.url)}))
+            page.on("console", lambda message: browser_events.append({"consoleError": True})
                     if message.type == "error" else None)
             page.goto(runtime.base_url + "/react/")
             from tests.support.auth_credentials import login_page
