@@ -417,13 +417,37 @@ def inspect_quota(ledger, bridge, now=time.time):
     return decision
 
 
-def _continuation_safe(detail, target):
+def _latest_limit_terminal(detail, target):
+    """Check the current business terminal, ignoring report-only revisions."""
     last = detail.get("lastResult")
-    return (detail.get("id") == target["targetSessionId"] and detail.get("adapter") == "codex"
-            and isinstance(last, dict) and last.get("terminalKey") == target["terminalKey"]
-            and detail.get("historyEpoch") == target["historyEpoch"]
-            and detail.get("historyRevision") == target["historyRevision"]
-            and detail.get("queuePaused") is False and detail.get("illegalOffline") is False)
+    trigger = target.get("trigger") if isinstance(target, dict) else None
+    expected = trigger.get("correlation") if isinstance(trigger, dict) else None
+    diagnostic = last.get("reportDiagnostic") if isinstance(last, dict) else None
+    issue = diagnostic.get("runtimeIssue") if isinstance(diagnostic, dict) else None
+    correlation = issue.get("correlation") if isinstance(issue, dict) else None
+    if (detail.get("id") != target.get("targetSessionId") or detail.get("adapter") != "codex"
+            or detail.get("historyEpoch") != target.get("historyEpoch")
+            or not isinstance(last, dict) or last.get("status") != "error"
+            or last.get("terminalKey") != target.get("terminalKey")
+            or not isinstance(issue, dict) or issue.get("issueId") != (trigger or {}).get("issueId")
+            or ("adapter" in issue and issue.get("adapter") != "codex")
+            or ("classification" in issue and issue.get("classification") != "codex_quota_exhausted")
+            or ("confidence" in issue and issue.get("confidence") != "structured")
+            or not isinstance(expected, dict)
+            or not isinstance(correlation, dict)):
+        return False
+    for key in ("sessionId", "workerId", "generation", "executionSeq", "taskSeq", "taskId", "runtimeEpoch"):
+        if key in expected and correlation.get(key) != expected.get(key):
+            return False
+        if key in expected and key in last and last.get(key) != expected.get(key):
+            return False
+    return True
+
+
+def _continuation_safe(detail, target):
+    return (_latest_limit_terminal(detail, target)
+            and detail.get("queuePaused") is False
+            and detail.get("illegalOffline") is False)
 
 
 def reconcile(api, bridge, ledger, now=time.time):

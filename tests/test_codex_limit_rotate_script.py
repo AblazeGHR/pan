@@ -655,7 +655,7 @@ def test_http_recovery_switch_then_restart_and_enqueue_once(service, tmp_path):
 
 
 @pytest.mark.parametrize("change,value", [
-    ("historyRevision", 8), ("illegalOffline", True), ("queuePaused", True),
+    ("illegalOffline", True), ("queuePaused", True),
 ])
 def test_continuation_skips_changed_or_blocked_session(service, tmp_path, change, value):
     api, state = service
