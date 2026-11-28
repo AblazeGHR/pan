@@ -589,6 +589,35 @@ def test_owned_runtime_issue_to_conditional_wake_end_to_end(tmp_path, monkeypatc
         source = session.create(name='fixture-manager', adapter='cbc')
         target = session.create(name='fixture-ta', adapter='codex')
         other = session.create(name='fixture-other-codex', adapter='codex')
+        # The offline branch really schedules recovery, even with
+        # auto_spawn=False. Control that boundary instead of accidentally
+        # starting an installed provider and racing its queue consumption.
+        for name in ('workers', '_workers_by_session', '_recovery_tasks'):
+            monkeypatch.setattr(worker, name, {})
+        monkeypatch.setattr(worker, '_recovery_required', set())
+        recovery_entered = asyncio.Event()
+        release_recovery = asyncio.Event()
+        recovered = asyncio.Event()
+        writes = []
+        async def synthetic_handoff(w, text, source, s, *, on_handoff):
+            assert s is target and w.generation == 1
+            writes.append(text)
+            assert await on_handoff()
+        async def synthetic_successor(sid):
+            assert sid == target.id
+            recovery_entered.set()
+            await release_recovery.wait()
+            successor = worker.Worker(worker_id='fixture-successor', session_id=sid,
+                adapter=CodexAdapter(), status='running', generation=1,
+                process=None, pending_signal=asyncio.Queue())
+            worker.workers[successor.worker_id] = successor
+            unit = worker._select_queue_unit(target)
+            assert unit and len(unit) == 1
+            await worker._deliver_queue_unit(successor, target, unit)
+            recovered.set()
+            return successor
+        monkeypatch.setattr(worker, 'create_worker', synthetic_successor)
+        monkeypatch.setattr(worker, '_consumer_stream', synthetic_handoff)
         service = Service(root / 'automation', worker, lambda *_: None)
         service.events.initialize()
         service.started = True
@@ -677,7 +706,45 @@ def test_owned_runtime_issue_to_conditional_wake_end_to_end(tmp_path, monkeypatc
             assert receipt['status'] == 'queued' and receipt['queueItemId'] == continuation['queueItemId']
             assert await asyncio.to_thread(rotate.main, args) == 0
             assert len(target.queue_pending) == 1
+            assert target.queue_pending[0]['id'] == continuation['queueItemId']
+            assert json.loads(ledger.read_text())['batches'][0]['targets'][0]['continuation'] == continuation
+            if current_used == 10:
+                await asyncio.wait_for(recovery_entered.wait(), 5)
+                recovery = worker._recovery_tasks[target.id]
+                assert not recovery.done() and not writes
+                # Deterministically put normal consumption between scans.
+                # A permanent queue length of one is not the no-replay contract.
+                original_item = dict(target.queue_pending[0])
+                release_recovery.set()
+                await asyncio.wait_for(recovery, 5)
+                assert recovered.is_set()
+                assert not target.queue_pending
+                assert writes == [original_item['text']]
+                sent = await asyncio.to_thread(api.continuation_receipt, target.id, continuation['clientMessageId'])
+                assert sent == {'status':'sent_to_cli', 'sessionId':target.id,
+                                'queueItemId':continuation['queueItemId']}
+                durable = json.loads((root/'sessions'/(target.id+'.json')).read_text(encoding='utf-8'))
+                assert not durable['queue_pending']
+                delivered = [row for row in target.history
+                    if continuation['queueItemId'] in row.get('queueItemIds', [])]
+                assert len(delivered) == 1
+                assert delivered[0]['clientMessageId'] == continuation['clientMessageId']
+                assert delivered[0]['content'] == original_item['text']
+                history = (root/'sessions'/(target.id+'.history.jsonl')).read_text(encoding='utf-8')
+                assert await asyncio.to_thread(rotate.main, args) == 0
+                assert not target.queue_pending and writes == [original_item['text']]
+                assert (root/'sessions'/(target.id+'.history.jsonl')).read_text(encoding='utf-8') == history
+                assert await asyncio.to_thread(api.continuation_receipt, target.id, continuation['clientMessageId']) == sent
+                assert json.loads(ledger.read_text())['batches'][0]['targets'][0]['continuation'] == continuation
+                (tmp_path/'recovery-proof.json').write_text(json.dumps({
+                    'continuation':continuation, 'admissionReceipt':receipt,
+                    'consumptionReceipt':sent, 'history':delivered,
+                    'writes':writes, 'durableLedger':durable['queue_delivery_ledger']}, indent=2), encoding='utf-8')
         finally:
+            tasks = list(worker._recovery_tasks.values())
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             worker.workers.pop('fixture-worker', None)
             worker.workers.pop('fixture-other-worker', None)
             runtime_issues.set_observer(None)
