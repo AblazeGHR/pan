@@ -1594,11 +1594,12 @@ class TerminalService:
         description = result.get("describe")
         facts = description.get("exit") if isinstance(description, Mapping) else None
         code = facts.get("code") if isinstance(facts, Mapping) else None
+        host_mode = getattr(getattr(state, "record", None), "host_mode", None)
         if (
             not result.get("data") and not gap and not result.get("truncated")
             and isinstance(facts, Mapping) and facts.get("seen") is True
             and facts.get("reader_done") is True and type(code) is int
-            and ((state.record.host_mode == "local-posix" and -255 <= code <= 255)
+            and ((host_mode == "local-posix" and -255 <= code <= 255)
                  or 0 <= code <= 0xFFFFFFFF)
             and int(cursor) >= int(result.get("total_bytes") or 0)
         ):

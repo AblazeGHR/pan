@@ -124,6 +124,12 @@ Rev2 red evidence and persistent corrections:
   removed. Restored test: 8 passed in 17.35s, JUnit
   `.pytest_cache/cp-x5-windows-product-restored.xml`. This does not prove the
   intermittent shutdown timeout impossible; a recurrence remains a real failure.
+- `abe3c0ae`, core run 46280970564: the dedicated POSIX run passed, but both full
+  Windows pytest shards exposed one compatibility failure in the existing natural
+  cleanup unit. The new POSIX exit-code branch read `state.record.host_mode` even
+  for a minimal test state with no `record`. The fix uses a fail-closed `getattr`
+  default (`None` retains the existing Windows code range). Local regression is
+  9 passed; the fix is carried in the next candidate SHA.
 - CI now inspects JUnit and requires the named PTY/host/owner/no-replay/product
   cases to exist once and have no skip/error/failure. That rejects capability skip
   and missing product evidence before acceptance. Chromium also waits for the real
