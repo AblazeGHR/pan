@@ -31,5 +31,8 @@ if os.environ.get('PAN_TEST_AUTH_CHANNEL_FIXTURE') == '1':
     (data / 'owned-channel-credentials.json').write_text(json.dumps({
         name: child_environment(name)['PAN_CHANNEL_CREDENTIAL'] for name in ('qq', 'wechat')
     }), encoding='utf-8')
+if os.environ.get('PAN_E2E_POLICY_FAULT'):
+    from tests.support.policy_stop_faults import install
+    install(data)
 from tests.support.isolated_http_server import main
 main()

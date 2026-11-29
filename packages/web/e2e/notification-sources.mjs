@@ -39,6 +39,8 @@ try {
   await expect(sessionSwitch).not.toBeChecked();
   await expect(sessionSwitch).toBeEnabled();
   const exclusions = behavior.getByTestId('error-notification-exclusions');
+  await expect(exclusions.getByRole('searchbox')).toBeHidden();
+  await exclusions.locator('summary').click();
   const search = exclusions.getByRole('searchbox');
   await expect(exclusions.getByRole('checkbox', { name: 'codex_error_payload · usageLimitExceeded', exact: true })).toBeVisible();
   const windowSize = await exclusions.getByLabel('Error types', { exact: true }).evaluate((el) => ({ height: el.clientHeight, scroll: el.scrollHeight, overflow: getComputedStyle(el).overflowY }));

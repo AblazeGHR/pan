@@ -44,6 +44,8 @@ try {
   await settings.getByRole('tab', { name: 'Behavior', exact: true }).click();
   const behavior = settings.getByTestId('session-error-bridge-section');
   const selector = behavior.getByTestId('error-notification-exclusions');
+  await expect(selector.getByRole('searchbox')).toBeHidden();
+  await selector.locator('summary').click();
   await selector.getByRole('searchbox').fill('tool_failure');
   const tool = selector.getByRole('checkbox', { name: 'Pan kind · tool_failure', exact: true });
   await expect(tool).toBeVisible();
@@ -100,6 +102,7 @@ try {
   await expect(globalTool).toBeEnabled();
   await page.screenshot({ path: out + '/tool-kind-notifications.png' });
   await settings.getByRole('tab', { name: 'Behavior', exact: true }).click();
+  await selector.locator('summary').click();
   await expect(selector.getByRole('checkbox', { name: 'Pan kind · tool_failure', exact: true })).toBeChecked();
   await sessionSwitch.click();
   await expect(sessionSwitch).toBeChecked();
@@ -113,6 +116,7 @@ try {
   await page.reload();
   await open();
   await page.getByRole('tab', { name: 'Behavior', exact: true }).click();
+  await page.getByTestId('session-error-bridge-section').getByTestId('error-notification-exclusions').locator('summary').click();
   await expect(page.getByTestId('session-error-bridge-section').getByRole('checkbox', { name: 'Pan kind · tool_failure', exact: true })).toBeChecked();
   expect(evidence.errors).toEqual([]);
   Object.assign(evidence, { realLogin: true, sessionOnlyExcluded: true, globalOnlyExcluded: true,
