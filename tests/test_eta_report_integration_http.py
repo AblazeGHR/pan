@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import PASSWORD
 from tests.support.authorization import authenticate_user_requests
 """Owned product HTTP + stdio MCP + deterministic CLI report handoff."""
 import asyncio
@@ -38,7 +39,8 @@ def test_trusted_locker_and_error_report_share_product_runtime(tmp_path,monkeypa
         from mcp import ClientSession,StdioServerParameters
         from mcp.client.stdio import stdio_client
         params=StdioServerParameters(command=os.sys.executable,args=['-m','packages.mcp.server'],
-            cwd=str(base.ROOT),env={**os.environ,'PAN_API_URL':rt.base_url,'PAN_AGENT_SESSION_ID':manager})
+            cwd=str(base.ROOT),env={**os.environ,'PAN_API_URL':rt.base_url,'PAN_AGENT_SESSION_ID':manager,
+                'PAN_PLUGIN_IPC':json.loads((rt.data_root/'core-ipc.json').read_text(encoding='utf-8'))['address']})
         async with stdio_client(params) as (read,write):
             async with ClientSession(read,write) as client:
                 await client.initialize()
@@ -57,7 +59,7 @@ def test_trusted_locker_and_error_report_share_product_runtime(tmp_path,monkeypa
         evidence['identity']=identity
         from tests.test_automation_core import action,trigger
         target=base._create(rt,'approved-pause-target')
-        key=(rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key=PASSWORD
         auth={'Authorization':'Bearer '+rt.request('POST','/api/automation/login',json={'key':key})['token']}
         rt.request('POST','/api/actions/actions',json={'item':action([target['id']])})
         rt.request('POST','/api/automation/triggers',headers=auth,json={'item':{

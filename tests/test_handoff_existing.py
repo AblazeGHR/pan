@@ -208,7 +208,9 @@ def test_http_existing_wiring_and_original_receipt(monkeypatch):
     a, b = pair()
     monkeypatch.setattr(server, 'broadcast', AsyncMock())
     monkeypatch.setattr(server.background_jobs, 'retarget_session_jobs', Mock(return_value={'errors': []}))
-    client = TestClient(server.app)
+    from tests.support.auth_credentials import authenticated_headers
+    from pathlib import Path
+    client = TestClient(server.app, headers=authenticated_headers(server.app, Path(sess.SESSION_DIR).parent, monkeypatch))
     body = {'handoffPrompt': 'new brief', 'targetSessionId': b.id}
     first = client.post(f'/api/sessions/{a.id}/handoff', json=body).json()
     assert first['ok'] and first['session']['id'] == b.id, first
@@ -221,7 +223,9 @@ def test_http_existing_wiring_and_original_receipt(monkeypatch):
 def test_http_ambiguous_existing_settings_do_not_modify_or_create(monkeypatch):
     a, b = pair()
     before = copy.deepcopy([a.to_dict(), b.to_dict()])
-    client = TestClient(server.app)
+    from tests.support.auth_credentials import authenticated_headers
+    from pathlib import Path
+    client = TestClient(server.app, headers=authenticated_headers(server.app, Path(sess.SESSION_DIR).parent, monkeypatch))
     for extra in ({'copySettings': None}, {'copySettings': 'false'}, {'targetSessionId': None},
                   {'copySettings': True}, {'unexpected': 'value'}):
         result = client.post(f'/api/sessions/{a.id}/handoff', json={

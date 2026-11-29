@@ -12,13 +12,17 @@ let api;
 try {
   page = await browser.newPage({viewport:{width:1280,height:1000}});
   page.on('pageerror', error => errors.push(error.message));
+  // External fonts are unrelated to this owned, offline business regression.
+  await page.route(/^https?:\/\/fonts\./, route => route.abort());
   await page.goto(base + '/react/jobs');
-  await page.getByRole('button',{name:'New Job',exact:true}).click();
-  await page.getByLabel('Local user key',{exact:true}).fill(process.env.PAN_TEST_JOB_KEY);
+  // Global authentication precedes the business tree. Exercise the actual
+  // login boundary, then keep the Job authorization assertion below.
+  await page.getByLabel('管理员密码',{exact:true}).fill(process.env.PAN_TEST_JOB_KEY);
   const loginResponse=page.waitForResponse(r=>r.url()===base+'/api/automation/login' && r.request().method()==='POST');
-  await page.getByRole('button',{name:'Log in',exact:true}).click();
-  await expect(page.getByRole('button',{name:'Log out',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'登录',exact:true}).click();
   const loggedIn=await loginResponse;
+  await page.getByRole('button',{name:'New Job',exact:true}).click();
+  await expect(page.getByRole('button',{name:'Log out',exact:true})).toBeVisible();
   expect(loggedIn.status()).toBe(200);
   const login=await loggedIn.json();
   const apiHeaders={Authorization:'Bearer '+login.token};
@@ -26,7 +30,7 @@ try {
   api=await request.newContext({extraHTTPHeaders:apiHeaders});
   const fill = async name => {
     await page.getByLabel('Name',{exact:true}).fill(name);
-    await page.getByLabel('Action reference',{exact:true}).selectOption('system_session_message');
+    await page.locator('select[aria-label="Action reference"]').selectOption('system_session_message');
     await page.getByLabel('Declared arguments (JSON)',{exact:true}).fill(JSON.stringify({sessionId:input.controlId,text:name}));
     await page.getByLabel('Trigger',{exact:true}).selectOption('immediate');
     await page.getByLabel('Complete schedule specs (JSON)',{exact:true}).fill('[]');
@@ -67,7 +71,7 @@ try {
     return data.jobs.find(job=>job.name==='Unified production complete Template')?.status;
   },{timeout:15000}).toBe('completed');
   await page.getByRole('button',{name:'New Job',exact:true}).click();
-  await page.getByLabel('Action reference',{exact:true}).selectOption('system_background_process');
+  await page.locator('select[aria-label="Action reference"]').selectOption('system_background_process');
   await page.getByLabel('Completion',{exact:true}).selectOption('monitoring');
   await page.getByLabel('Signal type',{exact:true}).fill('owned.done');
   await page.getByLabel('Recovery',{exact:true}).selectOption('on');

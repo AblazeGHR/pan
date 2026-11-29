@@ -7,3 +7,13 @@ def provision(auth):
     if not auth.path.exists():
         auth.initialize(PASSWORD)
     return PASSWORD
+
+
+def authenticated_headers(app, root, monkeypatch):
+    """Provision an isolated real user for explicit ASGI business tests."""
+    from types import SimpleNamespace
+    from packages.automation.auth import UserAuth
+    auth = UserAuth(root / 'test-admin')
+    token = auth.login(provision(auth))
+    monkeypatch.setattr(app.state, 'automation', SimpleNamespace(auth=auth), raising=False)
+    return {'Authorization': 'Bearer ' + token}

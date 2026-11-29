@@ -61,8 +61,23 @@ def existing(row):
     return s
 
 
+_TEST_TOKEN = None
+
+
+@pytest.fixture(autouse=True)
+def isolated_admin(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from packages.automation.auth import UserAuth
+    from tests.support.auth_credentials import provision
+    auth = UserAuth(tmp_path / "auth")
+    token = auth.login(provision(auth))
+    monkeypatch.setattr(server.app.state, "automation", SimpleNamespace(auth=auth), raising=False)
+    monkeypatch.setattr(sys.modules[__name__], "_TEST_TOKEN", token)
+
+
 async def request(expected_status=200):
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url="http://test", headers={"Authorization": "Bearer " + _TEST_TOKEN}) as client:
         response = await client.post("/api/adapters/codex/sessions/import", json={"session_id": "private-thread"})
         assert response.status_code == expected_status
         return response.json() if expected_status == 200 else response.text

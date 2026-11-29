@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import PASSWORD
 from tests.support.authorization import authenticate_user_requests
 """Real owned HTTP: Job receipts and Locker delivery share safe Session Queue."""
 import json
@@ -27,7 +28,7 @@ def test_jobs_templates_and_inbox_share_queue_without_consumption_or_permission_
         evidence['identity']=rt.request('GET','/__test/job-inbox-identity')
         assert Path(evidence['identity']['sessions']).parent==rt.data_root
         assert Path(evidence['identity']['inbox']).is_relative_to(rt.data_root)
-        key=(rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key=PASSWORD
         auth={'Authorization':'Bearer '+rt.request('POST','/api/automation/login',json={'key':key})['token']}
         def create(name):return rt.request('POST','/api/sessions',json={'name':name,'adapter':'cbc','model':'deepseek-v4-flash','mcpServers':[]})
         target=create('combined-paused-target');control=create('combined-control')

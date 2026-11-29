@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import PASSWORD
 from tests.support.authorization import authenticate_user_requests
 """Owned real HTTP, fake Worker/CLI and production Chromium combination."""
 from datetime import datetime, timedelta
@@ -34,7 +35,7 @@ def test_unified_event_system_actions_legacy_and_production_ui(tmp_path,monkeypa
     def done(jid):return h._wait_for(lambda:(j if j.get('status')=='completed' and not j.get('execution') else None) if (j:=get_job(jid)) else None,label='unified Job completion')
     try:
         rt.start()
-        key=(rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key=PASSWORD
         auth={'Authorization':'Bearer '+rt.request('POST','/api/automation/login',json={'key':key})['token']}
         def create(name):return rt.request('POST','/api/sessions',json={'name':name,'adapter':'cbc','model':'deepseek-v4-flash','mcpServers':[]})
         target=create('Unified-match-original');control=create('Unified-control')

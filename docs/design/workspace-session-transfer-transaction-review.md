@@ -713,3 +713,22 @@ entries, plus the existing manual-report and Worker state suites.
 Background Worker cleanup retains Session admission across unregister and its
 final task-context save; a controlled barrier exercises this window without
 waiting on unrelated Sessions.
+
+CI repair safety note: a cache-policy probe was initially run as a bare ASGI
+script rather than through the isolated pytest runner. The inspected worktree
+Session and pin paths were absent, but the probe lacked the required fixture
+boundary. Future HTTP probes for this task run via `scripts/run_tests_isolated.py`
+and `tests/conftest.py`; `test_authenticated_summary_uses_global_auth_cache_policy`
+is the repeatable check. It proves the actual authenticated response is
+`no-store` with an ETag; it does not by itself prevent someone running an
+unisolated script. No production data or profile is part of this check.
+
+CI repair scheduling note: a queue test Job was unnecessarily cancelled after
+its module's fallback port was mistaken for the effective test port. The
+isolated runner allocates `PAN_TEST_HTTP_PORT` before pytest imports the module,
+and conftest retains that test-only variable. Before starting or cancelling a
+port-sensitive Job, inspect both the runner's child environment and the test
+fixture's override; retain the Job's terminal result rather than inferring a
+port from the module default. The allocated socket is released before the test
+binds, so another process could claim that ephemeral port; the fixture checks
+availability and fails rather than intentionally using a protected port.

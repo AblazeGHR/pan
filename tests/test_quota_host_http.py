@@ -1,4 +1,6 @@
 """Real owned HTTP and fake CLI; no real auth/profile/provider or Worker."""
+from tests.support.auth_credentials import PASSWORD
+from tests.support.authorization import authenticate_user_requests
 import json
 from pathlib import Path
 import socket
@@ -14,7 +16,7 @@ from tests.test_quota_host import limits,stamp
 def test_owned_host_configuration_read_projection_and_restart(tmp_path,monkeypatch):
     assert h.PORT not in (8767,8768)
     monkeypatch.setattr(h,'SERVER_LAUNCHER',Path(__file__).parent/'support/quota_host_http_server.py')
-    rt=h._PanRuntime(tmp_path/'host-http');rt.data_root.mkdir()
+    rt=h._PanRuntime(tmp_path/'host-http'); authenticate_user_requests(rt);rt.data_root.mkdir()
     now=float(int(time.time()))
     profile=CodexProfile(rt.data_root/'fixture-codex','native-fixture','native-fixture','fixture-profile')
     store=CodexQuotaStore(profile,root=rt.data_root/'quota-fixture')
@@ -22,11 +24,11 @@ def test_owned_host_configuration_read_projection_and_restart(tmp_path,monkeypat
     before=store.path.read_bytes();evidence={'port':h.PORT,'profile':str(rt.data_root),'realProviderCalls':0,'realEffects':0}
     try:
         rt.start();evidence['serverPid']=rt.process.pid
-        key=(rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key=PASSWORD
         token=rt.request('POST','/api/automation/login',json={'key':key})['token']
         url=rt.base_url+'/api/automation/quota-policy';headers={'Authorization':'Bearer '+token}
         with httpx.Client(timeout=10,trust_env=False) as client:
-            state=client.get(url).json()
+            state=client.get(url,headers=headers).json()
             assert state['host']=={'enabled':False,'sessionRoles':{}} and state['adapter']=='unavailable'
             assert not (rt.data_root/'host-cli.jsonl').exists()
             body={'enabled':True,'sessionRoles':{'explicit-target':'ta'},'expectedRevision':state['revision']}
@@ -36,16 +38,16 @@ def test_owned_host_configuration_read_projection_and_restart(tmp_path,monkeypat
                 assert client.put(url+'/host',json=bad,headers=headers).status_code==400
             assert client.put(url+'/host',json=body,headers=headers).status_code==200
             assert client.put(url+'/host',json=body,headers=headers).status_code==409
-            state=client.get(url).json()
+            state=client.get(url,headers=headers).json()
             assert client.put(url,json={'mode':'automatic','maSessionId':'fixture-ma','expectedRevision':state['revision']},headers=headers).status_code==200
-            state=client.get(url).json()
+            state=client.get(url,headers=headers).json()
             job=client.post(url+'/query-jobs',json={'kind':'once','expectedRevision':state['revision']},headers=headers)
             assert job.status_code==200,job.text
             def done():
-                value=client.get(url).json()
+                value=client.get(url,headers=headers).json()
                 return value if value.get('hostObservation') else None
             state=h._wait_for(done,label='host read-only projection')
-            state=h._wait_for(lambda: (v if (v:=client.get(url).json())['quota']['status']=='known' else None),label='provider quota persisted')
+            state=h._wait_for(lambda: (v if (v:=client.get(url,headers=headers).json())['quota']['status']=='known' else None),label='provider quota persisted')
             assert state['adapter']=='host-readonly' and state['quota']['identityDomain']=='cc-switch-provider:codex'
             assert state['quota']['currentAccountId']=='provider-a'
             assert state['hostObservation']['native']['status']=='known'
@@ -58,12 +60,12 @@ def test_owned_host_configuration_read_projection_and_restart(tmp_path,monkeypat
             body={'enabled':False,'sessionRoles':{'explicit-target':'ta'},'expectedRevision':state['revision']}
             # Wait for query bookkeeping before using its exact revision.
             def disable():
-                body['expectedRevision']=client.get(url).json()['revision']
+                body['expectedRevision']=client.get(url,headers=headers).json()['revision']
                 result=client.put(url+'/host',json=body,headers=headers)
                 return result if result.status_code==200 else None
             h._wait_for(disable,label='user host disable after query')
             rt.stop();rt.start();evidence['restartedServerPid']=rt.process.pid
-            recovered=client.get(url).json()
+            recovered=client.get(url,headers=headers).json()
             assert recovered['host']=={'enabled':False,'sessionRoles':{'explicit-target':'ta'}}
             assert client.get(rt.base_url+'/api/automation/session',headers=headers).json()['authenticated'] is True
             with httpx.Client(timeout=10,trust_env=False) as anonymous:

@@ -67,7 +67,7 @@ try {
     const panel = settings.getByTestId(`notification-source-${source}`);
     await panel.getByRole('checkbox', { name: 'Enabled', exact: true }).check();
     await panel.getByRole('checkbox', { name: 'QQ Report', exact: true }).check();
-    await expect(panel.getByRole('button', { name: `Save ${name}`, exact: true })).toBeDisabled();
+    await expect(panel.getByRole('alert')).toHaveText('Select at least one QQ Report contact. That change was not saved.');
     await panel.getByRole('checkbox', { name: /Recording fake contact/ }).check();
     await expect(panel.getByRole('checkbox', { name: /Subscribe/ })).toHaveCount(0);
     await expect(panel.getByRole('checkbox', { name: 'System', exact: true })).toBeVisible();
@@ -76,7 +76,6 @@ try {
       await panel.getByRole('checkbox', { name: 'QQ Report', exact: true }).uncheck();
       await panel.getByRole('checkbox', { name: 'Browser', exact: true }).check();
     }
-    await panel.getByRole('button', { name: `Save ${name}`, exact: true }).click();
     await expect(panel.getByRole('status').filter({ hasText: 'Saved.' })).toBeVisible();
   }
   await page.screenshot({ path: out + '/notifications-desktop.png' });
@@ -86,7 +85,7 @@ try {
   await expect(page.getByTestId('notification-source-newError').getByRole('checkbox', { name: 'Enabled', exact: true })).toBeChecked();
   await page.getByRole('dialog', { name: 'App Settings', exact: true }).getByRole('button', { name: 'Close', exact: true }).click();
   const emit = () => context.request.post(base + '/__test/notification/emit', {
-    headers: { 'x-notification-fixture': process.env.PAN_TEST_NOTIFICATION_NONCE },
+    headers: { 'x-notification-fixture': process.env.PAN_TEST_NOTIFICATION_NONCE, Origin: base },
     data: { owner, kind: 'error', id: 90 },
   });
   expect((await emit()).status()).toBe(200);

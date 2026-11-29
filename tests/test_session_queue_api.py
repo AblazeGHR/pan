@@ -292,13 +292,21 @@ def test_patch_order_http_route_precedes_item_route(monkeypatch):
     from fastapi.testclient import TestClient
     monkeypatch.setattr(_sess, "save", _noop_save)
     monkeypatch.setattr(_sess, "save_async", _noop_save_async)
-    s = _setup_session("ses_q")
-    import copy
-    mixed = copy.deepcopy(MIXED)
-    s.queue_pending = mixed
-    ids = [srv._queue_item_id(item) for item in mixed]
-
     with TestClient(srv.app) as client:
+        from pathlib import Path
+        from tests.support.auth_credentials import authenticated_headers
+        client.headers.update(authenticated_headers(srv.app, Path(_sess.SESSION_DIR).parent, monkeypatch))
+        # Establish the test queue after lifecycle recovery has completed.
+        s = _setup_session("ses_q")
+        import copy
+        mixed = copy.deepcopy(MIXED)
+        # This route's order contract addresses stable, already-migrated IDs.
+        for item in mixed:
+            identity = srv._queue_item_id(item)
+            item.setdefault("id", identity)
+            item.setdefault("queueItemId", identity)
+        s.queue_pending = mixed
+        ids = [srv._queue_item_id(item) for item in mixed]
         response = client.patch(
             "/api/sessions/ses_q/queue/order",
             json={"orderedIds": [ids[2], ids[1], ids[4], ids[0], ids[3]]},

@@ -32,7 +32,8 @@ def test_http_policies_stream_in_the_request_task_without_body_relay(monkeypatch
     from types import SimpleNamespace
     from packages.automation.auth import UserAuth
     auth = UserAuth(tmp_path / 'auth')
-    token = auth.login(auth.key())
+    from tests.support.auth_credentials import provision
+    token = auth.login(provision(auth))
     async def io(fn, *args):
         return await asyncio.to_thread(fn, *args)
     monkeypatch.setattr(server.app.state, 'automation', SimpleNamespace(auth=auth, engine=SimpleNamespace(io=io)), raising=False)
@@ -67,9 +68,26 @@ def test_http_policies_stream_in_the_request_task_without_body_relay(monkeypatch
         await stack({'type': 'http', 'method': 'GET', 'path': '/api/sessions',
                      'query_string': b'', 'headers': headers, 'http_version': '1.1',
                      'scheme': 'http', 'server': ('test', 80)}, receive, send)
+        if credential in {'anonymous', 'invalid-cookie'}:
+            assert seen == []
+            assert messages[0]['status'] == 401
+            return
         assert seen == [owner], 'HTTP policies created task/stream relay objects'
         assert [(m.get('body'), m.get('more_body')) for m in messages[1:]] == [
             (b'first', True), (b'last', False)]
+        assert dict(messages[0]['headers'])[b'cache-control'] == b'no-store'
+        # The outer authentication boundary deliberately replaces Cache-Control.
+        # Independently preserve the original header-policy assertion.
+        messages.clear()
+        seen.clear()
+        inner = endpoint
+        for middleware in reversed(server.app.user_middleware):
+            if middleware.cls.__name__ != 'GlobalAuthMiddleware':
+                inner = middleware.cls(inner, *middleware.args, **middleware.kwargs)
+        await inner({'type': 'http', 'method': 'GET', 'path': '/api/sessions',
+                     'query_string': b'', 'headers': headers, 'http_version': '1.1',
+                     'scheme': 'http', 'server': ('test', 80)}, receive, send)
+        assert seen == [owner]
         assert dict(messages[0]['headers'])[b'cache-control'] == b'no-cache, no-store, must-revalidate'
 
     asyncio.run(run())

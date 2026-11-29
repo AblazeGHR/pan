@@ -1,4 +1,5 @@
 """Latest-main snapshot/authorization coexistence for the narrow delete fix."""
+from tests.support.auth_credentials import provision
 import copy
 import asyncio
 
@@ -48,7 +49,7 @@ async def test_authorized_action_delete_preserves_active_snapshot_and_legacy_gua
         snap=h.rt.templates.snapshot(claimed,claimed['execution'])
         jobs._update(jid,{'status':'cleanup_pending'},registry_root=h.rt.root)
         before=copy.deepcopy(h.rt.get(jid))
-        token=h.svc.auth.login(h.svc.auth.key());headers={'Authorization':'Bearer '+token}
+        token=h.svc.auth.login(provision(h.svc.auth));headers={'Authorization':'Bearer '+token}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(h.app),base_url='http://owned') as client:
             assert (await client.delete(endpoint)).status_code==401
             response=await client.delete(endpoint,headers=headers)

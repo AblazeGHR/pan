@@ -1,5 +1,6 @@
 """Owned HTTP/fakeCLI closed loop: Worker error -> Event.system -> Action target."""
 from __future__ import annotations
+from tests.support.auth_credentials import PASSWORD
 
 import json
 from pathlib import Path
@@ -55,7 +56,7 @@ def test_worker_error_persists_system_session_and_pauses_via_mapping(tmp_path, m
         }
         runtime.request("POST", "/api/automation/triggers",
                         json={"item": item, "expectedRevision": 0})
-        key = (runtime.data_root / "automation" / "user.key").read_text(encoding="utf-8")
+        key = PASSWORD
         token = runtime.request("POST", "/api/automation/login", json={"key": key})["token"]
         runtime.request("POST", "/api/automation/triggers",
                         json={"item": {**item, "enabled": True}, "expectedRevision": 1},

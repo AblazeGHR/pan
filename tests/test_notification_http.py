@@ -1,4 +1,6 @@
 """Owned authenticated HTTP + production Chromium; recording QQ/System only."""
+from tests.support.auth_credentials import PASSWORD
+from tests.support.authorization import authenticate_user_requests
 import json
 import os
 from pathlib import Path
@@ -17,6 +19,7 @@ def test_notification_settings_live_and_background_delivery(tmp_path, monkeypatc
     monkeypatch.setenv('PAN_TEST_NOTIFICATION_NONCE', nonce)
     monkeypatch.setattr(h, 'SERVER_LAUNCHER', Path(__file__).parent / 'support/notification_http_server.py')
     rt = h._PanRuntime(tmp_path / 'data')
+    authenticate_user_requests(rt)
     rt.data_root.mkdir()
     (rt.data_root / 'config.json').write_text(json.dumps({'memory': {'enabled': False}}), encoding='utf-8')
     OUT.mkdir(parents=True, exist_ok=True)
@@ -31,9 +34,10 @@ def test_notification_settings_live_and_background_delivery(tmp_path, monkeypatc
         evidence['ownedPidBirths'] = [[pid, born] for pid, born, _ in rt._owned_processes]
         identity = rt.request('GET', '/__test/job-inbox-identity')
         assert Path(identity['sessions']).parent == rt.data_root
-        key = (rt.data_root / 'automation/user.key').read_text(encoding='utf-8')
+        key = PASSWORD
         token = rt.request('POST', '/api/automation/login', json={'key': key})['token']
         auth = {'Authorization': 'Bearer ' + token}
+        fixture.update(auth)
         catalog_path = '/api/notifications/error-types'
         assert httpx.get(rt.base_url + catalog_path, trust_env=False).status_code == 401
         catalog = rt.request('GET', catalog_path, headers=auth)['types']
