@@ -564,14 +564,19 @@ def test_ready_states_reject_with_503_and_disabled_constructs_nothing():
     """unsupported(501)/starting/closing/unavailable(503)/容量(429)。"""
 
     async def scenario() -> None:
-        # 非 Windows → disabled（零 service 构造）：平台不支持的稳定契约是 501。
+        # POSIX ordinary terminal is admitted; unknown terminal IDs remain a
+        # normal 404 after the runtime reaches READY. Native Session TUI keeps
+        # its separate terminal.native 501 gate elsewhere.
         service = FakeService()
         runtime = make_runtime(service, platform="linux")
         app = await start_app(runtime)
+        await wait_ready(runtime)
         ws = make_ws(app)
-        await terminal_ws.terminal_websocket(cast_ws(ws), "term_1")
-        assert ws.denial is not None and ws.denial[0] == 501, ws.denial
-        assert json.loads(ws.denial[1])["error"]["code"] == "unsupported_platform"
+        await terminal_ws.terminal_websocket(cast_ws(ws), "term_missing")
+        assert ws.denial is not None and ws.denial[0] == 404
+        assert json.loads(ws.denial[1])["error"]["code"] == "unknown-terminal"
+        assert not service.lease_calls()
+        await runtime.shutdown()
         assert not ws.accepted
 
         # starting（未 reconcile 完）→ 503 not-ready
