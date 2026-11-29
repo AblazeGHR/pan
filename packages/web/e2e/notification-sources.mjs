@@ -35,7 +35,12 @@ try {
   const behavior = settings.getByTestId('session-error-bridge-section');
   const sessionSwitch = behavior.getByRole('checkbox', { name: /Send Session errors/ });
   await expect(sessionSwitch).toBeChecked();
+  const sessionBridgeSave = page.waitForResponse((response) => response.url().endsWith('/api/settings/ui')
+    && response.request().method() === 'PUT');
   await sessionSwitch.click();
+  const sessionBridgeResponse = await sessionBridgeSave;
+  expect(sessionBridgeResponse.status()).toBe(200);
+  expect((await sessionBridgeResponse.json()).sessionErrorBridge).toBe(false);
   await expect(sessionSwitch).not.toBeChecked();
   await expect(sessionSwitch).toBeEnabled();
   const exclusions = behavior.getByTestId('error-notification-exclusions');

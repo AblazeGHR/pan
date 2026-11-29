@@ -502,4 +502,15 @@ def save_config(config: dict) -> None:
         json.dumps(config, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    os.replace(tmp_path, CONFIG_FILE)
+    # Windows readers can briefly hold the destination without delete sharing.
+    # A failed replace has not published the new file; retry only this specific
+    # transient access error, for a bounded period, and propagate exhaustion.
+    import time
+    for attempt in range(11):
+        try:
+            os.replace(tmp_path, CONFIG_FILE)
+            break
+        except PermissionError as exc:
+            if getattr(exc, 'winerror', None) != 5 or attempt == 10:
+                raise
+            time.sleep(0.02)
