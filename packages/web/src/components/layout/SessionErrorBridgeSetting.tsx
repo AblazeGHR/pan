@@ -18,7 +18,7 @@ export function SessionErrorBridgeSetting() {
         finally { setBusy(false); }
       }} />{settingsText("session-error-bridge-setting.1")}</label>
     <p className="text-[11px] text-text-secondary" data-settings-id="session-error-bridge-setting.2">{settingsText("session-error-bridge-setting.2")}</p>
-    <ErrorNotificationExclusions scope="behavior." />
+    <ErrorNotificationExclusions scope="behavior." collapsed />
     {error && <p role="alert" className="text-xs text-danger">{error}</p>}
   </section>;
 }

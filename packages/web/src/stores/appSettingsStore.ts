@@ -58,14 +58,15 @@ export function sanitizeBehavior(value: unknown): BehaviorSettings {
   const raw = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   return { autoLockIllegalQueue: raw.autoLockIllegalQueue !== false };
 }
-export interface TerminalBehaviorSettings { autoReportByErrorType: Record<string, boolean> }
+export interface TerminalBehaviorSettings { autoReportByErrorType: Record<string, boolean>; illegalByErrorType?: string[] }
 export const DEFAULT_TERMINAL_BEHAVIOR: TerminalBehaviorSettings = { autoReportByErrorType: {} };
 export function sanitizeTerminalBehavior(value: unknown): TerminalBehaviorSettings {
   const raw = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   const entries = raw.autoReportByErrorType && typeof raw.autoReportByErrorType === 'object'
     ? Object.entries(raw.autoReportByErrorType).filter(([k, v]) => !!k && k.length <= 128 && typeof v === 'boolean')
     : [];
-  return { autoReportByErrorType: Object.fromEntries(entries) as Record<string, boolean> };
+  return { autoReportByErrorType: Object.fromEntries(entries) as Record<string, boolean>,
+    illegalByErrorType: Array.isArray(raw.illegalByErrorType) ? raw.illegalByErrorType.filter((v): v is string => typeof v === 'string') : [] };
 }
 
 /** Default: every automatic Force source stays off (legacy queue behavior). */

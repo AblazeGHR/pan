@@ -36,7 +36,7 @@ describe('Terminal behavior settings', () => {
     fireEvent.change(screen.getByRole('combobox', { name: 'Runtime error classification' }), { target: { value: 'provider_rate_limited' } });
     fireEvent.click(screen.getByRole('button', { name: 'Disable report' }));
     await waitFor(() => expect(useAppSettingsStore.getState().terminalBehavior.autoReportByErrorType.provider_rate_limited).toBe(false));
-    expect(updateUiSettings).toHaveBeenCalledWith({ terminalBehavior: { autoReportByErrorType: { provider_rate_limited: false } } });
+    expect(updateUiSettings).toHaveBeenCalledWith({ terminalBehavior: { autoReportByErrorType: { provider_rate_limited: false }, illegalByErrorType: [] } });
   });
 
   it('keeps the saved value and shows an error when persistence fails', async () => {
@@ -75,7 +75,7 @@ describe('Terminal behavior settings', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Disable report' }));
     await waitFor(() => expect(useAppSettingsStore.getState().terminalBehavior.autoReportByErrorType.provider_rate_limited).toBe(false));
-    expect(updateUiSettings).toHaveBeenCalledWith({ terminalBehavior: { autoReportByErrorType: { provider_rate_limited: false } } });
+    expect(updateUiSettings).toHaveBeenCalledWith({ terminalBehavior: { autoReportByErrorType: { provider_rate_limited: false }, illegalByErrorType: [] } });
 
     cleanup();
     render(<TerminalBehaviorSettingsGroup />);
@@ -99,6 +99,6 @@ describe('Terminal behavior settings', () => {
     fireEvent.change(screen.getByRole('combobox', { name: 'Runtime error classification' }), { target: { value: 'custom_provider_error' } });
     fireEvent.click(screen.getByRole('button', { name: 'Disable report' }));
     await waitFor(() => expect(useAppSettingsStore.getState().terminalBehavior.autoReportByErrorType.custom_provider_error).toBe(false));
-    expect(updateUiSettings).toHaveBeenCalledWith({ terminalBehavior: { autoReportByErrorType: { custom_provider_error: false } } });
+    expect(updateUiSettings).toHaveBeenCalledWith({ terminalBehavior: { autoReportByErrorType: { custom_provider_error: false }, illegalByErrorType: [] } });
   });
 });

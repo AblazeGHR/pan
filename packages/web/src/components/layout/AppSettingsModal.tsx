@@ -1,3 +1,4 @@
+import { ErrorNotificationExclusions } from './ErrorNotificationExclusions';
 import { useSettingsAvailability } from './settingsAvailability';
 import { settingsText, settingsVisible } from '@/components/layout/settingsCatalog';
 import { UserCardReminderSettings } from './UserCardReminderSettings';
@@ -805,6 +806,8 @@ export function AppSettingsModal({ open, onClose }: AppSettingsModalProps) {
     if (!panel) return;
     const heading = findSettingsAnchor(panel, settingsJump);
     const target = heading ?? panel;
+    const disclosure = (heading?.matches('details') ? heading : heading?.closest('details')) ?? heading?.querySelector('details') ?? heading?.parentElement?.querySelector('details');
+    if (disclosure instanceof HTMLDetailsElement) disclosure.open = true;
     if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'center' });
     panel.focus({ preventScroll: true });
     if (!heading) return;
@@ -1864,6 +1867,7 @@ export function AppSettingsModal({ open, onClose }: AppSettingsModalProps) {
               <UserCardReminderSettings />
               <AutoReportSettingsGroup />
               <TerminalBehaviorSettingsGroup />
+              <ErrorNotificationExclusions illegal scope="illegal." />
               <section
                 ref={behaviorSessionRef}
                 data-testid="behavior-session-section"

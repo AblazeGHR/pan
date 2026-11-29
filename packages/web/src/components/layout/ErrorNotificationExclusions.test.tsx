@@ -6,6 +6,7 @@ import { SourceNotificationPanel } from './SourceNotificationPanel';
 import { DEFAULT_SETTINGS, sanitizeErrorExclusions, useAppSettingsStore } from '@/stores/appSettingsStore';
 import { updateUiSettings } from '@/services/api';
 import { lockerRequest } from '@/views/lockerModel';
+import { ErrorNotificationExclusions } from './ErrorNotificationExclusions';
 
 const catalog = Array.from({ length: 80 }, (_, index) => ({ id: `source/code${index}`, label: `Source · code${index}` }));
 vi.mock('@/views/lockerModel', () => ({ lockerRequest: vi.fn(async () => ({ types: catalog })) }));
@@ -57,6 +58,21 @@ it('failed write leaves both saved values unchanged and displays the failure', a
 
 it('legacy missing settings normalize to disabled with no selection', () => {
   expect(sanitizeErrorExclusions(undefined)).toEqual({ enabled: false, types: [] });
+});
+
+it('collapses the actual policy list and preserves independent report settings', async () => {
+  vi.mocked(lockerRequest).mockResolvedValue({ types: [{ id: 'cli.error/quota_exhausted', label: 'Quota error' }] });
+  useAppSettingsStore.setState({ terminalBehavior: { autoReportByErrorType: { unknown: false }, illegalByErrorType: [] } });
+  const { container } = render(<ErrorNotificationExclusions illegal />);
+  const details = container.querySelector('details')!;
+  expect(details.open).toBe(false);
+  fireEvent.click(container.querySelector('summary')!);
+  expect(details.open).toBe(true);
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Quota error' }));
+  await waitFor(() => expect(useAppSettingsStore.getState().terminalBehavior).toEqual({
+    autoReportByErrorType: { unknown: false }, illegalByErrorType: ['cli.error/quota_exhausted'],
+  }));
+  expect(useAppSettingsStore.getState().errorNotificationExclusions).toEqual({ enabled: false, types: [] });
 });
 
 it('searches literal tool_failure and shares kind selections while preserving saved provider types', async () => {

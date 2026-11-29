@@ -2,6 +2,12 @@
 import type { SettingDescription } from './settingsCatalog';
 
 const BASE_DESCRIPTIONS: readonly SettingDescription[] = [
+  { id: 'offline-error-policy', tab: 'behavior', label: 'Offline on selected errors', hint: 'Choose terminal errors that stop the Worker and hold the queue in Illegal', aliases: ['quota', 'illegal', '限额', '错误下线'], anchor: 'offline-error-policy' },
+  { id: 'offline-error-policy.hint', tab: 'behavior', label: 'A matching terminal error stops the Worker and holds old and new messages in Illegal until recovery. Automatic reports are configured separately.', searchable: false },
+  { id: 'error-filter-disclosure', tab: 'notifications', label: 'Error notification filters', searchable: false },
+  { id: 'behavior.error-filter-disclosure', tab: 'behavior', label: 'Error notification filters', anchor: 'behavior.error-filter-disclosure' },
+  { id: 'terminal-error-filters', tab: 'behavior', label: 'Automatic report error filters', anchor: 'terminal-behavior' },
+
   {"id":"pan-service","tab":"lifecycle","label":"Pan service","hint":"Restart the Pan main service and pick running-Session handling","aliases":["restart","restart pan","main service","service","重启","服务"],"anchor":"pan-service","capability":"service.lifecycle"},
   {"id":"session-policy","tab":"lifecycle","label":"Session policy","hint":"Opening links for the Restart/Exit and startup recovery policies","aliases":["session policy","exit strategy","startup preference","退出策略","启动恢复"],"anchor":"session-policy"},
   {"id":"login-startup","tab":"lifecycle","label":"Login startup","hint":"Start Pan automatically after OS login","aliases":["login startup","start after login","开机自启","登录启动"],"anchor":"login-startup","capability":"service.lifecycle"},
@@ -471,6 +477,7 @@ export const SETTING_DESCRIPTIONS: readonly SettingDescription[] = [
   {"id":"settings-search-reset","tab":"appearance","label":"Reset","searchable":false},
 
   ...BASE_DESCRIPTIONS.filter(item => item.id.startsWith('error-notification-exclusions.')).map(item => ({...item, id: 'behavior.' + item.id, anchor: 'behavior.' + (item.anchor ?? item.id), tab: 'behavior' as const})),
+  ...BASE_DESCRIPTIONS.filter(item => item.id.startsWith('error-notification-exclusions.') && !item.id.endsWith('.1') && !item.id.endsWith('.2')).map(item => ({...item, id: 'illegal.' + item.id, anchor: 'illegal.' + (item.anchor ?? item.id), tab: 'behavior' as const})),
   ...Object.entries(SETTING_PERMISSIONS).flatMap(([kind, caps]) => caps.map(cap => ({
     id: `agent-permissions.${kind}.${cap}`, tab: 'authorization' as const, label: `${kind}.${cap}`,
     hint: 'Agent permissions', gate: 'authorized' as const, anchor: `agent-permissions.${kind}.${cap}`,
