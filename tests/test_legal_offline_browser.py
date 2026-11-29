@@ -17,9 +17,14 @@ def test_browser_illegal_dot_recovers_on_successor_idle_without_reload(runtime, 
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 960})
+            page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            page.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             frames = []
             page.on("websocket", lambda socket: socket.on("framereceived", lambda frame: frames.append(frame)))
             page.goto(runtime.base_url + "/react/", wait_until="networkidle")
+            from tests.support.auth_credentials import PASSWORD
+            page.get_by_label("管理员密码", exact=True).fill(PASSWORD)
+            page.get_by_role("button", name="登录", exact=True).click()
             card = page.locator(f'[data-session-card-id="{sid}"]')
             expect(card).to_be_visible()
             card.click()
@@ -56,7 +61,12 @@ def test_browser_illegal_lock_icon_and_manual_unlock(runtime, tmp_path):
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 960})
+            page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            page.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             page.goto(runtime.base_url + "/react/", wait_until="networkidle")
+            from tests.support.auth_credentials import PASSWORD
+            page.get_by_label("管理员密码", exact=True).fill(PASSWORD)
+            page.get_by_role("button", name="登录", exact=True).click()
             page.locator(f'[data-session-card-id="{sid}"]').click()
             page.locator("#send-queue-button").click()
             lock = page.get_by_role("button", name="Unlock queued message 1", exact=True)

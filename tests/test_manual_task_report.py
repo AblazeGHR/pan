@@ -184,6 +184,21 @@ def test_manual_report_delivers_to_manager(monkeypatch, _no_real_recovery_spawn)
     _cleanup()
 
 
+def test_manual_error_report_keeps_runtime_issue_private(monkeypatch):
+    _cleanup()
+    monkeypatch.setattr(_sess, "save_async", _noop_save_async)
+    child = _setup_session("ses_child", managed_by="ses_mgr")
+    record = _append_run(child, "task-1", 1, ["answer"], status="error")
+    record["reportDiagnostic"] = {"errorCode": "test-error", "runtimeIssue": {"private": "canary"}}
+    manager = _setup_session("ses_mgr")
+    result, error = asyncio.run(_report(message_id=record["tail_id"]))
+    assert error is None and result["alreadyReported"] is False
+    assert manager.queue_pending[0]["errorCode"] == "test-error"
+    assert "runtimeIssue" not in manager.queue_pending[0]
+    assert record["reportDiagnostic"]["runtimeIssue"] == {"private": "canary"}
+    _cleanup()
+
+
 def test_manual_report_reports_each_historical_task_separately(monkeypatch):
     """Every completed run in the durable index is reportable with its own
     block and its own result — not just the newest one."""

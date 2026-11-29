@@ -17,6 +17,8 @@ def test_native_terminal_report_survives_http_mcp_handoff_and_cold_reload(tmp_pa
     assert base.PORT not in {8767,8768}, 'Use run_tests_isolated.py'
     monkeypatch.setattr(base,'FAKE_CLI',FAKE_CLI)
     rt=base._PanRuntime(tmp_path/'data');rt.data_root.mkdir()
+    from tests.support.authorization import authenticate_user_requests
+    authenticate_user_requests(rt)
     (rt.data_root/'config.json').write_text(json.dumps({'scheduler':{'enabled':False},
         'memory':{'enabled':False},'worker':{'idle_sec':300}}),encoding='utf-8')
     OUT.mkdir(parents=True,exist_ok=True)
@@ -35,7 +37,8 @@ def test_native_terminal_report_survives_http_mcp_handoff_and_cold_reload(tmp_pa
         from mcp import ClientSession,StdioServerParameters
         from mcp.client.stdio import stdio_client
         params=StdioServerParameters(command=os.sys.executable,args=['-m','packages.mcp.server'],
-            cwd=str(base.ROOT),env={**os.environ,'PAN_API_URL':rt.base_url,'PAN_AGENT_SESSION_ID':manager})
+            cwd=str(base.ROOT),env={**os.environ,'PAN_API_URL':rt.base_url,'PAN_AGENT_SESSION_ID':manager,
+                'PAN_PLUGIN_IPC':json.loads((rt.data_root/'core-ipc.json').read_text(encoding='utf-8'))['address']})
         async with stdio_client(params) as (read,write):
             async with ClientSession(read,write) as client:
                 await client.initialize()

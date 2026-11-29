@@ -106,6 +106,9 @@ def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tm
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
                                   text=True, encoding="utf-8").strip()
     runtime = _PanRuntime(data)
+    from tests.support.authorization import authenticate_user_requests
+    from tests.support.auth_credentials import PASSWORD
+    authenticate_user_requests(runtime)
     evidence = {"sourceSha": sha, "port": PORT, "profile": "<owned temporary data root>",
                 "pluginDir": "<owned temporary example copy>", "browser": {}, "http": {}}
     page_errors: list[str] = []
@@ -125,8 +128,12 @@ def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tm
                 assert executable, "no production Chromium is installed for this Playwright revision"
                 browser = playwright.chromium.launch(headless=True, executable_path=executable)
             page = browser.new_page(viewport={"width": 1280, "height": 960})
+            page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            page.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             page.on("pageerror", lambda error: page_errors.append(str(error)))
             page.goto(runtime.base_url + "/react/")
+            page.get_by_label("管理员密码", exact=True).fill(PASSWORD)
+            page.get_by_role("button", name="登录", exact=True).click()
             page.get_by_title("App settings", exact=True).click()
             dialog = page.get_by_role("dialog", name="App Settings")
             dialog.get_by_role("tab", name="Plugins", exact=True).click()

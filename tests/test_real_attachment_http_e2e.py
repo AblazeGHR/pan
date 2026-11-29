@@ -16,6 +16,8 @@ from tests.test_real_queue_http_e2e import _PanRuntime, _wait_for
 @pytest.fixture
 def attachment_runtime(tmp_path):
     runtime = _PanRuntime(tmp_path / "attachment-http-data")
+    from tests.support.authorization import authenticate_user_requests
+    authenticate_user_requests(runtime)
     runtime.start()
     try:
         yield runtime
@@ -29,7 +31,7 @@ def _upload(runtime: _PanRuntime, session_id: str, body: bytes, filename: str) -
     response = httpx.post(
         f"{runtime.base_url}/api/sessions/{session_id}/attachments",
         content=body,
-        headers={"X-Filename": quote(filename)},
+        headers={**runtime.user_headers(), "X-Filename": quote(filename)},
         timeout=15,
         trust_env=False,
         verify=False,
@@ -59,7 +61,8 @@ def test_real_http_upload_reference_send_and_restart(attachment_runtime):
     )
 
     with httpx.Client(base_url=runtime.base_url, timeout=15, trust_env=False, verify=False) as client:
-        download = client.get(uploaded["href"])
+        assert client.get(uploaded["href"]).status_code == 401
+        download = client.get(uploaded["href"], headers=runtime.user_headers())
     assert download.status_code == 200
     assert download.content == "附件 body".encode("utf-8")
 
@@ -121,6 +124,6 @@ def test_real_http_upload_reference_send_and_restart(attachment_runtime):
     )["history"]
     assert any(entry.get("content") == message for entry in restored_history)
     with httpx.Client(base_url=runtime.base_url, timeout=15, trust_env=False, verify=False) as client:
-        restored_download = client.get(uploaded["href"])
+        restored_download = client.get(uploaded["href"], headers=runtime.user_headers())
     assert restored_download.status_code == 200
     assert restored_download.content == "附件 body".encode("utf-8")
