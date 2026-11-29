@@ -38,14 +38,13 @@ describe('createQuickNewSession', () => {
     mocks.fetchNewSessionDefaults.mockResolvedValue(null);
     mocks.fetchCliStatus.mockResolvedValue({ adapters: [{ name: 'cbc', available: true }] });
     mocks.fetchSessionTemplates.mockResolvedValue([]);
-    mocks.fetchAdapterConfig.mockResolvedValue({ executionModes: ['stream', 'oneshot'] });
+    mocks.fetchAdapterConfig.mockResolvedValue({ executionModes: ['stream'] });
     mocks.createNewSession.mockResolvedValue({ id: 'created' });
   });
 
-  it.skip('applies all saved fields, the current Workspace, and the next automatic name', async () => {
+  it('applies all saved fields, the current Workspace, and the next automatic name', async () => {
     mocks.fetchNewSessionDefaults.mockResolvedValue({
       adapter: 'codex',
-      outputMode: 'oneshot',
       sessionTemplate: 'review',
       workdir: 'D:\\work\\repo',
     });
@@ -57,18 +56,20 @@ describe('createQuickNewSession', () => {
     expect(mocks.getCreationWorkspaceIds).toHaveBeenCalledWith('ws-current');
     expect(mocks.createNewSession).toHaveBeenCalledTimes(1);
     expect(mocks.createNewSession).toHaveBeenCalledWith('session-2', 'D:\\work\\repo', 'codex', 'review', {
-      outputMode: 'oneshot',
       workspaceIds: ['ws-current'],
     });
   });
 
-  it('keeps saved fields and workspace while a retired mode falls back to stream', async () => {
+  it('ignores a retired saved output mode: no execution mode is selected or sent', async () => {
+    // A config.json written before the Oneshot retirement may still carry
+    // ``outputMode``. It must not change what gets created, and no mode may be
+    // sent to the API (every Session runs as a stream Worker).
     mocks.fetchNewSessionDefaults.mockResolvedValue({ adapter: 'cbc', outputMode: 'oneshot', sessionTemplate: '', workdir: 'D:/work/repo' });
-    mocks.fetchAdapterConfig.mockResolvedValue({ executionModes: ['stream'] });
     await createQuickNewSession();
     expect(mocks.createNewSession).toHaveBeenCalledWith('session-2', 'D:/work/repo', 'cbc', undefined, {
-      outputMode: undefined, workspaceIds: ['ws-current'],
+      workspaceIds: ['ws-current'],
     });
+    expect(mocks.fetchAdapterConfig).not.toHaveBeenCalled();
   });
 
   it('preserves direct-create defaults when no saved config exists', async () => {
@@ -90,7 +91,7 @@ describe('createQuickNewSession', () => {
 
   it('surfaces a saved-config validation read failure without creating a Session', async () => {
     mocks.fetchNewSessionDefaults.mockResolvedValue({
-      adapter: 'cbc', outputMode: '', sessionTemplate: '', workdir: '',
+      adapter: 'cbc', sessionTemplate: '', workdir: '',
     });
     mocks.fetchCliStatus.mockRejectedValue(new Error('CLI status unavailable'));
 
@@ -99,14 +100,12 @@ describe('createQuickNewSession', () => {
   });
 
   it.each([
-    ['unavailable adapter', { adapter: 'gone', outputMode: '', sessionTemplate: '', workdir: '' }, { adapters: [] }, [], undefined, 'adapter'],
-    ['missing template', { adapter: 'cbc', outputMode: '', sessionTemplate: 'gone', workdir: '' }, { adapters: [{ name: 'cbc', available: true }] }, [], undefined, 'Template'],
-    ['unsupported output mode', { adapter: 'cbc', outputMode: 'unsupported', sessionTemplate: '', workdir: '' }, { adapters: [{ name: 'cbc', available: true }] }, [], { executionModes: ['stream'] }, 'Output Mode'],
-  ])('rejects a saved config with %s instead of creating with different settings', async (_label, defaults, cliStatus, templates, config, message) => {
+    ['unavailable adapter', { adapter: 'gone', sessionTemplate: '', workdir: '' }, { adapters: [] }, [], 'adapter'],
+    ['missing template', { adapter: 'cbc', sessionTemplate: 'gone', workdir: '' }, { adapters: [{ name: 'cbc', available: true }] }, [], 'Template'],
+  ])('rejects a saved config with %s instead of creating with different settings', async (_label, defaults, cliStatus, templates, message) => {
     mocks.fetchNewSessionDefaults.mockResolvedValue(defaults);
     mocks.fetchCliStatus.mockResolvedValue(cliStatus);
     mocks.fetchSessionTemplates.mockResolvedValue(templates);
-    if (config) mocks.fetchAdapterConfig.mockResolvedValue(config);
 
     await expect(createQuickNewSession()).rejects.toThrow(message);
     expect(mocks.createNewSession).not.toHaveBeenCalled();

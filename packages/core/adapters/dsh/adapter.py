@@ -250,10 +250,6 @@ class DshAdapter:
             args.extend(extra_args)
         return args
 
-    def oneshot_args(self, s: Session, text: str) -> list[str]:
-        # execution_modes 只有 stream，worker 不会走 oneshot 路径（防御兜底）。
-        return []
-
     # ── profile patch 叠加层（model / effort / MCP） ──
 
     def patch_args(self, s: Session) -> list[str]:

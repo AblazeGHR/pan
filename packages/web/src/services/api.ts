@@ -742,7 +742,6 @@ export interface CreateSessionSettings {
   permissionMode?: string;
   alwaysThinkingEnabled?: boolean;
   effort?: string;
-  outputMode?: string;
   modelContextWindow?: number;
   modelAutoCompactTokenLimit?: number;
   systemPrompt?: string;
@@ -771,7 +770,6 @@ export async function createSession(
   if (typeof settings?.alwaysThinkingEnabled === 'boolean')
     body.alwaysThinkingEnabled = settings.alwaysThinkingEnabled;
   if (settings?.effort) body.effort = settings.effort;
-  if (settings?.outputMode) body.outputMode = settings.outputMode;
   if (settings?.modelContextWindow !== undefined)
     body.modelContextWindow = settings.modelContextWindow;
   if (settings?.modelAutoCompactTokenLimit !== undefined)
@@ -814,7 +812,8 @@ export async function saveSessionTemplate(input: SessionTemplateSaveInput): Prom
 
 export interface NewSessionDefaults {
   adapter: string;
-  outputMode: string;
+  /** Legacy field of the retired Oneshot execution mode; optional and never a choice. */
+  outputMode?: string;
   sessionTemplate: string;
   workdir: string;
   pluginBindings?: PluginBinding[];

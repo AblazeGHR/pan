@@ -163,55 +163,6 @@ def test_stream_persists_before_result_then_idle_and_does_not_wait_for_enrich(mo
         _reset()
 
 
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_oneshot_uses_same_terminal_result_idle_pair(monkeypatch, tmp_path):
-    _reset()
-    s = _sess.Session(id="ses_t041_oneshot", name="t041", adapter="cbc", model="m")
-    s.workdir = str(tmp_path)
-    _sess._cache[s.id] = s
-    w = worker.Worker(
-        worker_id="worker-t041-oneshot", session_id=s.id, adapter=CbcAdapter(),
-        status="idle", process=None, pending_signal=asyncio.Queue(),
-    )
-    worker.workers[w.worker_id] = w
-    events = []
-    async def broadcast(value):
-        events.append(value)
-    worker.set_broadcaster(broadcast)
-
-    class Proc(_Process):
-        async def wait(self):
-            return 0
-
-        def kill(self):
-            self.returncode = -1
-
-    async def spawn(*_args, **_kwargs):
-        return _oneshot_proc()
-
-    monkeypatch.setattr(worker.asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(worker, "_DEFAULTS_INITIALIZED", True)
-    monkeypatch.setattr(_sess, "save_async", AsyncMock())
-
-    def _oneshot_proc():
-        return Proc([
-            _line({"type": "system", "subtype": "init", "session_id": "cli-t041"}),
-            _line({"type": "result", "result": "answer", "is_error": False}),
-        ])
-
-    try:
-        asyncio.run(worker._consumer_oneshot(w, "hello", "user", s))
-        result_index = next(i for i, e in enumerate(events)
-                            if e.get("type") == "worker.result")
-        idle_index = next(i for i, e in enumerate(events)
-                          if e.get("type") == "worker.status"
-                          and e.get("status") == "idle")
-        assert result_index < idle_index
-        assert s.last_result["result"] == "answer"
-    finally:
-        _reset()
-
-
 def test_usage_failure_is_persisted_and_retried_serially(monkeypatch, tmp_path):
     _reset()
     s = _sess.Session(id="ses_t041_retry", name="t041", adapter="cbc", model="m")

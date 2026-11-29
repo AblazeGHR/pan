@@ -577,9 +577,9 @@ export function useWebSocket() {
       ingestLiveSessionSummary(e);
       if (!handleWorkerUpdate(e, e.status ?? 'idle')) return;
       // A task/report remains in the durable server queue until the provider
-      // hand-off boundary (stream write+drain, or one-shot process creation).
-      // Refresh on this transition so the panel converges after hand-off while
-      // a queued item appended during the running turn remains visible.
+      // hand-off boundary (stream stdin write+drain). Refresh on this
+      // transition so the panel converges after hand-off while a queued item
+      // appended during the running turn remains visible.
       if (e.status === 'running') refreshAgentQueue(e.sessionId);
       // agent 编排消息实时同步：meta-agent 的 worker_send（////by agent 前缀）
       // 注入的 user 消息只在服务端 s.history 落盘，WS 从不广播（只广播 assistant

@@ -87,6 +87,8 @@ def adapter_catalog(adapter):
     ):
         value = _literal(adapter, attribute)
         capabilities[public] = _field(value if type(value) is bool else None, f"adapter.{attribute}")
+    # Adapter-declared transport only. Oneshot execution is retired, so the
+    # retired value is never advertised even if a third-party adapter declares it.
     execution_modes = _strings(_literal(adapter, "execution_modes"))
     if execution_modes is not None:
         execution_modes = [mode for mode in execution_modes if mode != "oneshot"]

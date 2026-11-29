@@ -38,8 +38,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const [workdir, setWorkdir] = useState('');
   const [adapter, setAdapter] = useState('');
   const [adapterExplicit, setAdapterExplicit] = useState(false);
-  // Output mode follows the selected adapter's config.
-  const [outputMode, setOutputMode] = useState('');
   const [sessionTemplate, setSessionTemplate] = useState('');
   const [saveAsDefault, setSaveAsDefault] = useState(false);
   const [defaultsReady, setDefaultsReady] = useState(false);
@@ -119,7 +117,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       setWorkdir('');
       setAdapter('');
       setAdapterExplicit(false);
-      setOutputMode('');
       setSessionTemplate('');
       setActiveTab('basic');
       setModel('');
@@ -175,7 +172,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
           showToast(`Saved Session Template “${savedTemplate}” is unavailable. The prefilled value has been cleared.`, 'error');
         }
         setAdapter(defaults?.adapter ?? '');
-        setOutputMode(defaults?.outputMode === 'oneshot' ? '' : defaults?.outputMode ?? '');
         setWorkdir(defaults?.workdir ?? '');
         if (defaults?.pluginBindings) {
           setMcpServerOverride(defaults.pluginBindings.filter((b) => b.enabled).map((b) => b.plugin_id));
@@ -229,24 +225,10 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     if (open && selectedAdapterAvailable) void loadConfig(adapter);
   }, [open, adapter, selectedAdapterAvailable, loadConfig]);
 
-  // When the selected adapter's config loads (including right after switching),
-  // seed the linked fields with that adapter's defaults so the selects follow
-  // the adapter switch. User edits that happen before the config arrives are
-  // overwritten, which is acceptable — the config drives the canonical options.
-  useEffect(() => {
-    if (!config) return;
-    // Only pre-select an Output Mode when the adapter exposes multiple modes;
-    // single-mode adapters (kimi/opencode) never offer the switch.
-    const execModes = (config.executionModes || ['stream']).filter(mode => mode !== 'oneshot');
-    setOutputMode((current) => execModes.length > 1
-      ? (current && execModes.includes(current) ? current : (execModes[0] || 'stream'))
-      : '');
-  }, [config]);
-
   const handleAdapterChange = (next: string) => {
     setAdapter(next);
     setAdapterExplicit(true);
-    // Fetch + cache this adapter's config so the Output Mode options update.
+    // Fetch + cache this adapter's capability config (model/permission/…).
     void loadConfig(next);
   };
 
@@ -299,7 +281,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     const finalName = name.trim() || nextSessionDefaultName(sessions);
     const createSettings = {
       ...(adapter === 'codex' ? { nativeControl } : {}),
-      outputMode: outputMode || undefined,
       workspaceIds,
       ...(includeAdvancedSettings ? {
         model: model || undefined,
@@ -325,7 +306,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       try {
         await saveNewSessionDefaults({
           adapter,
-          outputMode,
           sessionTemplate: sessionTemplate || '',
           workdir: requestedWorkdir || '',
           ...(mcpServerOverride !== null && usePluginBindings ? { pluginBindings: explicitPluginBindings() } : {}),
@@ -505,8 +485,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   // stays unconditional.
   if (!open) return null;
 
-  const execModes = config?.executionModes?.filter(mode => mode !== 'oneshot') || ['stream'];
-  const showOutputMode = execModes.length > 1;
   const supportedSettings = config?.supportedSettings ?? [];
   const showModel = supportedSettings.includes('model') && (config?.models.length ?? 0) > 0;
   const showPermission = supportedSettings.includes('permissionMode') && (config?.permissionModes.length ?? 0) > 0;
@@ -621,26 +599,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
           <p className="-mt-2 text-[11px] leading-snug text-danger">
             The selected template requires adapter <code>{lockedAdapter}</code>, which is unavailable. Choose another template to continue.
           </p>
-        )}
-
-        {/* Output Mode — only adapters with >1 execution mode offer the switch */}
-        {showOutputMode && selectedAdapterAvailable && (
-          <label className="flex flex-col gap-1">
-            <span className="text-xs font-medium text-text-secondary">
-              Output Mode
-            </span>
-            <select
-              value={outputMode || execModes[0] || 'stream'}
-              onChange={(e) => setOutputMode(e.target.value)}
-              className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent"
-            >
-              {execModes.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-          </label>
         )}
 
         {/* Session template select */}

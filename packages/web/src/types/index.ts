@@ -262,8 +262,6 @@ export interface Session {
   lastUserPreview?: string;
   lastAssistantPreview?: string;
   lastDisplayPreview?: string;
-  /** Explicit worker execution mode for this session: "stream" / "oneshot" / null(unset). */
-  outputMode?: string | null;
   lastResult?: Record<string, unknown> | null;
   /**
    * Bounded identity view of the durable per-task terminal index (newest last,
@@ -933,7 +931,7 @@ export interface AdapterConfig {
   permissionModes: PermissionMode[];
   defaultPermissionMode: string;
   supportedSettings: string[];
-  /** Worker 对该 adapter 的可用驱动方式：["stream"] 或 ["stream","oneshot"]。 */
+  /** Worker 对该 adapter 的可用驱动方式（当前恒为 ["stream"]；Oneshot 已退役）。 */
   executionModes?: string[];
 }
 
@@ -1504,8 +1502,6 @@ export interface SettingsBody {
   expectedPluginRevision?: number;
   /** Force past the session template's always/never MCP lock (user confirmed). */
   forceMcp?: boolean;
-  /** Worker execution mode; empty string clears (→ adapter default). */
-  outputMode?: string;
   /** Codex-only positive integer override; null removes the persisted key. */
   modelContextWindow?: number | null;
   /** Codex-only positive integer override; null removes the persisted key. */

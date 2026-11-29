@@ -1,4 +1,8 @@
-"""Reproduce _consumer_mcp's cli_session_id override behavior.
+"""Historical repro of the retired MCP one-shot consumer's binding behavior.
+
+The worker path this script simulated (``_consumer_mcp`` / ``_consumer_oneshot``)
+was removed with the Oneshot execution retirement (2026-11-30); the script is
+self-contained and kept only as a diagnostic record of the original symptoms.
 
 Simulates worker.py:607-675 (MCP one-shot path):
 1. spawn cbc with --resume <cli_session_id>

@@ -1,15 +1,15 @@
 """Claude Code (claude-cli) 适配器。
 
-Claude Code 的 print 模式同时支持两种驱动方式：
+Claude Code 的 print 模式只有一种 worker 驱动方式：**stream**。
+``--input-format stream-json`` 让一个长驻进程接收多轮 user envelope，保留原生
+session、MCP 和实时事件链路。
 
-- 默认的 **stream**：``--input-format stream-json`` 让一个长驻进程接收多轮
-  user envelope，保留原生 session、MCP 和实时事件链路；
-- 可选的 **oneshot**：每条消息 spawn 一个 ``claude -p`` 短进程，prompt 作末参，
-  用于显式 ``outputMode=oneshot`` 或需要隔离单轮进程的场景。
+该路径用 ``--output-format stream-json`` 和 ``--resume`` 续接 Claude 原生会话，
+与 cbc/codex 的长驻 Worker 语义一致，队列、taskSeq、respawn 恢复均由通用
+Worker 负责。
 
-两条路径都用 ``--output-format stream-json`` 和 ``--resume`` 续接 Claude 原生
-会话；默认 stream 路径与 cbc/codex 的长驻 Worker 语义一致，队列、taskSeq、
-respawn 恢复均由通用 Worker 负责。
+（历史：``claude -p`` 逐消息短进程的 Oneshot 执行模式已彻底退役；见
+``docs/archive/oneshot-execution-retirement.md``。）
 
 MCP 经 ``--mcp-config <path>`` 注入（共享 helper 写 data/mcp-configs/<id>.mcp.json）。
 
@@ -67,8 +67,8 @@ class ClaudeAdapter:
 
     name = "claude"
 
-    # 默认 stream；oneshot 作为显式 outputMode 的兼容/隔离路径保留。
-    execution_modes = ["stream", "oneshot"]
+    # 唯一执行模式：stream 长驻 Worker。Oneshot 已退役（不再声明）。
+    execution_modes = ["stream"]
 
     # Claude CLI 原生接受 stream spawn 的 --system-prompt。
     supports_spawn_system_prompt = True
@@ -244,7 +244,7 @@ class ClaudeAdapter:
     # ── 进程启动 ──
 
     def base_args_stream(self) -> list[str]:
-        """One-shot 基础 argv：prompt 作末参，不读取 stdin。"""
+        """print 模式基础 argv（stream 长驻在它之上叠加 stdin envelope 参数）。"""
         return self._claude_argv + [
             "-p", "--output-format", "stream-json", "--verbose",
         ]
@@ -313,7 +313,7 @@ class ClaudeAdapter:
 
     def build_spawn_args(self, s: Session,
                          extra_args: list[str] | None = None) -> list[str]:
-        """stream 模式 argv 构建（oneshot 模式下 worker 实际不调用，仅防御/测试）。"""
+        """stream Worker 的 argv 构建。"""
         args = self.base_args()
         args.extend(self.model_args(s))
         args.extend(self.permission_mode_args(s))
@@ -322,29 +322,6 @@ class ClaudeAdapter:
         args.extend(self.mcp_args(s))
         if extra_args:
             args.extend(extra_args)
-        return args
-
-    def oneshot_args(self, s: Session, text: str) -> list[str]:
-        """一次性执行的完整 argv（worker._consumer_oneshot 调用）。
-
-        claude -p 是一次性进程：prompt 作末参，无需 stdin（规避 wrapper 的 stdin
-        EOF 坑）。逐元素对齐 cbc oneshot 拼装：base_args(-p stream-json verbose) →
-        model / permission / effort / resume / mcp → 首条任务的 --system-prompt →
-        prompt 末参。
-        """
-        args = list(self.base_args_stream())
-        args.extend(self.model_args(s))
-        args.extend(self.permission_mode_args(s))
-        args.extend(self.effort_args(s))
-        args.extend(self.resume_args(s))
-        # system_prompt 仅首条（cli_session_id 尚未捕获）注入；续接靠 --resume 承载。
-        if s.system_prompt and not s.cli_session_id:
-            args.extend(["--system-prompt", s.system_prompt])
-        # Claude's --mcp-config accepts one or more values.  The prompt must
-        # precede this variadic option; otherwise Claude treats the prompt as
-        # a second MCP config path (and reports Invalid MCP configuration).
-        args.append(text)
-        args.extend(self.mcp_args(s))
         return args
 
     def mcp_args(self, s: Session) -> list[str]:
@@ -505,24 +482,6 @@ class ClaudeAdapter:
             if sid:
                 _PENDING_RESULT_USAGE[sid] = _result_usage_entry(event)
         return event.get("result")
-
-    def extract_oneshot_error(self, output: bytes) -> str | None:
-        """Extract a structured Claude error from a one-shot output buffer."""
-        for line in output.decode(errors="replace").splitlines():
-            event = self.parse_event(line.strip())
-            if not event:
-                continue
-            if event.get("type") == "error":
-                error = event.get("error")
-                if isinstance(error, dict):
-                    error = error.get("message") or error.get("error")
-                if isinstance(error, str) and error.strip():
-                    return error.strip()
-            if self.is_result_event(event) and self.is_result_error(event):
-                result = event.get("result") or event.get("error")
-                if isinstance(result, str) and result.strip():
-                    return result.strip()
-        return None
 
     # ── takeover ──
 

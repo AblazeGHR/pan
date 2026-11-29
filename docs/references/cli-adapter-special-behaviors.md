@@ -74,10 +74,10 @@
 - **协议层**：`CliAdapter`（`packages/core/adapters/base.py`）定义统一接口；各 CLI 实现类
   （`packages/core/adapters/<cli>/adapter.py`）提供 argv 拼装 / 事件解析 / enrich；
   `sessions.py` 提供原生 session 存储读写；wrapper 型 adapter 另有 `wrapper.py`。
-- **执行模式**：`execution_modes` 是「worker 驱动 adapter 的方式」，`["stream"]` = worker 起一个
-  长驻进程跨消息复用 stdin/stdout；`["oneshot"]` = worker 逐任务 spawn 短进程、prompt 作末参
-  （详见 `docs/design/adapter-p1-oneshot.md`）。wrapper 型 adapter 内部对 CLI 的一次性调用对
-  worker 透明，不暴露 oneshot。
+- **执行模式**：`execution_modes` 是「worker 驱动 adapter 的方式」，当前唯一取值 `["stream"]` =
+  worker 起一个长驻进程跨消息复用 stdin/stdout。历史上的 `["oneshot"]`（worker 逐任务 spawn 短
+  进程、prompt 作末参）已彻底退役，见 `docs/archive/oneshot-execution-retirement.md`。wrapper
+  型 adapter 内部对 CLI 的一次性调用对 worker 透明，属于 stream 实现细节，不是执行模式。
 - **enrich**：`enrich_after_result(s)` 在每轮结果后从 CLI 原生存储补记 token/credit 用量。
 
 ---
@@ -695,23 +695,22 @@ MCP 是否开启都适用，已有 thread resume 时不重复注入。wrapper �
 
 ---
 
-## 7. enrich 落账（stream vs oneshot）
+## 7. enrich 落账（stream）
 
 | 执行模式 | enrich 调用点 | 效果 |
 |---|---|---|
 | stream（`_read_stdout` result 处理） | `adapter.enrich_after_result(s)` | 正常落账 |
-| oneshot（`_consumer_oneshot` result 处理） | `adapter.enrich_after_result(s)` | 正常落账 |
 
-- **效果**：cbc 与 Claude 的 oneshot 模式都会落 token/credit；Claude 的 cost 仍依赖 stdout
-  result 事件，若缓存未命中则 JSONL 只能提供 token（cost=0）。
-- **代码位置**：`packages/core/worker.py` 两条 result 处理路径及各 adapter 的
+- **效果**：stream Worker 落 token/credit；Claude 的 cost 仍依赖 stdout result 事件，若缓存
+  未命中则 JSONL 只能提供 token（cost=0）。
+- **代码位置**：`packages/core/worker.py` 的 stream result 处理路径及各 adapter 的
   `enrich_after_result`。
 
 ---
 
 ## 8. 相关链接
 
-- 执行模式设计：`docs/design/adapter-p1-oneshot.md`、`docs/design/adapter-architecture.md`
+- 执行模式：`docs/archive/oneshot-execution-retirement.md`（退役记录）、`docs/design/adapter-architecture.md`（架构）、`docs/archive/adapter-p1-oneshot.md`（历史设计）
 - kimi MCP 方案 C：`docs/design/kimi-mcp-solution.md`；opencode 适配：`docs/design/opencode-adaptation.md`
 - cbc MCP defer 机制：`docs/references/cbc-mcp-defer-机制.md`、`docs/cbc-mcp-踩坑记录.md`
 - adapter 代码位置：`packages/core/adapters/<cli>/adapter.py`（5 个 adapter 全部在本仓库 main）

@@ -60,7 +60,7 @@ Dashboard 队列的入队回执只证明持久化，不证明已交给 Worker；
 
 Illegal / 待恢复 Session 会自动 Illegal 锁定所有后续新入队消息，包括 agent、assign、插件、报告与 Job 通知。普通发送、群发及正文“继续”不自动恢复。手动解锁至少一条消息或手动 Start/Restart 才允许有效继任恢复；Manual、Pause、lease 与 native owner 等 gate 保持独立。
 
-显式 Wake 使用 `POST /api/sessions/wake`，同次持久化“发送 Behavior 配置的消息、解除其 Illegal 锁、置于队首”，再调度。UI 多选 Wake、启动恢复、定时恢复统一此操作，不能用普通 send/broadcast 模拟。相同去重 ID 不重发、重排或重新解锁。Oneshot Worker 模式已停用入口，历史配置解析为 stream；实现保留，Job 的 one-shot 调度不受影响。
+显式 Wake 使用 `POST /api/sessions/wake`，同次持久化“发送 Behavior 配置的消息、解除其 Illegal 锁、置于队首”，再调度。UI 多选 Wake、启动恢复、定时恢复统一此操作，不能用普通 send/broadcast 模拟。相同去重 ID 不重发、重排或重新解锁。Oneshot Worker 执行模式已彻底退役（入口与实现均已移除）：历史 Session / 模板里的 `output_mode=oneshot` 继续可加载并解析为 stream，新配置无法再选用；通用 Jobs 的单次执行语义不受影响。
 
 ## 未获回答的用户问题：使用交互卡保留待办
 
@@ -298,7 +298,7 @@ query 是去首尾空白后的大小写不敏感字面子串（非正则/FTS 查
 
 该工具 **不触发发现或刷新**：只读现有 `_cached_models` 或字面 `supported_models` 声明。冷动态源返回 models=[]、modelList.status=unknown；这不表示没有模型。需要既有发现行为时仍使用 `model_list(adapter=...)`，其兼容契约未变；目录本身不会代调该工具。列出的 ID 仅代表缓存可选项，不保证当前账号授权、余额、provider 可达或付费模型实际可用。
 
-`capabilities` 的 resume/fork/nativeSteer/nativeInterrupt/steerReceipt 仅投影 adapter 已声明布尔值，缺失为 value=null/status=unknown，false 保持 false。supportedSettings、executionModes 与 adapterEffortValues 均标明 adapter scope，不表示每个模型支持。动态默认值不读取时 defaultModel 为 unknown，不从列表第一项推断。逐模型 effort 仅取已有明确 model_efforts；Codex 复用现有 models_cache.json 解析器的逐模型声明，其他未声明项 unknown，不用通用 effort 补齐。旧停用的 oneshot 与现有服务配置一样不列为执行模式。
+`capabilities` 的 resume/fork/nativeSteer/nativeInterrupt/steerReceipt 仅投影 adapter 已声明布尔值，缺失为 value=null/status=unknown，false 保持 false。supportedSettings、executionModes 与 adapterEffortValues 均标明 adapter scope，不表示每个模型支持。动态默认值不读取时 defaultModel 为 unknown，不从列表第一项推断。逐模型 effort 仅取已有明确 model_efforts；Codex 复用现有 models_cache.json 解析器的逐模型声明，其他未声明项 unknown，不用通用 effort 补齐。退役的 oneshot 不再列为执行模式（当前 adapter 只声明 `stream`）。
 
 每个字段提供 source/status/scope。modelList.origin 以及源数据更新时间未记录时明确 unknown/null；freshness 的 fresh/stale/ageSeconds/ttlSeconds 只描述已有进程模型缓存 TTL，不代表上游数据新鲜度，缺少可靠时间则 unknown。倍率仅投影可直接读取的字面声明，缺失绝不填 x1；动态 getter 可能读取凭据，目录不调用。尤其 CBC 的倍率刷新依赖当前账号 JWT，目录也不使用缺乏当前账号绑定证明的暖倍率缓存，故该来源在目录中保持 unknown；原 API 的倍率功能不改。倍率 freshness 目前 unknown。目录不读凭据、不跨账号收集、不创建新缓存/轮询、不启动 CLI、不调用模型。安全元数据 hook 失败时不返回原异常内容，缺失字段降级 unknown。
 
@@ -689,7 +689,7 @@ MA 的验收记录见 [MA 行为准则](references/ma.md#验收与收尾)，TA �
 - `last_activity` 每次 stdout 有事件即刷新；stream `running` 的卡死判定基于**任务运行时长**（`_task_started_at` 起算）而非静默时长——**长思考 / 大文件读取不会触发超时**，只有任务整体超时才判卡死。
 - **坑 A（历史）**：旧版静默超时（无输出即 kill）会误杀深度推理/大文件读取；2026-08-17 已改为任务运行时长判定（L1 修复），现只须关注任务总时长是否超出预算。仍建议复杂任务拆小、读大文件分段。
 - 回收后 `workerStatus` 变 `null`，session 数据完好；下次 `agent_spawn`/`agent_assign` 自动重建并恢复上下文。
-- MCP one-shot 模式由读取超时承担（同一 `timeout_sec`），watchdog 只做 idle 回收。
+- 所有 Worker 都是 stream Worker；`running` 卡死由任务运行时长（`worker.task_timeout_sec`）判定，`queued` 静默由 `timeout_sec` 判定，`idle` 才做空闲回收。
 - **全局 watchdog**（服务级，生命周期=Pan）：周期扫描"落盘队列 `queue_pending` 非空但没有活 worker 的 session"，自动 `create_worker` 恢复——自愈（立项 4.4）。
 
 ### 7.4 taskId 幂等（agent_assign）——worker_handoff 已移除
@@ -721,7 +721,7 @@ MA 的验收记录见 [MA 行为准则](references/ma.md#验收与收尾)，TA �
 
 - 每个 Worker 有一个内存 `pending_signal`（asyncio.Queue，只放 `{"type": ...}` 无正文唤醒信号），consumer 循环阻塞在它上面。消息正文一律在**落盘队列** `Session.queue_pending`（typed envelope，`queueItemId`/`source`/`deliveryState`/`revision`），不放进内存队列。
 - **普通任务**：入队 `{type:"task", id, text, source, taskId?, clientMessageId?}` → consumer 唤醒 → `queued→reserved→writing→sent_to_cli` 交接。
-- **报告信号**：入队 `{"type":"report_signal"}`——只负责唤醒，报告正文在 MA 的落盘队列（真源）。consumer 被唤醒后从落盘队列取 FIFO 头部交付单元（连续 report/QQ 段合并为一个交付单元），拼接成一条消息（`─────` 分隔 + 来源标注）处理。**出队边界 = 本地 CLI 交接成功**（stdin 完整写入 + drain，或 one-shot 进程创建成功并持久化 `sent_to_cli`），**不是**业务终态；交接前崩溃 → 恢复流程按 backoff 归队重投，交接后（at-most-once 边界）不因 provider 无终态而重投——接受窄重复窗口而非静默丢失（语义见 `docs/design/queue-at-most-once.md`）。
+- **报告信号**：入队 `{"type":"report_signal"}`——只负责唤醒，报告正文在 MA 的落盘队列（真源）。consumer 被唤醒后从落盘队列取 FIFO 头部交付单元（连续 report/QQ 段合并为一个交付单元），拼接成一条消息（`─────` 分隔 + 来源标注）处理。**出队边界 = 本地 CLI 交接成功**（stdin 完整写入 + drain 并持久化 `sent_to_cli`），**不是**业务终态；交接前崩溃 → 恢复流程按 backoff 归队重投，交接后（at-most-once 边界）不因 provider 无终态而重投——接受窄重复窗口而非静默丢失（语义见 `docs/design/queue-at-most-once.md`）。
 - **QQ 提醒信号（2026-08-22 起）**：`/api/qq/notify` 被 QQ 插件调用后，`enqueue_qq_reminder` 对所有订阅了该 QQ 会话的 session append `{"type":"qq","kind":"qq",...}` 到其 `queue_pending` 并唤醒（同一信号通道）——即订阅者 worker 会收到 `@@@@by qq` 抬头提醒（与报告同队列/同出队边界，见 §3）。
 - 落盘真源 + 内存信号：服务重启不丢未交接项；`queue_delivery_ledger` 是已越过交接边界的幂等收据（**不是第二条队列**）。恢复时未完成的 reserved/writing/in-flight 收据会与 pending 行对账回 queued；若 ledger 已持久化 `sent_to_cli` 而 pending 行残留，以收据为准清除且不重发。全局 watchdog 看到 `queue_pending` 非空无活 worker 会自动拉起。
 

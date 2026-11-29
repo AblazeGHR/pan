@@ -71,9 +71,9 @@ async def _stop_fake_process_tree(w):
     stubbed. A no-op stub leaves returncode=None and correctly fails the new
     stop-confirmation gate instead of representing a successful fake stop.
     """
-    for process in (w.process, w._mcp_proc):
-        if process is not None:
-            process.returncode = -9
+    process = w.process
+    if process is not None:
+        process.returncode = -9
 
 
 async def _run_watchdog(w, ticks=5):
@@ -329,74 +329,6 @@ def test_watchdog_exits_when_worker_removed():
     _cleanup()
 
 
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_mcp_idle_worker_reclaimed():
-    """MCP one-shot worker (process=None) idle past idle_sec → killed.
-
-    MCP watchdog does idle reclamation but never timeout (running is left
-    to the read timeout in _consumer_oneshot).
-    """
-    _cleanup()
-    killed = []
-
-    async def fake_kill(worker_id, *, recover=False):
-        killed.append(worker_id)
-        return None
-
-    worker._WATCHDOG_TICK_SEC = 0.01
-    worker._WORKER_TIMEOUT_SEC = 0.1
-    worker._WORKER_IDLE_SEC = 0.1
-    # MCP mode: process=None
-    w = _setup_worker(_setup_session().id, status="idle", last_activity=0.0)
-    w.process = None
-
-    orig_kill = worker.kill_worker
-    worker.kill_worker = fake_kill
-    try:
-        asyncio.run(_run_watchdog(w))
-    finally:
-        worker.kill_worker = orig_kill
-        worker._WATCHDOG_TICK_SEC = 30.0
-        worker._WORKER_TIMEOUT_SEC = 300.0
-        worker._WORKER_IDLE_SEC = 300.0
-
-    assert killed == [w.worker_id], f"MCP idle worker not reclaimed: {killed}"
-    _cleanup()
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_mcp_running_worker_not_timeout_killed():
-    """MCP one-shot worker running past timeout is NOT killed (read-timeout owns it)."""
-    _cleanup()
-    killed = []
-
-    async def fake_kill(worker_id, *, recover=False):
-        killed.append(worker_id)
-        return None
-
-    worker._WATCHDOG_TICK_SEC = 0.01
-    worker._WORKER_TIMEOUT_SEC = 0.1
-    worker._WORKER_IDLE_SEC = 999
-    # MCP running, very old last_activity (would exceed timeout if stream)
-    w = _setup_worker(_setup_session().id, status="running", last_activity=0.0)
-    w.process = None
-
-    orig_kill = worker.kill_worker
-    worker.kill_worker = fake_kill
-    try:
-        asyncio.run(_run_watchdog(w))
-    finally:
-        worker.kill_worker = orig_kill
-        worker._WATCHDOG_TICK_SEC = 30.0
-        worker._WORKER_TIMEOUT_SEC = 300.0
-        worker._WORKER_IDLE_SEC = 300.0
-
-    assert killed == [], f"MCP running worker wrongly timeout-killed: {killed}"
-    _cleanup()
-
-
-# ── watchdog zombie 报告（B2）──
-
 async def _noop_save_async(s):
     pass
 
@@ -444,7 +376,7 @@ def test_watchdog_task_timeout_reports_zombie(monkeypatch, report_delay):
     try:
         async def wait_for_timeout_completion():
             # Report enqueue includes owned asynchronous persistence. Observe
-            # this one-shot watchdog's terminal event instead of cancelling it
+            # this watchdog run's terminal event instead of cancelling it
             # after a fixed number of scheduling ticks mid-report.
             await asyncio.wait_for(worker._watchdog(w), timeout=1)
         asyncio.run(wait_for_timeout_completion())
@@ -808,66 +740,6 @@ def test_watchdog_self_cancel_regression():
     _cleanup()
 
 
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_consumer_oneshot_refreshes_last_activity_on_idle(monkeypatch, tmp_path):
-    """M3 回归: _consumer_oneshot 置 idle 时必须刷新 last_activity。
-
-    旧行为: MCP 任务全程不刷新 last_activity，任务耗时被算进 idle 时长，
-    接近 timeout 的任务完成后 watchdog 下一 tick 就把它当空闲回收。
-    修复后: 任务完成置 idle 时同步 last_activity = now。
-    """
-    _cleanup()
-    s = _setup_session(sid="ses_mcp_idle")
-    s.adapter_config = {}  # 无 mcp_servers → mcp_args 不写配置文件
-    s.workdir = str(tmp_path)
-    w = _setup_worker(s.id, status="running", last_activity=0.0)
-    w.process = None  # MCP one-shot 模式
-
-    result_line = (json.dumps({"type": "result", "result": "the answer"}) + "\n").encode()
-
-    class _FakeStdout:
-        def __init__(self, chunks):
-            self._chunks = list(chunks)
-
-        async def read(self, n):
-            if self._chunks:
-                return self._chunks.pop(0)
-            return b""
-
-    class FakeMcpProc:
-        def __init__(self):
-            self._chunks = [result_line]
-            self.stdout = _FakeStdout(self._chunks)
-            self.returncode = 0
-            self.pid = 12345
-
-        async def wait(self):
-            return 0
-
-        def kill(self):
-            self.returncode = -1
-
-    async def fake_spawn(*args, **kwargs):
-        return FakeMcpProc()
-
-    async def fake_save(sess):
-        return None
-
-    monkeypatch.setattr(worker, "_DEFAULTS_INITIALIZED", True)
-    monkeypatch.setattr(worker.asyncio, "create_subprocess_exec", fake_spawn)
-    monkeypatch.setattr(_sess, "save_async", fake_save)
-
-    async def run():
-        await worker._consumer_oneshot(w, "hello", "agent", s)
-
-    asyncio.run(run())
-
-    assert w.status == "idle", f"expected idle, got {w.status}"
-    assert w.last_activity > 0, f"last_activity not refreshed: {w.last_activity}"
-    print("PASS: _consumer_oneshot refreshes last_activity on idle")
-    _cleanup()
-
-
 def test_idle_reclaim_with_real_stdout_loop():
     """回归（252c41d）：stdout 读超时分支不得刷新 last_activity。
 
@@ -955,8 +827,6 @@ if __name__ == "__main__":
     test_idle_worker_reclaimed()
     test_held_worker_skipped()
     test_watchdog_exits_when_worker_removed()
-    test_mcp_idle_worker_reclaimed()
-    test_mcp_running_worker_not_timeout_killed()
     test_watchdog_task_timeout_reports_zombie()
     test_explicit_kill_running_worker_reports_inflight_task()
     test_explicit_kill_does_not_duplicate_existing_zombie_report()
@@ -964,6 +834,5 @@ if __name__ == "__main__":
     test_watchdog_queued_timeout_reports_zombie()
     test_watchdog_idle_reclaim_no_zombie()
     test_watchdog_self_cancel_regression()
-    test_consumer_oneshot_refreshes_last_activity_on_idle()
     test_idle_reclaim_with_real_stdout_loop()
     print("\n=== ALL WATCHDOG TESTS PASSED ===")

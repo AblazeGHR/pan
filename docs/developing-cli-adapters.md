@@ -13,7 +13,7 @@
 | 文档 | 内容 |
 |---|---|
 | [adapter-architecture.md](design/adapter-architecture.md) | 架构研究：协议分组、执行模式演进、**§8 各 adapter 模式差异表**（接新 CLI 前先对照） |
-| [adapter-p1-oneshot.md](design/adapter-p1-oneshot.md) | `execution_modes` / `oneshot_args` 的设计与语义边界 |
+| [adapter-p1-oneshot.md](../archive/adapter-p1-oneshot.md) | 历史：`execution_modes` 的由来（Oneshot 执行模式已退役，见 [退役记录](../archive/oneshot-execution-retirement.md)） |
 | [cli-adapter-special-behaviors.md](references/cli-adapter-special-behaviors.md) | 各 CLI 已踩过的坑（.CMD shim、stdin EOF、事件命名、存储布局……） |
 | [plugins/DEVELOPING.md](plugins/DEVELOPING.md) | **插件开发**（MCP manifest / capability 协议）。与 CLI adapter 是两回事，不要混用 |
 | [TESTING.md](TESTING.md) | 测试环境与数据目录隔离要求 |

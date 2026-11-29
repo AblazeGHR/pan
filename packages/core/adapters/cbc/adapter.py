@@ -205,10 +205,9 @@ class CbcAdapter:
 
     name = "cbc"
 
-    # 执行模式（adapter-architecture P1 建议 4 / adapter-p1-oneshot.md）：
-    # cbc 同时支持 stream 长驻（原生 stdin/stdout）与 oneshot 逐任务短进程
-    # （prompt 作末参，配合 --mcp-config）。故声明两种。
-    execution_modes = ["stream", "oneshot"]
+    # 唯一执行模式：stream 长驻（原生 stdin/stdout，可带 --mcp-config）。
+    # Oneshot 逐任务短进程模式已彻底退役（不再声明，也没有 oneshot_args）。
+    execution_modes = ["stream"]
     # Terminal TUI (native control) capable: the native transport is
     # CbcNativeAdapter (PTY + hooks). Capability bit, not a name allow-list.
     supports_native_control = True
@@ -260,7 +259,7 @@ class CbcAdapter:
                 "ok": outcome == "accepted", "outcome": outcome, "error": error,
                 "cliSessionId": sid, "consumption": "unconfirmed"}
 
-    # cbc CLI 原生支持 --system-prompt（stream spawn 与 oneshot 路径均用）。
+    # cbc CLI 原生支持 --system-prompt（stream spawn 用它注入人设）。
     supports_spawn_system_prompt = True
 
     # 内置兜底默认值（config.json 不存在时使用）
@@ -443,14 +442,6 @@ class CbcAdapter:
         return self._resolve_cbc_argv() + ["-p", "--output-format", "stream-json",
                 "--input-format", "stream-json", "-y"]
 
-    def base_args_stream(self) -> list[str]:
-        """One-shot MCP mode: prompt as CLI arg, no stdin streaming.
-        
-        --input-format stream-json is incompatible with --mcp-config,
-        so we omit it here. cbc processes the prompt as a one-shot.
-        """
-        return self._resolve_cbc_argv() + ["-p", "--output-format", "stream-json", "-y"]
-
     def model_args(self, s: Session) -> list[str]:
         return ["--model", s.model or self.default_model]
 
@@ -502,30 +493,6 @@ class CbcAdapter:
         args.extend(self.mcp_args(s))
         if extra_args:
             args.extend(extra_args)
-        return args
-
-    def oneshot_args(self, s: Session, text: str) -> list[str]:
-        """One-shot 执行 argv（替代 worker 原 _consumer_mcp 的 cbc 特定拼装）。
-
-        用于 worker 通用 ``_consumer_oneshot``：逐任务 spawn 一个 cbc ``-p``
-        短进程，prompt 作末参，``--mcp-config`` 才能生效（与
-        ``--input-format stream-json`` 互斥）。逐元素对齐旧 ``_consumer_mcp``
-        拼装（见 docs/design/adapter-p1-oneshot.md §1）。
-
-        注意：跳过 ``thinking_args``（``--settings`` 会破坏 MCP init，旧路径
-        同样跳过）；``--system-prompt`` 仅首条（``cli_session_id`` 捕获前）注入，
-        之后靠 ``--resume`` 延续上下文。
-        """
-        args = list(self.base_args_stream())   # 无 --input-format stream-json
-        args.extend(self.model_args(s))
-        args.extend(self.permission_mode_args(s))
-        args.extend(self.effort_args(s))
-        if s.cli_session_id and self.supports_resume:
-            args.extend(self.resume_args(s))
-        args.extend(self.mcp_args(s))          # 写入 data/mcp-configs/<id>.mcp.json 并返回 --mcp-config
-        if s.system_prompt and not s.cli_session_id:
-            args.extend(["--system-prompt", s.system_prompt])
-        args.append(text)
         return args
 
     def mcp_args(self, s: Session) -> list[str]:

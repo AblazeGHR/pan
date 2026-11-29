@@ -6,8 +6,8 @@ real diagnosis (an explicit 429 with the reset time).  The subscription report
 delivered to the manager (MA) lost that message, so the coordinator only saw
 ``result:`` empty.
 
-These tests drive the real callback chains — stream ``_read_stdout``, one-shot
-``_consumer_oneshot``, zombie/report enqueue, queue delivery into the manager
+These tests drive the real callback chains — stream ``_read_stdout``,
+zombie/report enqueue, queue delivery into the manager
 message — and pin:
 
 - an error report captures the current run's last non-empty assistant text,
@@ -144,55 +144,6 @@ def _run_stream_worker(child, events, *, seq, task_id="task-1",
     return w
 
 
-class _OneShotProcess:
-    """stdout/read/wait/kill mock for ``_consumer_oneshot`` collection loop."""
-
-    def __init__(self, output: bytes, returncode=0):
-        self._output = output
-        self._offset = 0
-        self.returncode = returncode
-        self.pid = 2000
-        outer = self
-
-        class _Stdout:
-            async def read(self, n=-1):
-                if outer._offset >= len(outer._output):
-                    return b""
-                end = len(outer._output) if n is None or n < 0 else outer._offset + n
-                chunk = outer._output[outer._offset:end]
-                outer._offset += len(chunk)
-                return chunk
-
-        self.stdout = _Stdout()
-
-    async def wait(self):
-        return self.returncode
-
-    def kill(self):
-        self.returncode = -9
-
-
-def _run_oneshot_worker(monkeypatch, child, output, *, seq,
-                        task_id="task-oneshot", worker_id="worker-child"):
-    proc = _OneShotProcess(output)
-
-    async def fake_create_subprocess_exec(*args, **kwargs):
-        return proc
-
-    monkeypatch.setattr(worker.asyncio, "create_subprocess_exec",
-                        fake_create_subprocess_exec)
-    w = worker.Worker(
-        worker_id=worker_id, session_id=child.id,
-        adapter=CbcAdapter(), status="idle", process=None,
-        pending_signal=asyncio.Queue(), _replaying=False,
-    )
-    w._current_seq = seq
-    w._current_task_id = task_id
-    worker.workers[w.worker_id] = w
-    asyncio.run(worker._consumer_oneshot(w, "prompt", "user", child))
-    return w
-
-
 def _deliver_reports_to_manager(monkeypatch, mw):
     """Run the real queue delivery with a captured manager message body."""
     received = []
@@ -213,7 +164,7 @@ def _deliver_reports_to_manager(monkeypatch, mw):
     return received
 
 
-# ── core incident shape: stream chain (empty error result + 429 message) ──
+# ── core incident shape (empty error result + 429 message) ──
 
 def test_stream_error_empty_result_report_carries_429_and_reset_time(
         monkeypatch, _no_real_recovery_spawn):
@@ -265,53 +216,6 @@ def test_error_report_visible_in_manager_message_after_delivery(
     assert len(injected) == 1
     assert "429 Too Many Requests" in injected[0]["content"]
     assert mgr.queue_pending == []
-    _cleanup()
-
-
-# ── core incident shape: one-shot chain ──
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_oneshot_error_empty_result_report_carries_last_assistant_message(
-        monkeypatch, _no_real_recovery_spawn):
-    _cleanup()
-    child, mgr, mw = _setup_managed_pair()
-    output = (
-        _event_line(_assistant_event(RATE_LIMIT_TEXT))
-        + _event_line({"type": "result", "is_error": True})
-    )
-    _run_oneshot_worker(monkeypatch, child, output, seq=12)
-
-    assert len(mgr.queue_pending) == 1, f"report missing: {mgr.queue_pending}"
-    r = mgr.queue_pending[0]
-    assert r["status"] == "error"
-    # No provider text at all still reports the failure honestly (no fake success).
-    assert r["result"] == "(no output)"
-    assert "429" in r["lastMessage"]
-    assert "2026-10-17T05:00:00" in r["lastMessage"]
-    assert r["lastMessageRole"] == "assistant"
-    _cleanup()
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_error_report_keeps_existing_error_result_and_adds_context(
-        monkeypatch, _no_real_recovery_spawn):
-    """已有 error 正文时，原错误原因保留，最后消息作为上下文附加。"""
-    _cleanup()
-    child, mgr, mw = _setup_managed_pair()
-    output = (
-        _event_line(_assistant_event(RATE_LIMIT_TEXT))
-        + _event_line({"type": "result", "is_error": True,
-                       "result": "429 quota exceeded"})
-    )
-    _run_oneshot_worker(monkeypatch, child, output, seq=13)
-
-    r = mgr.queue_pending[0]
-    assert r["status"] == "error"
-    assert r["result"] == "429 quota exceeded"  # 原错误原因不被覆盖
-    assert "2026-10-17T05:00:00" in r["lastMessage"]  # 追加的上下文保留重置时间
-    body = worker._format_report_batch([dict(r)])
-    assert "result:\n429 quota exceeded" in body
-    assert "2026-10-17T05:00:00" in body
     _cleanup()
 
 

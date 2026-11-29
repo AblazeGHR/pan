@@ -115,12 +115,11 @@ def _wait_matching(runtime, predicate, *, minimum=1, timeout=30):
     return base._wait_for(check, timeout=timeout, label="error sample")
 
 
-def _new_session(runtime, name, mode="stream"):
+def _new_session(runtime, name):
     response = runtime.request("POST", "/api/sessions", json={
         "name": name,
         "adapter": "cbc",
         "permissionMode": "bypassPermissions",
-        "outputMode": mode,
     })
     assert "error" not in response, response
     return response["id"]
@@ -390,27 +389,6 @@ def test_crash_huge_and_concurrent_sessions(runtime):
         assert record["sessionId"] in (one, two)
     raw_lines = _log_path(runtime).read_text(encoding="utf-8").splitlines()
     assert len(raw_lines) == len(_records(runtime))
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_oneshot_structured_error(runtime):
-    sid = _new_session(runtime, "oneshot-error", mode="oneshot")
-    _spawn(runtime, sid)
-    _enqueue(runtime, sid, "oneshot-error")
-    _wait_last_result(runtime, sid, "error")
-    record = _wait_matching(
-        runtime,
-        lambda r: r.get("sessionId") == sid and r.get("kind") == "terminal_error",
-    )[-1]
-    assert record["errorText"] == "oneshot structured failure\n第二行"
-    assert record["errorTextSource"] == "cli.error"
-    assert record["cli"]["error"]["code"] == "resume_not_found"
-    assert record["cli"]["error"]["status"] == 404
-    assert record["cli"]["error"]["retryable"] is False
-    assert record["cli"]["errorEventCount"] == 1
-    assert record["cli"]["origin"] == "worker.oneshot"
-    assert record["previousMessage"]["role"] == "user"
-    assert "oneshot-error" in record["previousMessage"]["content"]
 
 
 def test_restart_keeps_existing_samples_and_appends(tmp_path, monkeypatch):

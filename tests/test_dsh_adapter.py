@@ -240,10 +240,6 @@ def test_patch_write_failure_degrades_to_no_flag(tmp_path, monkeypatch):
     assert _adapter().patch_args(_session(adapter_config={})) == []
 
 
-def test_oneshot_args_unused():
-    assert _adapter().oneshot_args(_session(), "hi") == []
-
-
 def test_encode_user_message_roundtrip():
     raw = _adapter().encode_user_message("你好 「引号」")
     assert json.loads(raw.decode("utf-8")) == {"text": "你好 「引号」"}

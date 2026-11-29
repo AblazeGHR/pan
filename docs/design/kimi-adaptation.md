@@ -3,6 +3,7 @@
 > 目标：以 Pan 在 cbc 上实现的功能全集为基准，补齐 kimi code 适配，使同一套 Pan 功能（spawn/resume/fork/takeover/enrich/import/MCP）由 kimi code 驱动。
 > 状态：设计定稿，实现派发中。测试模型：`moonshot-cn/kimi-k2.6`（已在 ~/.kimi-code/config.toml 配置）。
 > 日期：2026-08-25
+> 2026-11-30 附注：文中作为 cbc 基准列出的 `one-shot MCP` / `base_args_stream` 已随 Oneshot 执行模式退役删除；当前 worker 只有 stream 一条路径（见 `docs/archive/oneshot-execution-retirement.md`）。本文其余内容是当时的设计事实。
 
 ## 1. cbc 功能基准（Pan 在 cbc 上已实现的全部能力）
 

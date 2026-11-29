@@ -95,8 +95,7 @@ fact):
 `cli.raw` is the complete event as received (sanitized for credentials). Only
 fields that actually existed are copied; `code`, `status`, `retryable`, `type`
 are **not** synthesized. `cli.error` is the raw error object/string, and
-`cli.errorEvents` lists every structured `{"type":"error"}` event for one-shot
-runs. `cli.errorEventCount` is a count, not a category.
+`cli.errorEvents` lists every structured `{"type":"error"}` event of the run. `cli.errorEventCount` is a count, not a category.
 
 A Claude-Code-lineage CLI (`cbc`) reports a failed run as
 `{"type":"result","is_error":true,"errors":["<provider text>"],
@@ -222,7 +221,6 @@ loop or heartbeat.
 |---|---|---|
 | CBC stream `result` | yes | Full event including any `error` object. |
 | CBC stream `{"type":"error"}` | yes | Recorded as `transient_provider_error`; process/exit state is separate. |
-| CBC one-shot (`output_mode=oneshot`) | yes | `result` + all structured `error` events + non-JSON stdout in `cli.rawOutputText`. |
 | Codex app-server stream | yes | `turn.error`, in-turn `method=error`, recovered notices, item errors are preserved by the wrapper; assistant text is never used as the error detail when an error object exists. |
 | Codex `exec` fallback | yes | `error` object; non-zero exit keeps full stderr in `errorText`. |
 | Claude/Kimi/OpenCode | depends | Their result `error`/`error_text` is copied if present; no adapter-specific synthesis. |
@@ -308,7 +306,7 @@ re-derive `retryable` from wording.
   degrades without dropping or truncating samples, and two real processes rotate
   without losing or duplicating records.
 - `tests/test_session_error_log_e2e.py` – real isolated HTTP/uvicorn + local
-  deterministic CLI on an ephemeral port (never 8767/8768), stream/one-shot,
+  deterministic CLI on an ephemeral port (never 8767/8768), stream,
   crash, huge text, >256 KiB structured error (type first, error first,
   is_error first), non-JSON diagnostics, concurrent Sessions and process
   restart read-back; plus an explicit UTF-8 fixture regression under

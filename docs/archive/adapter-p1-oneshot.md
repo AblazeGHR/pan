@@ -1,6 +1,11 @@
 # Pan Adapter P1：执行模式（output_mode）显式化方案
 
-> 状态：**已实现（后端 + 前端，2026-08 合入 main，commit `275f7e2`）**——阶段一（协议/worker/server/单测）与阶段二（React 设置弹窗 Output Mode 选择器，`SettingsPopover.tsx` 按 `executionModes` 渲染）均已完成。本文保留为设计记录。
+> **已归档（2026-11-30）**：本文描述的 Oneshot 执行模式已彻底退役——`oneshot_args`、
+> `_consumer_oneshot`、`output_mode=oneshot` 的实现与入口均已删除，`execution_modes`
+> 恒为 `["stream"]`。本文仅作为当时的设计事实保留；当前契约见
+> [Oneshot 执行模式退役记录](oneshot-execution-retirement.md)。
+>
+> 原文状态：**已实现（后端 + 前端，2026-08 合入 main，commit `275f7e2`）**——阶段一（协议/worker/server/单测）与阶段二（React 设置弹窗 Output Mode 选择器，`SettingsPopover.tsx` 按 `executionModes` 渲染）均已完成。本文保留为设计记录。
 > 日期：2026-08-26（08-27 更新状态）
 > 关联：docs/design/adapter-architecture.md §2（P1 建议 4）、§5、§8
 > 目标：把 worker.py 里 cbc 特定的执行模式判定（`_use_oneshot_mcp` 矩阵、`_consumer_mcp` 拼装、`hasattr(adapter,'base_args_stream'/'mcp_args')` 探测）收编进协议层，并让 session 的 output_mode 成为**显式、可持久化、前端可设置**的设置项；one-shot-only 的 adapter 在前端禁止切换到 stream。
