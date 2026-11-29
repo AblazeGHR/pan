@@ -157,17 +157,13 @@ def test_main_lifecycle_status_marks_unsupported(monkeypatch, tmp_path, status_f
     assert "Windows" in status["reason"]
 
 
-def test_terminal_api_marks_non_windows_as_unsupported(monkeypatch):
-    """terminal_api 的平台门是独立实现（build_runtime 注入 platform）。"""
+def test_terminal_api_admits_supported_posix_ordinary_terminal(monkeypatch):
+    """普通终端使用 terminal.local；Session TUI 仍由 terminal.native 独立门控。"""
     from packages.web import terminal_api
 
     runtime = terminal_api.build_runtime(env={}, platform="linux", host="127.0.0.1")
-    assert runtime.state == terminal_api.STATE_DISABLED
-    assert runtime.disabled_reason == "platform-not-windows"
-    with pytest.raises(terminal_api.GateRejected) as rejected:
-        runtime.check_ready()
-    assert rejected.value.status_code == 501
-    assert rejected.value.code == "unsupported_platform"
+    assert runtime.state == terminal_api.STATE_STARTING
+    assert runtime.enabled is True
 
     # 绑定形态禁用仍是 503：平台不支持与配置禁用必须可区分。
     remote = terminal_api.build_runtime(env={}, platform="win32", host="0.0.0.0")

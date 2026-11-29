@@ -420,7 +420,7 @@ def test_gate_sec_fetch_site_and_post_content_type():
 
 
 def test_remote_binding_and_non_windows_disable_without_construction():
-    """非 loopback 绑定默认禁用（需显式开关）；非 Windows 一律禁用且**零构造**。"""
+    """非 loopback 绑定默认禁用（需显式开关）；普通 POSIX 终端走真实 capability。"""
 
     async def scenario() -> None:
         built: list[int] = []
@@ -430,7 +430,7 @@ def test_remote_binding_and_non_windows_disable_without_construction():
             return FakeService()
 
         for kwargs, expect_disabled, expected_code, expected_status in (
-            ({"platform": "linux", "host": "127.0.0.1"}, True, "unsupported_platform", 501),
+            ({"platform": "linux", "host": "127.0.0.1"}, False, None, 200),
             ({"platform": "win32", "host": "0.0.0.0"}, True, "terminal-disabled", 503),
             ({"platform": "win32", "host": "127.0.0.1"}, False, None, 200),
         ):

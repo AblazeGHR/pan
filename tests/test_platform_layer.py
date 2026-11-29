@@ -68,7 +68,7 @@ def test_capabilities_match_implemented_platform_backends():
         if name == "fileManager.reveal":
             continue
         assert plat.supports(name, "win32") is True, name
-        expected = name in {"auth.persistence", "processOwner", "job.runtimeOwner", "time.hostZone"}
+        expected = name in {"auth.persistence", "processOwner", "job.runtimeOwner", "time.hostZone", "terminal.local"}
         assert plat.supports(name, "darwin") is expected, name
         assert plat.supports(name, "linux") is expected, name
 

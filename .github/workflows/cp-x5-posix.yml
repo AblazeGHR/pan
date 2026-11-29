@@ -1,0 +1,102 @@
+name: CP-X5 POSIX terminal acceptance
+
+on:
+  push:
+    branches:
+      - feat/cp-x5-main-checkpoint
+    paths:
+      - 'packages/core/platform/**'
+      - 'packages/core/terminal/**'
+      - 'packages/web/terminal_api.py'
+      - 'packages/web/src/views/TerminalPanel.tsx'
+      - 'packages/web/src/views/TerminalPanel.test.tsx'
+      - 'packages/web/src/components/layout/viewEntries.ts'
+      - 'packages/web/src/components/layout/viewEntries.capability.test.ts'
+      - 'packages/web/src/stores/platformStore.ts'
+      - 'packages/web/src/utils/platformCapabilities.ts'
+      - 'packages/web/e2e/cp-x5-terminal.mjs'
+      - 'tests/test_x5_*.py'
+      - 'tests/test_platform_layer.py'
+      - 'tests/test_platform_api.py'
+      - 'tests/test_terminal_api.py'
+      - 'tests/test_terminal_ws.py'
+      - '.github/workflows/cp-x5-posix.yml'
+      - 'packages/web/package.json'
+      - 'packages/web/pnpm-lock.yaml'
+      - 'minimal-requirements.txt'
+      - 'packages/qq/requirements.txt'
+
+permissions:
+  contents: read
+
+jobs:
+  posix-terminal:
+    name: CP-X5 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pan-playwright
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '9.7.0'
+
+      - name: Build production React bundle
+        working-directory: packages/web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Install terminal emulator sidecar
+        run: npm ci --prefix packages/core/terminal/emulator_sidecar
+
+      - name: Install Python test dependencies
+        run: python -m pip install -r minimal-requirements.txt -r packages/qq/requirements.txt pytest pytest-timeout playwright==1.63.0
+
+      - name: Install Chromium and Linux runtime dependencies
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python scripts/install_ci_playwright.py --evidence-dir evidence/cp-x5-posix/${RUNNER_OS}/dependencies
+          else
+            python -m playwright install chromium
+          fi
+
+      - name: Run actual POSIX PTY, owner, authenticated HTTP/WS and Chromium contracts
+        run: >-
+          python scripts/run_tests_isolated.py -- python -m pytest
+          tests/test_x5_pty_backend.py
+          tests/test_x5_pty_host.py
+          tests/test_x5_checkpoint.py
+          tests/test_platform_layer.py
+          tests/test_platform_api.py
+          tests/test_terminal_api.py
+          tests/test_terminal_ws.py
+          -q -ra --tb=short
+          --junitxml=evidence/cp-x5-posix/${{ matrix.os }}/pytest.xml
+
+      - name: Upload CP-X5 POSIX evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cp-x5-posix-${{ matrix.os }}-${{ github.sha }}
+          path: evidence/cp-x5-posix/${{ matrix.os }}/
+          if-no-files-found: warn

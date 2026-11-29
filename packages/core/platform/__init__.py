@@ -126,8 +126,8 @@ CAPABILITIES: Mapping[str, Capability] = {
     ),
     # Ordinary TerminalService is separate from adapter Session TUI support.
     "terminal.local": Capability(
-        "terminal.local", frozenset({WINDOWS}),
-        "Ordinary local TerminalService; POSIX admission awaits current target evidence",
+        "terminal.local", frozenset({WINDOWS, DARWIN, LINUX}),
+        "Ordinary TerminalService uses ConPTY on Windows and the owned POSIX PTY host on Linux/macOS",
     ),
     # Windows ConPTY + Job Object + ConPTY 命名管道；POSIX PTY 见 Phase D。
     "terminal.native": Capability(

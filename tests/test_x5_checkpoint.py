@@ -45,7 +45,10 @@ def test_local_admission_does_not_admit_session_tui(monkeypatch, adapter):
     assert worker._native_platform_error(SimpleNamespace(adapter_config={"native_control": True}))
 
 
-@pytest.mark.skipif(not platform.supports("terminal.local"), reason="Product ordinary-terminal admission closed on this host")
+@pytest.mark.skipif(
+    os.name == "nt" or not platform.supports("terminal.local"),
+    reason="Dedicated authenticated POSIX acceptance runs on Linux/macOS; Windows has the owned regression",
+)
 def test_product_authenticated_http_ws_and_browser(tmp_path):
     from tests.test_terminal_pan_lifecycle_ma import Pan
     from websockets.sync.client import connect

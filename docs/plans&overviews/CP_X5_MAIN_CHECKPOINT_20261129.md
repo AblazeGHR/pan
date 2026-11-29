@@ -2,10 +2,10 @@
 
 ## Decision and provenance
 
-The ordinary-terminal source port is small and clean. Product enablement is not yet
-recommended: this checkpoint has no current Linux/macOS PTY evidence or three-platform
-CI. `terminal.local` therefore admits Windows only. This is a reviewable source
-checkpoint, not a claim that POSIX terminals are available to users.
+The ordinary-terminal source port is small and clean. Rev2 opens `terminal.local` on
+Linux and macOS behind a dedicated, branch/path-limited CI workflow; the final support
+claim remains conditional on that workflow's exact-SHA green runs. This is a reviewable
+source checkpoint until both native runners produce the required evidence.
 
 - Worktree: `D:/project/pan-worktrees/cp-x5-main-checkpoint`.
 - Branch: `feat/cp-x5-main-checkpoint`.
@@ -28,8 +28,8 @@ checkpoint, not a claim that POSIX terminals are available to users.
 | Platform | Ordinary TerminalService | CBC Session TUI | Kimi Session TUI | Codex Session TUI | Durable detach |
 | --- | --- | --- | --- | --- | --- |
 | Windows | Existing ConPTY path, `terminal.local=true` | Existing implementation retained | Existing implementation retained | Existing implementation retained | Existing capability retained |
-| Linux | Backend ported; product unavailable, `terminal.local=false` | Explicitly unsupported | Explicitly unsupported | Explicitly unsupported | Unsupported |
-| macOS | Backend ported; product unavailable, `terminal.local=false` | Explicitly unsupported | Explicitly unsupported | Explicitly unsupported | Unsupported |
+| Linux | POSIX PTY + local host, `terminal.local=true` after dedicated CI | Explicitly unsupported | Explicitly unsupported | Explicitly unsupported | Unsupported |
+| macOS | POSIX PTY + local host, `terminal.local=true` after dedicated CI | Explicitly unsupported | Explicitly unsupported | Explicitly unsupported | Unsupported |
 | Other | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
 
 Windows adapter behavior is retained, not re-certified against real providers.
@@ -80,11 +80,12 @@ All Python commands use `D:/project/Pan/.venv/Scripts/python.exe` and
   cleanup confirmed. Result: **386 passed, 27 skipped, 1 warning** in 199.34s.
   JUnit target `.pytest_cache/cp-x5-windows-regression.xml`; the warning is the
   existing `record_property`/xunit2 compatibility warning.
-- Current-candidate Linux: not run. Read-only `wsl --list --verbose` found Ubuntu
-  stopped. WSL startup authorization was requested; silence is not authorization.
-- Current-candidate macOS: no authorized available environment identified.
-- Exact-candidate three-platform import/collection/contracts: missing. No push,
-  remote workflow dispatch or old-CI substitution is authorized/performed.
+- Rev2 adds `.github/workflows/cp-x5-posix.yml`, restricted to pushes of this
+  candidate branch and terminal/platform/web/test paths. It builds React, installs the
+  sidecar and Chromium, then runs the real POSIX PTY/owner, authenticated HTTP/WS and
+  production Chromium test set on `ubuntu-latest` and `macos-latest`. Existing
+  `platform-fast` and other core workflows remain unchanged.
+- Rev2 target evidence is pending the authorized candidate push and exact-SHA CI run.
 
 Setup corrections: the sidecar ships an npm lock, so frozen pnpm correctly refused
 to install without its own lock; corrected to `npm ci`, without changing lockfiles.
@@ -99,20 +100,16 @@ setup failures did not alter protected worktrees, product state or existing data
 
 ## Remaining work and acceptance boundary
 
-1. With explicit environment authorization, run Linux native PTY/host contracts,
-   production authenticated HTTP/WS and browser tests through the isolated runner.
-   Do not enable admission merely to bypass the gate for a claimed product pass.
-   First prove backend/host, then propose/verify the exact admission diff.
-2. Obtain the same target evidence on macOS before declaring macOS support.
-3. Freeze candidate SHA, run three-platform imports/collection/contract subset and
+1. Complete the dedicated Linux/macOS exact-SHA workflow and inspect JUnit/artifacts.
+   A green workflow is required before treating either POSIX platform as supported.
+2. Freeze candidate SHA, run three-platform imports/collection/contract subset and
    Windows ownership/emulator/TerminalService regression. Only MA decides acceptance
    and integration. No changes to main/practical refs, push, merge or deployment.
 
-Engineering estimate (not measured acceptance): completing Linux evidence and
-correcting ordinary host issues is approximately half to one day once an environment
-is authorized; macOS evidence adds about half a day with a working runner. CI
-availability and unexpected PTY cleanup differences can extend this. The blocker
-is currently target evidence/admission, not 251-commit textual rebase conflicts.
+Engineering estimate (not measured acceptance): the dedicated workflow should provide
+the first low-cost Linux/macOS evidence; CI availability and unexpected PTY cleanup
+differences can still extend the work. The remaining blocker is exact-SHA evidence,
+not 251-commit textual rebase conflicts.
 
 CBC/Kimi migration is deliberately not selected: direct ConPTY construction,
 Windows guard cleanup and command quoting need adapter-specific adaptation; the
