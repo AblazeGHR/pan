@@ -23,6 +23,9 @@ SCRIPT = WEB / "e2e" / "auto-force-settings.e2e.mjs"
 @pytest.mark.timeout(180)
 def test_auto_force_settings_ui_real_chromium(tmp_path):
     runtime = _Runtime(tmp_path / "ui-data", steer=True)
+    from tests.support.authorization import authenticate_user_requests
+    from tests.support.auth_credentials import PASSWORD
+    authenticate_user_requests(runtime)
     runtime.gates = {
         "hold-ui": runtime.data_root / "release-hold-ui",
     }
@@ -60,6 +63,7 @@ def test_auto_force_settings_ui_real_chromium(tmp_path):
         env["PAN_E2E_ARTIFACTS"] = str(artifacts)
         env["PAN_E2E_MA_ID"] = ma["id"]
         env["PAN_E2E_TARGET_ID"] = target["id"]
+        env["PAN_E2E_USER_PASSWORD"] = PASSWORD
         env["PAN_AGENT_SESSION_ID"] = ""
         completed = subprocess.run(
             ["node", str(SCRIPT)],

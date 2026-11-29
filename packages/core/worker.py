@@ -6357,7 +6357,9 @@ async def _enqueue_report(session_id: str, status: str, result: str,
     if report_type is not None:
         item["type"] = report_type
     if diagnostic is not None:
-        item.update(diagnostic)
+        # Runtime issue correlation is internal input to the reporting policy;
+        # it is not part of the manager-facing report payload.
+        item.update({key: value for key, value in diagnostic.items() if key != "runtimeIssue"})
     async with queue_lock(manager.id):
         if (getattr(manager, "agent_reports_paused", False)
                 and _is_pauseable_agent_report(item)):
@@ -6762,7 +6764,8 @@ async def enqueue_manual_report(session_id: str, task_id: str | None,
             item["queueItemId"] = item["id"]
 
             if terminal.get("status") == "error" and isinstance(terminal.get("reportDiagnostic"), dict):
-                item.update(copy.deepcopy(terminal["reportDiagnostic"]))
+                item.update(copy.deepcopy({key: value for key, value in terminal["reportDiagnostic"].items()
+                                           if key != "runtimeIssue"}))
 
             # Reuse the durable ticket pattern: the candidate APPLY, the write and
             # its failure rollback all run inside ONE persistence ticket, so no

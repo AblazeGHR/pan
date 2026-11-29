@@ -10,6 +10,8 @@ import httpx
 import psutil
 from tests import test_real_queue_http_e2e as h
 from tests.test_automation_core import action, trigger
+from tests.support.auth_credentials import PASSWORD
+from tests.support.authorization import authenticate_user_requests
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT/'artifacts/authorization-main-combination/locker-live'
@@ -25,6 +27,7 @@ def test_locker_messages_cards_real_service_browser_cli_restart(tmp_path, monkey
     monkeypatch.setenv('PAN_TEST_LOCKER_NONCE', nonce)
     monkeypatch.setenv('PAN_TEST_DISABLE_QUEUE_WATCHDOG', '1')
     rt = h._PanRuntime(tmp_path/'profile/data')
+    authenticate_user_requests(rt)
     rt.data_root.mkdir(parents=True)
     (rt.data_root/'config.json').write_text(json.dumps({'scheduler': {'enabled': True},
         'memory': {'enabled': False}, 'plugin_manifests': [str(ROOT/'manifest.json'), str(ROOT/'packages/mcp/manifest.json')]}), encoding='utf-8')
@@ -46,7 +49,7 @@ def test_locker_messages_cards_real_service_browser_cli_restart(tmp_path, monkey
         assert Path(ident['sessions']).parent == rt.data_root
         assert Path(ident['fakeCLI']).resolve() == h.FAKE_CLI.resolve()
         proof['identity'] = ident
-        key = (rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key = PASSWORD
         auth = {'Authorization': 'Bearer '+rt.request('POST', '/api/automation/login', json={'key': key})['token']}
         initial_grants = rt.request('GET', '/api/automation/authorization', headers=auth)
         assert initial_grants['authorizationRevision'] == 0
@@ -54,7 +57,7 @@ def test_locker_messages_cards_real_service_browser_cli_restart(tmp_path, monkey
         def source(name):
             directory = rt.data_root/'workdirs'/name
             directory.mkdir(parents=True)
-            obj = rt.request('POST', '/api/sessions', json={'name': name.replace(' ', '-'), 'adapter': 'cbc', 'mcpServers': [], 'workdir': str(directory)})
+            obj = rt.request('POST', '/api/sessions', json={'name': name.replace(' ', '-'), 'adapter': 'cbc', 'mcpServers': ['pan'], 'workdir': str(directory)})
             assert obj.get('id'), obj
             rt.request('PATCH', f"/api/sessions/{obj['id']}/queue/paused", json={'paused': True})
             return obj
@@ -69,7 +72,7 @@ def test_locker_messages_cards_real_service_browser_cli_restart(tmp_path, monkey
         rt.request('POST', '/api/automation/triggers', headers=auth,
             json={'item': {**trigger('locker-live-pause'), 'eventTypes': ['pan.interaction.responded']}, 'expectedRevision': 0})
         attachment = httpx.post(rt.base_url+f"/api/sessions/{one['id']}/attachments?filename=review.txt",
-            content=b'owned attachment bytes', trust_env=False).json()
+            headers=auth, content=b'owned attachment bytes', trust_env=False).json()
         def accept(sid, mid, ts, body, parts=None):
             message = {'messageId': mid, 'role': 'assistant', 'content': body, 'ts': ts,
                 'parts': parts or [{'type': 'text', 'text': body}], 'futureMetadata': {'retained': True}}
@@ -80,7 +83,8 @@ def test_locker_messages_cards_real_service_browser_cli_restart(tmp_path, monkey
             async def stdio_create():
                 params = StdioServerParameters(command=sys.executable,
                     args=['-m', 'packages.mcp.server'], cwd=str(ROOT),
-                    env={**os.environ, 'PAN_API_URL': rt.base_url, 'PAN_AGENT_SESSION_ID': sid})
+                    env={**os.environ, 'PAN_API_URL': rt.base_url, 'PAN_AGENT_SESSION_ID': sid,
+                         'PAN_PLUGIN_IPC': json.loads((rt.data_root/'core-ipc.json').read_text(encoding='utf-8'))['address']})
                 async with stdio_client(params) as (read, write):
                     async with ClientSession(read, write) as client:
                         await client.initialize()
@@ -93,6 +97,7 @@ def test_locker_messages_cards_real_service_browser_cli_restart(tmp_path, monkey
                             assert not result.isError, result
                             return json.loads(result.content[0].text)
                         created = await call({'operation': 'create', 'message': message})
+                        assert created.get('message'), created
                         assert created['message']['ownerSessionId'] == sid
                         assert await call({'operation': 'create', 'message': message}) == created
                         assert await call({'operation': 'get', 'message_id': mid}) == created
@@ -102,11 +107,14 @@ def test_locker_messages_cards_real_service_browser_cli_restart(tmp_path, monkey
                             assert json.loads(forged.content[0].text) == created, 'extra arguments must never change source/recipient'
 
                         conflict = await call({'operation': 'create', 'message': {**message, 'content': 'changed'}})
-                        assert conflict['error']['code'] == 'conflict'
+                        # Core IPC exposes the HTTP status for an InteractionError;
+                        # direct/local callers retain the symbolic domain code.
+                        assert conflict.get('error', {}).get('code') == 409, conflict
+                        assert await call({'operation': 'get', 'message_id': mid}) == created
                         if sid == two['id']:
                             denied = await call({'operation': 'create', 'message': {**message, 'messageId': 'foreign-attachment',
                                 'parts': [{'type': 'attachment', 'attachmentId': attachment['attachmentId'], 'displayName': 'foreign.txt'}]}})
-                            assert denied['error']['code'] == 'forbidden'
+                            assert denied['error']['code'] == 403, denied
                         proof.setdefault('stdioProducer', []).append({'source': sid, 'messageId': mid, 'discovered': True,
                             'idempotent': True, 'lookup': True, 'conflictRejected': True, 'sourceOverrideCannotImpersonate': True,
                             'foreignAttachmentRejected': sid == two['id']})
@@ -139,7 +147,7 @@ def test_locker_messages_cards_real_service_browser_cli_restart(tmp_path, monkey
         assert httpx.get(rt.base_url+download, headers=auth, trust_env=False).content == b'owned attachment bytes'
         assert httpx.get(rt.base_url+download, trust_env=False).status_code == 401
         assert httpx.get(rt.base_url+f"/api/user-locker-messages/{archived['id']}/attachments/{attachment['attachmentId']}", headers=auth, trust_env=False).status_code == 404
-        bad = httpx.post(rt.base_url+'/__test/locker/accept', headers=fixture_headers, trust_env=False,
+        bad = httpx.post(rt.base_url+'/__test/locker/accept', headers={**fixture_headers, **auth}, trust_env=False,
             json={'sourceSessionId': two['id'], 'recipientId': 'user', 'message': {**ordinary['message'], 'messageId': 'cross-source'}})
         assert bad.status_code == 403, bad.text
         fixture = {'one': one['id'], 'two': two['id'], 'workspace': workspace['id'], 'ordinary': ordinary['id'],

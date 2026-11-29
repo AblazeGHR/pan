@@ -516,7 +516,10 @@ def test_usage_merge_and_terminal_events_keep_durable_order(monkeypatch):
         _sess._cache.clear()
         loaded = _sess.get(session.id)
         assert loaded.last_result["status"] == "done"
-        assert loaded.history[-1]["content"] == "answer"
+        assert loaded.history[-2]["role"] == "assistant"
+        assert loaded.history[-2]["content"] == "answer"
+        assert loaded.history[-1]["role"] == loaded.history[-1]["kind"] == "terminal"
+        assert loaded.history[-1]["terminal"]["status"] == "done"
         assert loaded.queue_pending == [{"type": "task", "text": "queued"}]
         assert loaded.total_usage["completion_tokens"] == 3
     finally:

@@ -22,6 +22,9 @@ def test_locker_order_scroll_live(tmp_path, monkeypatch):
     monkeypatch.setenv('PAN_TEST_LOCKER_NONCE', nonce)
     monkeypatch.setenv('PAN_TEST_DISABLE_QUEUE_WATCHDOG', '1')
     rt = h._PanRuntime(tmp_path/'profile/data')
+    from tests.support.authorization import authenticate_user_requests
+    from tests.support.auth_credentials import PASSWORD
+    authenticate_user_requests(rt)
     rt.data_root.mkdir(parents=True)
     (rt.data_root/'config.json').write_text(json.dumps({'memory': {'enabled': False}, 'plugin_manifests': [str(ROOT/'manifest.json'), str(ROOT/'packages/mcp/manifest.json')]}), encoding='utf-8')
     OUT.mkdir(parents=True, exist_ok=True)
@@ -30,14 +33,14 @@ def test_locker_order_scroll_live(tmp_path, monkeypatch):
         rt.start()
         proof['identity'] = rt.request('GET', '/__test/job-inbox-identity')
         assert str(rt.data_root) == str(Path(proof['identity']['sessions']).parent)
-        key = (rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key = PASSWORD
         source = rt.request('POST', '/api/sessions', json={'name': 'Scroll-source', 'adapter': 'cbc', 'mcpServers': [], 'workdir': str(tmp_path)})
         assert source.get('id'), source
         rt.request('PATCH', f"/api/sessions/{source['id']}/queue/paused", json={'paused': True})
         ids=[]
         for index in range(110):
             message = {'messageId': f'scroll-{index:03}', 'role': 'assistant', 'content': f'## Scroll row {index:03}\n\nReading ordinary content.\n\n'+('Paragraph with stable height.\n\n'*3), 'ts': datetime.now(timezone.utc).isoformat()}
-            row = rt.request('POST', '/__test/locker/accept', headers={'x-locker-fixture':nonce},
+            row = rt.request('POST', '/__test/locker/accept', headers={**rt.user_headers(), 'x-locker-fixture':nonce},
                 json={'sourceSessionId':source['id'],'recipientId':'user','message':message})['message']
             ids.append(row['id'])
             if index in {20,60,90}:

@@ -77,8 +77,9 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(srv, 'broadcast', AsyncMock())
     monkeypatch.setattr(srv.worker, 'request_delayed_restart', Mock())
     from packages.automation.auth import UserAuth
+    from tests.support.auth_credentials import provision
     auth = UserAuth(tmp_path / 'authorization')
-    token = auth.login(auth.key())
+    token = auth.login(provision(auth))
     monkeypatch.setattr(srv.app.state, 'automation', SimpleNamespace(auth=auth), raising=False)
     # These are user management regression tests, not delegated MCP calls.
     # Default grants remain off; authenticate each owned ASGI client as user.
