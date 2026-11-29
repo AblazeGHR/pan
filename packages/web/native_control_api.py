@@ -56,6 +56,12 @@ async def status(request: Request, session_id: str):
 
 @router.post("/passthrough")
 async def passthrough(request: Request, session_id: str):
+    from packages.core.workspace_transfer import session_mutation
+    with session_mutation(session_id):
+        return await _passthrough_admitted(request, session_id)
+
+
+async def _passthrough_admitted(request: Request, session_id: str):
     s, rejected = _target(request, session_id, require_enabled=False)
     if rejected is not None:
         return rejected
@@ -74,13 +80,19 @@ async def passthrough(request: Request, session_id: str):
         w = worker.find_alive_worker_by_session(session_id)
         if w and getattr(w, "native_control_enabled", False) and not w.native_kernel_ready:
             return fail(409, "native-worker-starting")
-        old = dict(s.adapter_config)
-        s.adapter_config["native_passthrough"] = body["enabled"]
-        try:
-            await session.save_async(s)
-        except BaseException:
-            s.adapter_config = old
-            raise
+        from packages.core.workspace_transfer import session_mutation
+        with session_mutation(session_id):
+            if session.get(session_id, load_history=False) is not s:
+                return fail(409, "session-changed")
+            old = dict(s.adapter_config)
+            s.adapter_config["native_passthrough"] = body["enabled"]
+            outcome = session.DurableOutcome()
+            try:
+                await session.save_async(s, outcome=outcome)
+            except BaseException:
+                if not outcome.succeeded:
+                    s.adapter_config = old
+                raise
         if w and getattr(w, "native_control_enabled", False):
             # Persist intent before send. Lost receipt remains pending; retry
             # re-sends to the same kernel, never guesses or restarts a turn.
@@ -95,6 +107,12 @@ async def passthrough(request: Request, session_id: str):
 
 @router.post("/configuration")
 async def configuration(request: Request, session_id: str):
+    from packages.core.workspace_transfer import session_mutation
+    with session_mutation(session_id):
+        return await _configuration_admitted(request, session_id)
+
+
+async def _configuration_admitted(request: Request, session_id: str):
     """Session-level conversion; current task finishes before the transport changes."""
     s, rejected = _target(request, session_id, require_enabled=False)
     if rejected is not None:
@@ -127,20 +145,29 @@ async def configuration(request: Request, session_id: str):
             receipt = await worker.switch_native_control(w.worker_id, "pan")
             if receipt.get("ok") is not True:
                 return fail(409, "native-switch-unconfirmed")
-        s.adapter_config["native_control_next"] = desired
-        try:
-            await session.save_async(s)
-        except BaseException:
-            s.adapter_config.pop("native_control_next", None)
-            raise
+        from packages.core.workspace_transfer import session_mutation
+        with session_mutation(session_id):
+            if session.get(session_id, load_history=False) is not s:
+                return fail(409, "session-changed")
+            s.adapter_config["native_control_next"] = desired
+            outcome = session.DurableOutcome()
+            try:
+                await session.save_async(s, outcome=outcome)
+            except BaseException:
+                if not outcome.succeeded:
+                    s.adapter_config.pop("native_control_next", None)
+                raise
         if w is None:
             await worker._apply_pending_native_configuration(s)
             intent = None  # Config-only while offline; clicking TUI starts the kernel.
         else:
             intent = worker.request_delayed_restart(session_id)
             if isinstance(intent, str):
-                s.adapter_config.pop("native_control_next", None)
-                await session.save_async(s)
+                with session_mutation(session_id):
+                    if session.get(session_id, load_history=False) is not s:
+                        return fail(409, "session-changed")
+                    s.adapter_config.pop("native_control_next", None)
+                    await session.save_async(s)
                 return fail(409, "configuration-restart-refused")
         await worker._bcast({"type": "session.updated", "sessionId": session_id})
         return ok({"enabled": s.adapter_config.get("native_control") is True,

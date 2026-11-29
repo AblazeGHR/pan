@@ -470,24 +470,45 @@ def _active_queue_edit_lock(s, item_id: str, now: float | None = None) -> dict |
     """Return an unexpired edit lease, discarding an expired one in memory."""
     locks = getattr(s, "queue_edit_locks", None)
     if not isinstance(locks, dict):
-        s.queue_edit_locks = locks = {}
+        return None
     lease = locks.get(item_id)
     if not isinstance(lease, dict):
         return None
     expires_at = lease.get("expiresAt")
     if (not isinstance(expires_at, (int, float))
             or expires_at <= (time.time() if now is None else now)):
-        locks.pop(item_id, None)
+        _discard_invalid_queue_edit_lock(s, locks, item_id, lease)
         return None
     token_hash = lease.get("tokenHash")
     if not isinstance(token_hash, str) or len(token_hash) != 64:
-        locks.pop(item_id, None)
+        _discard_invalid_queue_edit_lock(s, locks, item_id, lease)
         return None
     return lease
 
 
+def _discard_invalid_queue_edit_lock(s, locks, item_id, lease):
+    # A read may encounter a stale lease during migration. It can still
+    # report it as expired, but must not mutate the published cached object.
+    from .workspace_transfer import MigrationConflict, assert_fresh_session, session_mutation
+    try:
+        with session_mutation(s.id):
+            assert_fresh_session(s)
+            if locks.get(item_id) is lease:
+                locks.pop(item_id, None)
+    except MigrationConflict:
+        pass
+
+
 def acquire_queue_edit_lock(s, item_id: str, token: str,
                             now: float | None = None) -> tuple[dict | None, bool]:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        return _acquire_queue_edit_lock_admitted(s, item_id, token, now)
+
+
+def _acquire_queue_edit_lock_admitted(s, item_id: str, token: str,
+                                      now: float | None = None) -> tuple[dict | None, bool]:
     """Acquire or renew an item edit lease; return (lease, conflict)."""
     locks = getattr(s, "queue_edit_locks", None)
     if not isinstance(locks, dict):
@@ -503,6 +524,13 @@ def acquire_queue_edit_lock(s, item_id: str, token: str,
 
 
 def release_queue_edit_lock(s, item_id: str, token: str) -> bool:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        return _release_queue_edit_lock_admitted(s, item_id, token)
+
+
+def _release_queue_edit_lock_admitted(s, item_id: str, token: str) -> bool:
     """Release only the matching lease; late clients cannot release a newer edit."""
     lease = _active_queue_edit_lock(s, item_id)
     locks = getattr(s, "queue_edit_locks", {})
@@ -1245,19 +1273,22 @@ async def _run_usage_enrichment(session_id: str) -> None:
                 _ENRICH_RETRY_MAX_SEC,
                 _ENRICH_RETRY_BASE_SEC * (2 ** min(attempts - 1, 5)),
             )
-            current.update({
-                "state": "retrying",
-                "attempts": attempts,
-                "lastError": f"{type(exc).__name__}: {exc}",
-                "nextAttemptAt": time.time() + delay,
-            })
-            try:
-                await _sess.save_async(s)
-            except Exception:
-                _log.exception(
-                    "[Session %s] failed to persist usage retry state key=%s",
-                    session_id, current.get("key"),
-                )
+            from .workspace_transfer import assert_fresh_session, session_mutation
+            with session_mutation(session_id):
+                assert_fresh_session(s)
+                current.update({
+                    "state": "retrying",
+                    "attempts": attempts,
+                    "lastError": f"{type(exc).__name__}: {exc}",
+                    "nextAttemptAt": time.time() + delay,
+                })
+                try:
+                    await _sess.save_async(s)
+                except Exception:
+                    _log.exception(
+                        "[Session %s] failed to persist usage retry state key=%s",
+                        session_id, current.get("key"),
+                    )
             _log.warning(
                 "[Session %s] usage enrichment failed key=%s attempt=%d; "
                 "retrying in %.1fs: %s",
@@ -1275,15 +1306,18 @@ async def _run_usage_enrichment(session_id: str) -> None:
                 return
             job = pending[0]
             if not isinstance(job, dict) or not job.get("key"):
-                pending.pop(0)
-                try:
-                    await _sess.save_async(s)
-                except Exception:
-                    _log.exception(
-                        "[Session %s] failed to discard malformed usage enrichment job",
-                        session_id,
-                    )
-                    return
+                from .workspace_transfer import assert_fresh_session, session_mutation
+                with session_mutation(session_id):
+                    assert_fresh_session(s)
+                    pending.pop(0)
+                    try:
+                        await _sess.save_async(s)
+                    except Exception:
+                        _log.exception(
+                            "[Session %s] failed to discard malformed usage enrichment job",
+                            session_id,
+                        )
+                        return
                 continue
 
             next_attempt = job.get("nextAttemptAt", 0.0)
@@ -1909,6 +1943,17 @@ async def _record_worker_crash(
 
 
 async def _persist_terminal_state(
+    w: Worker, s, status: str, result_text: str | None, *, expected_owner: dict | None = None,
+    error_context: dict | None = None,
+) -> dict | None:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        return await _persist_terminal_state_admitted(
+            w, s, status, result_text, expected_owner=expected_owner, error_context=error_context)
+
+
+async def _persist_terminal_state_admitted(
     w: Worker, s, status: str, result_text: str | None, *, expected_owner: dict | None = None,
     error_context: dict | None = None,
 ) -> dict | None:
@@ -2779,6 +2824,17 @@ def _clear_active_task_if_not_pending(s) -> bool:
         return False
     s.active_task_id = None
     return True
+
+
+async def _persist_clear_active_task_if_not_pending(s) -> None:
+    """Admit the cleanup before touching a cached Session, through its save."""
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        if _sess.get(s.id, load_history=False) is not s:
+            raise RuntimeError("Session owner changed before task context cleanup")
+        if _clear_active_task_if_not_pending(s):
+            await _sess.save_async(s)
 
 
 def _ack_current_reports(w: Worker, s) -> None:
@@ -3922,100 +3978,103 @@ async def _reserve_queue_unit(w: Worker, s, items: list[dict], text: str,
     if not _process_alive(w):
         return False
     report_context = await _auto_report.context()
+    from .workspace_transfer import assert_fresh_session, session_mutation
     async with queue_lock(s.id):
-        if w.status == "restarting" or (w.pending_restart and w.status in {"idle", "queued"}):
-            return False
-        current_unit = _select_queue_unit(s)
-        if (current_unit is None
-                or len(current_unit) != len(items)
-                or any(current is not selected
-                       for current, selected in zip(current_unit, items))):
-            # Selection happens before reservation. Re-select under the lock
-            # so a pause toggle or queue reorder between those steps cannot
-            # reserve a task that has just been overtaken by the FIFO head.
-            return False
-        if expected_revisions is not None and expected_revisions != [
-                item.get("revision", 1) for item in items]:
-            # An edit may finish while memory projection awaits. Do not hand
-            # off text computed from the old body after its lease is released.
-            return False
-        for item in items:
-            if (not any(existing is item for existing in s.queue_pending)
-                    or not _is_dispatchable(item)
-                    or _queue_item_locked(item)
-                    or queue_item_edit_locked(s, _queue_item_id(item))):
+        with session_mutation(s.id):
+            assert_fresh_session(s)
+            if w.status == "restarting" or (w.pending_restart and w.status in {"idle", "queued"}):
+                return False
+            current_unit = _select_queue_unit(s)
+            if (current_unit is None
+                    or len(current_unit) != len(items)
+                    or any(current is not selected
+                           for current, selected in zip(current_unit, items))):
+                # Selection happens before reservation. Re-select under the lock
+                # so a pause toggle or queue reorder between those steps cannot
+                # reserve a task that has just been overtaken by the FIFO head.
+                return False
+            if expected_revisions is not None and expected_revisions != [
+                    item.get("revision", 1) for item in items]:
+                # An edit may finish while memory projection awaits. Do not hand
+                # off text computed from the old body after its lease is released.
+                return False
+            for item in items:
+                if (not any(existing is item for existing in s.queue_pending)
+                        or not _is_dispatchable(item)
+                        or _queue_item_locked(item)
+                        or queue_item_edit_locked(s, _queue_item_id(item))):
+                    return False
+
+            # Compute on detached candidates; publish only with durable reservation.
+            candidates = copy.deepcopy(items)
+            report_admission = _auto_report.admission(candidates, *report_context)
+            # Reservation proves only ownership. History starts at successful hand-off.
+            history_added = False
+
+            # 保留（reserved）会把行移出待处理计数集：版本与状态在同一次落盘提交，
+            # 防止 HTTP 快照与广播补丁之间出现“同版本不同计数”的窗口。
+            old_queue_revision = getattr(s, "queue_revision", 0)
+            if any(item.get("selfConsumeRequested") for item in items):
+                outcome = _sess.DurableOutcome()
+                def reserve_selected():
+                    originals = [(item, dict(item)) for item in items]
+                    old_revision = s.queue_revision
+                    old_ledger = {_queue_item_id(item): s.queue_delivery_ledger.get(_queue_item_id(item))
+                                  for item in items}
+                    try:
+                        for item, candidate in zip(items, candidates):
+                            item["autoReportAdmission"] = candidate["autoReportAdmission"]
+                            item.update(deliveryState=_DELIVERY_RESERVED, reservedBy=w.worker_id,
+                                        reservedGeneration=w.generation, reservedAt=time.time())
+                            s.queue_delivery_ledger[_queue_item_id(item)] = dict(item)
+                        s.queue_revision += 1
+                        _sess._save_body(s)
+                    except BaseException:
+                        for item, original in originals:
+                            item.clear()
+                            item.update(original)
+                        for identity, original in old_ledger.items():
+                            if original is None:
+                                s.queue_delivery_ledger.pop(identity, None)
+                            else:
+                                s.queue_delivery_ledger[identity] = original
+                        s.queue_revision = old_revision
+                        raise
+                await _sess._persist_async_outcome(s.id, reserve_selected, outcome)
+                w._auto_report_admission = report_admission
+                for item in items:
+                    item["deliveryState"] = _DELIVERY_WRITING
+                return history_added
+            prior_admissions = [(item, item.get("autoReportAdmission")) for item in items]
+            for item, candidate in zip(items, candidates):
+                item["autoReportAdmission"] = candidate["autoReportAdmission"]
+                item["deliveryState"] = _DELIVERY_RESERVED
+                item["reservedBy"] = w.worker_id
+                item["reservedGeneration"] = w.generation
+                item["reservedAt"] = time.time()
+                _remember_queue_item(s, item, _DELIVERY_RESERVED)
+            s.queue_revision = old_queue_revision + 1
+            try:
+                await _save_receipt(s)
+            except Exception:
+                s.queue_revision = old_queue_revision
+                for item, previous in prior_admissions:
+                    if previous is None:
+                        item.pop("autoReportAdmission", None)
+                    else:
+                        item["autoReportAdmission"] = previous
+                for item in items:
+                    _queue_item_backoff(item, "queue reservation save failed")
+                    _remember_queue_item(s, item, _DELIVERY_QUEUED)
                 return False
 
-        # Compute on detached candidates; publish only with durable reservation.
-        candidates = copy.deepcopy(items)
-        report_admission = _auto_report.admission(candidates, *report_context)
-        # Reservation proves only ownership. History starts at successful hand-off.
-        history_added = False
-
-        # 保留（reserved）会把行移出待处理计数集：版本与状态在同一次落盘提交，
-        # 防止 HTTP 快照与广播补丁之间出现“同版本不同计数”的窗口。
-        old_queue_revision = getattr(s, "queue_revision", 0)
-        if any(item.get("selfConsumeRequested") for item in items):
-            outcome = _sess.DurableOutcome()
-            def reserve_selected():
-                originals = [(item, dict(item)) for item in items]
-                old_revision = s.queue_revision
-                old_ledger = {_queue_item_id(item): s.queue_delivery_ledger.get(_queue_item_id(item))
-                              for item in items}
-                try:
-                    for item, candidate in zip(items, candidates):
-                        item["autoReportAdmission"] = candidate["autoReportAdmission"]
-                        item.update(deliveryState=_DELIVERY_RESERVED, reservedBy=w.worker_id,
-                                    reservedGeneration=w.generation, reservedAt=time.time())
-                        s.queue_delivery_ledger[_queue_item_id(item)] = dict(item)
-                    s.queue_revision += 1
-                    _sess._save_body(s)
-                except BaseException:
-                    for item, original in originals:
-                        item.clear()
-                        item.update(original)
-                    for identity, original in old_ledger.items():
-                        if original is None:
-                            s.queue_delivery_ledger.pop(identity, None)
-                        else:
-                            s.queue_delivery_ledger[identity] = original
-                    s.queue_revision = old_revision
-                    raise
-            await _sess._persist_async_outcome(s.id, reserve_selected, outcome)
             w._auto_report_admission = report_admission
+            # Keep the more precise writing state in memory for API/runtime observers,
+            # but the durable RESERVED marker is sufficient for restart recovery: any
+            # row left reserved is treated as an unfinished hand-off and requeued.
             for item in items:
                 item["deliveryState"] = _DELIVERY_WRITING
             return history_added
-        prior_admissions = [(item, item.get("autoReportAdmission")) for item in items]
-        for item, candidate in zip(items, candidates):
-            item["autoReportAdmission"] = candidate["autoReportAdmission"]
-            item["deliveryState"] = _DELIVERY_RESERVED
-            item["reservedBy"] = w.worker_id
-            item["reservedGeneration"] = w.generation
-            item["reservedAt"] = time.time()
-            _remember_queue_item(s, item, _DELIVERY_RESERVED)
-        s.queue_revision = old_queue_revision + 1
-        try:
-            await _save_receipt(s)
-        except Exception:
-            s.queue_revision = old_queue_revision
-            for item, previous in prior_admissions:
-                if previous is None:
-                    item.pop("autoReportAdmission", None)
-                else:
-                    item["autoReportAdmission"] = previous
-            for item in items:
-                _queue_item_backoff(item, "queue reservation save failed")
-                _remember_queue_item(s, item, _DELIVERY_QUEUED)
-            return False
-
-        w._auto_report_admission = report_admission
-        # Keep the more precise writing state in memory for API/runtime observers,
-        # but the durable RESERVED marker is sufficient for restart recovery: any
-        # row left reserved is treated as an unfinished hand-off and requeued.
-        for item in items:
-            item["deliveryState"] = _DELIVERY_WRITING
-        return history_added
 
 
 async def _requeue_queue_unit(w: Worker, s, items: list[dict], reason: str,
@@ -4027,45 +4086,55 @@ async def _requeue_queue_unit(w: Worker, s, items: list[dict], reason: str,
 async def _requeue_queue_unit_locked(w: Worker, s, items: list[dict], reason: str,
                               history_added: bool = False, *, immediate: bool = False) -> None:
     """Put an unfinished hand-off back, with bounded retry backoff."""
-    requeued = False
-    for item in items:
-        if _delivery_state(item) == _DELIVERY_SENT:
-            continue
-        _queue_item_backoff(item, reason, immediate=immediate)
-        _remember_queue_item(s, item, _DELIVERY_QUEUED)
-        requeued = True
-        if item.get("type") == "task":
-            _task_status_queued(w, item)
-    # 回到 queued 会把行重新计入待处理：版本随状态一起推进（保存失败时内存
-    # 状态保持 requeued，版本不回退也保持单调）。
-    if requeued:
-        s.queue_revision = getattr(s, "queue_revision", 0) + 1
-    if history_added:
-        for index in range(len(s.history) - 1, -1, -1):
-            entry = s.history[index]
-            if any(_delivery_key_matches(key, item)
-                   for key in (entry.get("delivered_keys") or ())
-                   for item in items):
-                s.history.pop(index)
-                _sess.replace_history(s, s.history)
-                break
-    try:
-        await _save_receipt(s)
-    except Exception as exc:
-        _log.warning(
-            "[Worker %s] failed to persist queue requeue for session=%s: %s",
-            w.worker_id, s.id, exc,
-        )
-        if w.pending_restart:
-            # Do not retire a runtime on an uncommitted requeue. Preserve the
-            # legacy retry behavior when no delayed restart was requested.
-            _abort_delayed_restart(w, "queue requeue persistence", exc)
-            raise
-    _schedule_queue_retry(s.id)
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        requeued = False
+        for item in items:
+            if _delivery_state(item) == _DELIVERY_SENT:
+                continue
+            _queue_item_backoff(item, reason, immediate=immediate)
+            _remember_queue_item(s, item, _DELIVERY_QUEUED)
+            requeued = True
+            if item.get("type") == "task":
+                _task_status_queued(w, item)
+        # 回到 queued 会把行重新计入待处理：版本随状态一起推进（保存失败时内存
+        # 状态保持 requeued，版本不回退也保持单调）。
+        if requeued:
+            s.queue_revision = getattr(s, "queue_revision", 0) + 1
+        if history_added:
+            for index in range(len(s.history) - 1, -1, -1):
+                entry = s.history[index]
+                if any(_delivery_key_matches(key, item)
+                       for key in (entry.get("delivered_keys") or ())
+                       for item in items):
+                    s.history.pop(index)
+                    _sess.replace_history(s, s.history)
+                    break
+        try:
+            await _save_receipt(s)
+        except Exception as exc:
+            _log.warning(
+                "[Worker %s] failed to persist queue requeue for session=%s: %s",
+                w.worker_id, s.id, exc,
+            )
+            if w.pending_restart:
+                # Do not retire a runtime on an uncommitted requeue. Preserve the
+                # legacy retry behavior when no delayed restart was requested.
+                _abort_delayed_restart(w, "queue requeue persistence", exc)
+                raise
+        _schedule_queue_retry(s.id)
 
 
 async def _commit_queue_handoff(w: Worker, s, items: list[dict]) -> bool:
     """Commit the exact provider hand-off, then remove the durable rows."""
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        return await _commit_queue_handoff_admitted(w, s, items)
+
+
+async def _commit_queue_handoff_admitted(w: Worker, s, items: list[dict]) -> bool:
     if not all(any(existing is item for existing in s.queue_pending) for item in items):
         return False
     # The adapter has crossed its actual hand-off boundary. Persist the body
@@ -6729,108 +6798,112 @@ async def enqueue_manual_report(session_id: str, task_id: str | None,
                       "message": "提交的消息不是该任务的末块，无法汇报",
                       "retryable": False}
     key = manual_report_key(session_id, run_task_id, run_task_seq, run_cursor)
+    from .workspace_transfer import assert_fresh_session, session_mutation
     async with queue_lock(manager.id):
-        existing = _find_manual_report_receipt(manager, key)
-        if existing is not None:
-            return ({
-                "queueItemId": existing.get("queueItemId") or existing.get("id"),
-                "managerId": manager.id,
-                "alreadyReported": True,
-            }, None)
-        item = {
-            "type": "report",
-            "kind": "report",
-            "id": "q_" + uuid.uuid4().hex,
-            "queueItemId": None,
-            "source": "report",
-            "sourceSessionId": session_id,
-            "status": terminal.get("status"),
-            "result": terminal.get("result"),
-            "sessionId": session_id,
-            "taskId": terminal.get("taskId"),
-            "taskSeq": terminal.get("taskSeq"),
-            "workerId": terminal.get("workerId"),
-            "manual": True,
-            "messageId": message_id,
-            "manualReportKey": key,
-            # Same run reference the terminal row froze; legacy run rows have
-            # no such evidence and stay null instead of borrowing an id.
-            **_prompt_report_fields(terminal),
-            "deliveryState": _DELIVERY_QUEUED,
-            "dispatchState": _DELIVERY_QUEUED,
-            "revision": 1,
-            "createdAt": time.time(),
-        }
-        item["queueItemId"] = item["id"]
+        with session_mutation(manager.id):
+            assert_fresh_session(s)
+            assert_fresh_session(manager)
+            existing = _find_manual_report_receipt(manager, key)
+            if existing is not None:
+                return ({
+                    "queueItemId": existing.get("queueItemId") or existing.get("id"),
+                    "managerId": manager.id,
+                    "alreadyReported": True,
+                }, None)
+            item = {
+                "type": "report",
+                "kind": "report",
+                "id": "q_" + uuid.uuid4().hex,
+                "queueItemId": None,
+                "source": "report",
+                "sourceSessionId": session_id,
+                "status": terminal.get("status"),
+                "result": terminal.get("result"),
+                "sessionId": session_id,
+                "taskId": terminal.get("taskId"),
+                "taskSeq": terminal.get("taskSeq"),
+                "workerId": terminal.get("workerId"),
+                "manual": True,
+                "messageId": message_id,
+                "manualReportKey": key,
+                # Same run reference the terminal row froze; legacy run rows have
+                # no such evidence and stay null instead of borrowing an id.
+                **_prompt_report_fields(terminal),
+                "deliveryState": _DELIVERY_QUEUED,
+                "dispatchState": _DELIVERY_QUEUED,
+                "revision": 1,
+                "createdAt": time.time(),
+            }
+            item["queueItemId"] = item["id"]
 
-        if terminal.get("status") == "error" and isinstance(terminal.get("reportDiagnostic"), dict):
-            item.update(copy.deepcopy(terminal["reportDiagnostic"]))
+            if terminal.get("status") == "error" and isinstance(terminal.get("reportDiagnostic"), dict):
+                item.update(copy.deepcopy(terminal["reportDiagnostic"]))
 
-        # Reuse the durable ticket pattern: the candidate APPLY, the write and
-        # its failure rollback all run inside ONE persistence ticket, so no
-        # writer that is already executing or queued for this session can
-        # persist the candidate before a failed rollback.  The queue lock only
-        # orders report writers; it does not serialize with the writer
-        # executor.
-        _prepare_receipt_persistence(manager)
-        outcome = _sess.DurableOutcome()
-        committed = [False]
-        cancelled = [False]
+            # Reuse the durable ticket pattern: the candidate APPLY, the write and
+            # its failure rollback all run inside ONE persistence ticket, so no
+            # writer that is already executing or queued for this session can
+            # persist the candidate before a failed rollback.  The queue lock only
+            # orders report writers; it does not serialize with the writer
+            # executor.
+            _prepare_receipt_persistence(manager)
+            outcome = _sess.DurableOutcome()
+            committed = [False]
+            cancelled = [False]
 
-        def _apply_write_or_rollback() -> None:
-            # Snapshot the old state at ticket EXECUTION time: commits another
-            # writer made between submission and execution are part of the
-            # snapshot and are never clobbered by the rollback.
-            old_receipts = dict(getattr(manager, "manual_report_receipts", None) or {})
-            old_queue_revision = getattr(manager, "queue_revision", 0)
-            old_offline = _offline.snapshot(manager)
+            def _apply_write_or_rollback() -> None:
+                # Snapshot the old state at ticket EXECUTION time: commits another
+                # writer made between submission and execution are part of the
+                # snapshot and are never clobbered by the rollback.
+                old_receipts = dict(getattr(manager, "manual_report_receipts", None) or {})
+                old_queue_revision = getattr(manager, "queue_revision", 0)
+                old_offline = _offline.snapshot(manager)
 
-            def _rollback() -> None:
-                """Undo the whole attempt in memory."""
-                _offline.restore(manager, old_offline)
-                manager.manual_report_receipts = old_receipts
+                def _rollback() -> None:
+                    """Undo the whole attempt in memory."""
+                    _offline.restore(manager, old_offline)
+                    manager.manual_report_receipts = old_receipts
+
+                try:
+                    # Apply the candidate in memory inside the ticket.
+                    item["position"] = len(manager.queue_pending)
+                    _stage_new_queue_item(manager, item)
+                    _remember_manual_report_receipt(manager, key, {
+                        "sessionId": session_id,
+                        "taskId": run_task_id,
+                        "taskSeq": run_task_seq,
+                        "messageId": message_id,
+                        "queueItemId": item["id"],
+                        "at": time.time(),
+                    })
+                    manager.queue_revision = old_queue_revision + 1
+                    _sess._save_body(manager)
+                    committed[0] = True
+                except BaseException:
+                    # Roll the candidate back BEFORE this ticket retires: a later
+                    # queued writer for this session serializes after the clean
+                    # state instead of persisting the failed candidate.
+                    _rollback()
+                    raise
 
             try:
-                # Apply the candidate in memory inside the ticket.
-                item["position"] = len(manager.queue_pending)
-                _stage_new_queue_item(manager, item)
-                _remember_manual_report_receipt(manager, key, {
-                    "sessionId": session_id,
-                    "taskId": run_task_id,
-                    "taskSeq": run_task_seq,
-                    "messageId": message_id,
-                    "queueItemId": item["id"],
-                    "at": time.time(),
-                })
-                manager.queue_revision = old_queue_revision + 1
-                _sess._save_body(manager)
-                committed[0] = True
-            except BaseException:
-                # Roll the candidate back BEFORE this ticket retires: a later
-                # queued writer for this session serializes after the clean
-                # state instead of persisting the failed candidate.
-                _rollback()
-                raise
-
-        try:
-            await _sess._persist_async_outcome(manager.id, _apply_write_or_rollback, outcome)
-        except asyncio.CancelledError:
-            cancelled[0] = True
-        except Exception as exc:
-            if not committed[0]:
-                # The ticket already rolled the candidate back; nothing durable
-                # was written.
+                await _sess._persist_async_outcome(manager.id, _apply_write_or_rollback, outcome)
+            except asyncio.CancelledError:
+                cancelled[0] = True
+            except Exception as exc:
+                if not committed[0]:
+                    # The ticket already rolled the candidate back; nothing durable
+                    # was written.
+                    return None, {"code": "persist_failed",
+                                  "message": f"汇报落盘失败: {exc}",
+                                  "retryable": True}
+                # The durable write landed despite the raised error: committed.
+            if cancelled[0] and not committed[0]:
+                # The ticket retired without a committed writer: the candidate was
+                # either never applied or already rolled back inside the ticket, so
+                # no failed candidate is left behind.
                 return None, {"code": "persist_failed",
-                              "message": f"汇报落盘失败: {exc}",
+                              "message": "汇报未落盘（请求已断开），可重试",
                               "retryable": True}
-            # The durable write landed despite the raised error: committed.
-        if cancelled[0] and not committed[0]:
-            # The ticket retired without a committed writer: the candidate was
-            # either never applied or already rolled back inside the ticket, so
-            # no failed candidate is left behind.
-            return None, {"code": "persist_failed",
-                          "message": "汇报未落盘（请求已断开），可重试",
-                          "retryable": True}
     await _bcast({"type": "queue.item_added", "sessionId": manager.id,
                   "queueItemId": item["id"],
                   "queueRevision": manager.queue_revision,
@@ -7151,9 +7224,9 @@ async def _enqueue_zombie_report(w: Worker, reason: str) -> None:
     # persisted context after emitting the exact zombie report; an unfinished
     # queue row remains the active retry context for the replacement Worker.
     s = _session(w)
-    if s and _clear_active_task_if_not_pending(s):
+    if s:
         try:
-            await _sess.save_async(s)
+            await _persist_clear_active_task_if_not_pending(s)
         except Exception as exc:
             _log.warning("[Worker %s] failed to persist zombie task context clear: %s",
                          w.worker_id, exc)
@@ -8388,19 +8461,27 @@ async def _apply_pending_native_configuration(s) -> None:
     desired = s.adapter_config.get("native_control_next")
     if not adapter_supports_native_control(s.adapter) or type(desired) is not bool:
         return
-    before = dict(s.adapter_config)
-    if desired:
-        s.adapter_config["native_control"] = True
-        s.adapter_config["output_mode"] = "stream"
-    else:
-        s.adapter_config.pop("native_control", None)
-    s.adapter_config.pop("native_control_next", None)
-    try:
-        await _sess.save_async(s)
-    except BaseException:
-        s.adapter_config.clear()
-        s.adapter_config.update(before)
-        raise
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        desired = s.adapter_config.get("native_control_next")
+        if not adapter_supports_native_control(s.adapter) or type(desired) is not bool:
+            return
+        before = dict(s.adapter_config)
+        if desired:
+            s.adapter_config["native_control"] = True
+            s.adapter_config["output_mode"] = "stream"
+        else:
+            s.adapter_config.pop("native_control", None)
+        s.adapter_config.pop("native_control_next", None)
+        outcome = _sess.DurableOutcome()
+        try:
+            await _sess.save_async(s, outcome=outcome)
+        except BaseException:
+            if not outcome.succeeded:
+                s.adapter_config.clear()
+                s.adapter_config.update(before)
+            raise
     await _bcast({"type": "session.updated", "sessionId": s.id})
 
 
@@ -8426,9 +8507,21 @@ def _native_transport_adapter(adapter):
 @_admit_plugin_startup
 async def _create_worker(session_id: str) -> Worker | str:
     """create_worker 的锁内实现（勿直接调用）。"""
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(session_id):
+        return await _create_worker_admitted(session_id)
+
+
+async def _create_worker_admitted(session_id: str) -> Worker | str:
     s = _sess.get(session_id)
     if not s:
         return f"Session {session_id} not found"
+
+    overrides = getattr(s, "migration_overrides", {}) or {}
+    if overrides.get("disabled_model"):
+        return "Session model is disabled by migration dependency policy"
+    # Existing Sessions persist resolved settings; a disabled template keeps
+    # its reference for inspection and is never re-resolved on Worker start.
 
     # 防重复 spawn（立项 4.5）：已有活 worker 直接复用，不重复建。
     alive = find_alive_worker_by_session(session_id)
@@ -8978,9 +9071,9 @@ async def _kill_worker_unlocked(
     # H2: worker 被杀 → 名下 pending 的 taskId 标 error（防止幂等重试永久卡 pending）
     _mark_worker_tasks_error(worker_id, "worker killed")
     s = _session(w)
-    if s and _clear_active_task_if_not_pending(s):
+    if s:
         try:
-            await _sess.save_async(s)
+            await _persist_clear_active_task_if_not_pending(s)
         except Exception as exc:
             _log.warning("[Worker %s] failed to persist kill task context clear: %s",
                          worker_id, exc)
@@ -9104,6 +9197,13 @@ async def takeover_session_worker(session_id: str) -> Worker | str | None:
 
 
 async def cleanup_worker_background(worker_id: str, session_id: str):
+    # Keep the ownership fence across unregister and the final Session save.
+    from .workspace_transfer import session_mutation
+    with session_mutation(session_id):
+        return await _cleanup_worker_background_admitted(worker_id, session_id)
+
+
+async def _cleanup_worker_background_admitted(worker_id: str, session_id: str):
     """Background worker cleanup — always cleans up and broadcasts, even on failure.
 
     Call via ``asyncio.create_task()`` from delete-session flows to avoid
@@ -9139,9 +9239,9 @@ async def cleanup_worker_background(worker_id: str, session_id: str):
         # H2: worker 回收 → 名下 pending 的 taskId 标 error（与 kill_worker 一致）
         _mark_worker_tasks_error(worker_id, "worker cleanup")
         s = _session(w)
-        if s and _clear_active_task_if_not_pending(s):
+        if s:
             try:
-                await _sess.save_async(s)
+                await _persist_clear_active_task_if_not_pending(s)
             except Exception as exc:
                 _log.warning("[Worker %s] failed to persist cleanup task context clear: %s",
                              worker_id, exc)
@@ -9431,6 +9531,15 @@ async def _restart_tasks(w: Worker):
 
 
 async def _restart_worker_unlocked(worker_id: str) -> str | None:
+    w = workers.get(worker_id)
+    if w is None:
+        return "Worker not found"
+    from .workspace_transfer import session_mutation
+    with session_mutation(w.session_id):
+        return await _restart_worker_admitted(worker_id)
+
+
+async def _restart_worker_admitted(worker_id: str) -> str | None:
     """Restart a Worker process. Preserves the session."""
     w = workers.get(worker_id)
     if not w:
@@ -9556,6 +9665,15 @@ async def restart_worker(worker_id: str) -> str | None:
 
 
 async def _respawn_worker_unlocked(worker_id: str, extra_args: list[str] | None = None) -> str | None:
+    w = workers.get(worker_id)
+    if w is None:
+        return "Worker not found"
+    from .workspace_transfer import session_mutation
+    with session_mutation(w.session_id):
+        return await _respawn_worker_admitted(worker_id, extra_args)
+
+
+async def _respawn_worker_admitted(worker_id: str, extra_args: list[str] | None = None) -> str | None:
     """Kill + re-spawn with extra args (model/mode switch)."""
     w = workers.get(worker_id)
     if not w:
@@ -9654,6 +9772,12 @@ async def respawn_worker(worker_id: str, extra_args: list[str] | None = None) ->
 
 
 async def branch_worker(worker_id: str, new_session_id: str) -> Worker | str:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(new_session_id):
+        return await _branch_worker_admitted(worker_id, new_session_id)
+
+
+async def _branch_worker_admitted(worker_id: str, new_session_id: str) -> Worker | str:
     """Fork a new Worker from an existing one's session.
 
     new_session_id must already exist (created by session.create()).
@@ -9935,16 +10059,19 @@ async def _record_native_settings_state(w: Worker, *, uncertain: bool) -> None:
     s = _session(w)
     if s is None:
         return
-    if uncertain:
-        if s.adapter_config.get("native_settings_uncertain") is True:
-            return
-        s.adapter_config["native_settings_uncertain"] = True
-    else:
-        w.native_passthrough_enabled = s.adapter_config.get("native_passthrough") is True
-        if "native_settings_uncertain" not in s.adapter_config:
-            return
-        s.adapter_config.pop("native_settings_uncertain", None)
-    await _sess.save_async(s)
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        if uncertain:
+            if s.adapter_config.get("native_settings_uncertain") is True:
+                return
+            s.adapter_config["native_settings_uncertain"] = True
+        else:
+            w.native_passthrough_enabled = s.adapter_config.get("native_passthrough") is True
+            if "native_settings_uncertain" not in s.adapter_config:
+                return
+            s.adapter_config.pop("native_settings_uncertain", None)
+        await _sess.save_async(s)
     await _bcast({"type": "session.updated", "sessionId": w.session_id})
 
 
@@ -10147,6 +10274,16 @@ async def send_control_message(worker_id: str, control: dict, *, _expected_runti
 
 async def steer_worker(worker_id: str, text: str,
                        message_id: str | None = None, *, outcome=None) -> str | None:
+    w = workers.get(worker_id)
+    if w is None:
+        return await _steer_worker_admitted(worker_id, text, message_id, outcome=outcome)
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(w.session_id):
+        return await _steer_worker_admitted(worker_id, text, message_id, outcome=outcome)
+
+
+async def _steer_worker_admitted(worker_id: str, text: str,
+                                  message_id: str | None = None, *, outcome=None) -> str | None:
     """Inject a follow-up instruction into a native running turn.
 
     Codex app-server's ``turn/steer`` changes the native thread, but it does
@@ -10242,33 +10379,36 @@ async def steer_worker(worker_id: str, text: str,
 async def _record_direct_steer(w: Worker, text: str, message_id: str | None, *, origin=None, ledger_id=None):
     s = _session(w)
     if s is not None:
-        if message_id and any(row.get("clientMessageId") == message_id or row.get("messageId") == message_id
-                              for row in s.history if isinstance(row, dict)):
-            return
-        history_row = {"role": "user", "content": text, "source": "user"}
-        if origin is not None:
-            history_row["steer"] = dict(origin)
-        if ledger_id is not None:
-            s.adapter_config["_steer_requests"][ledger_id]["status"] = "accepted"
-        if message_id:
-            history_row["messageId"] = message_id
-        _sess.append_history(s, history_row)
-        # The native control has already been written successfully.  A
-        # transient history-file failure must not make the caller retry Steer
-        # (which would send the provider control a second time), so retry only
-        # the failed persistence operation once.  This stays off the normal
-        # delta/done path and remains bounded if the second write also fails.
-        for attempt in range(2):
-            try:
-                await _sess.save_async(s)
-                break
-            except Exception:
-                if attempt == 1:
-                    _mark_history_dirty(w)
-                    _log.exception("Steer accepted; history persistence pending session=%s", s.id)
-                await asyncio.sleep(0)
-        await _bcast({"type": "queue.item_delivered", "sessionId": s.id,
-                      "queueItemIds": [], "messages": [history_row]})
+        from .workspace_transfer import assert_fresh_session, session_mutation
+        with session_mutation(s.id):
+            assert_fresh_session(s)
+            if message_id and any(row.get("clientMessageId") == message_id or row.get("messageId") == message_id
+                                  for row in s.history if isinstance(row, dict)):
+                return
+            history_row = {"role": "user", "content": text, "source": "user"}
+            if origin is not None:
+                history_row["steer"] = dict(origin)
+            if ledger_id is not None:
+                s.adapter_config["_steer_requests"][ledger_id]["status"] = "accepted"
+            if message_id:
+                history_row["messageId"] = message_id
+            _sess.append_history(s, history_row)
+            # The native control has already been written successfully.  A
+            # transient history-file failure must not make the caller retry Steer
+            # (which would send the provider control a second time), so retry only
+            # the failed persistence operation once.  This stays off the normal
+            # delta/done path and remains bounded if the second write also fails.
+            for attempt in range(2):
+                try:
+                    await _sess.save_async(s)
+                    break
+                except Exception:
+                    if attempt == 1:
+                        _mark_history_dirty(w)
+                        _log.exception("Steer accepted; history persistence pending session=%s", s.id)
+                    await asyncio.sleep(0)
+            await _bcast({"type": "queue.item_delivered", "sessionId": s.id,
+                          "queueItemIds": [], "messages": [history_row]})
 
 
 async def _send_steer_with_receipt(w: Worker, text: str, *, on_late_receipt=None,
@@ -10546,6 +10686,14 @@ async def steer_queue_item(session_id: str, item_id: str, expected_revision: int
 
 
 async def _steer_queue_item(session_id: str, item_id: str, expected_revision: int, *, outcome=None):
+    # This task can outlive the HTTP request that created it. It must hold
+    # its own lease until its reservation and any receipt handling retire.
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(session_id):
+        return await _steer_queue_item_admitted(session_id, item_id, expected_revision, outcome=outcome)
+
+
+async def _steer_queue_item_admitted(session_id: str, item_id: str, expected_revision: int, *, outcome=None):
     if outcome is None:
         outcome = {"status": "rejected"}
     async with AsyncExitStack() as admission:
@@ -10760,6 +10908,15 @@ async def _finish_queue_steer(w, s, item, text, request_id, generation, process,
 
 async def _settle_queue_steer(w: Worker, s, item: dict, history_text: str, error: str | None,
                             request_id: str, generation: int, *, disposition: str = "unknown"):
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        return await _settle_queue_steer_admitted(
+            w, s, item, history_text, error, request_id, generation, disposition=disposition)
+
+
+async def _settle_queue_steer_admitted(w: Worker, s, item: dict, history_text: str, error: str | None,
+                                     request_id: str, generation: int, *, disposition: str = "unknown"):
     """Apply an authoritative receipt, including one arriving after HTTP timeout."""
     items = item if isinstance(item, list) else [item]
     item = items[0]
@@ -11028,6 +11185,12 @@ async def _auto_force_item(session_id: str, item_id: str,
 
 
 async def _auto_force_restart_item(session_id: str, item_id: str) -> dict:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(session_id):
+        return await _auto_force_restart_item_admitted(session_id, item_id)
+
+
+async def _auto_force_restart_item_admitted(session_id: str, item_id: str) -> dict:
     """Move the original item to the head, then restart and send it once."""
     lock = await _session_spawn_lock(session_id)
     async with lock:
@@ -11202,6 +11365,26 @@ async def _persist_task_item(s, text: str, source: str, seq: int | None,
                              locked: bool = False, wake: bool = False,
                              auto_force: bool = True,
                              source_plugin_id: str | None = None, expected_incident=None) -> tuple[dict | None, str | None]:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(s.id):
+        assert_fresh_session(s)
+        return await _persist_task_item_admitted(
+            s, text, source, seq, task_id, client_message_id, source_session_id, parts,
+            idempotent_task_id=idempotent_task_id, activate_task=activate_task,
+            locked=locked, wake=wake, auto_force=auto_force, source_plugin_id=source_plugin_id,
+            expected_incident=expected_incident)
+
+
+async def _persist_task_item_admitted(s, text: str, source: str, seq: int | None,
+                             task_id: str | None,
+                             client_message_id: str | None,
+                             source_session_id: str | None = None,
+                             parts: list[dict] | None = None,
+                             *, idempotent_task_id: bool = True,
+                             activate_task: bool = False,
+                             locked: bool = False, wake: bool = False,
+                             auto_force: bool = True,
+                             source_plugin_id: str | None = None, expected_incident=None) -> tuple[dict | None, str | None]:
     """Durably append one task, atomically with the browser receipt ledger.
 
     ``auto_force=False`` is used by the explicit Force branches, which already
@@ -11332,6 +11515,15 @@ async def enqueue_user_message(session_id: str, text: str,
                                client_message_id: str | None = None,
                                parts: list[dict] | None = None,
                                *, locked: bool = False) -> dict:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(session_id):
+        return await _enqueue_user_message_admitted(session_id, text, client_message_id, parts, locked=locked)
+
+
+async def _enqueue_user_message_admitted(session_id: str, text: str,
+                                         client_message_id: str | None = None,
+                                         parts: list[dict] | None = None,
+                                         *, locked: bool = False) -> dict:
     """Canonical durable entry point for browser/user queue messages.
 
     The queue item and receipt are written before acknowledging the request.
@@ -11417,6 +11609,12 @@ def _worker_owns_queue_item(w: Worker | None, item: dict) -> bool:
 
 
 async def retry_pending_item(session_id: str, item_id: str) -> dict | str:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(session_id):
+        return await _retry_pending_item_admitted(session_id, item_id)
+
+
+async def _retry_pending_item_admitted(session_id: str, item_id: str) -> dict | str:
     """Retry the original queued receipt without creating a second item."""
     s = _get_session_shallow(session_id)
     if not s:
@@ -11558,6 +11756,14 @@ async def _ensure_worker(session_id: str) -> tuple[Worker | None, str | None]:
 async def assign(session_id: str, text: str, source: str = "agent",
                  task_id: str | None = None,
                  source_session_id: str | None = None) -> dict:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(session_id):
+        return await _assign_admitted(session_id, text, source, task_id, source_session_id)
+
+
+async def _assign_admitted(session_id: str, text: str, source: str = "agent",
+                           task_id: str | None = None,
+                           source_session_id: str | None = None) -> dict:
     """异步分派：确保 worker 存在 → 发任务 → 立即返回 queued。
 
     完成时通过 worker.result 事件（配合 /ws/agent subscribe）回调。
@@ -11710,6 +11916,15 @@ async def send_session(session_id: str, text: str, source: str = "agent",
                        force: bool = False,
                        client_message_id: str | None = None,
                        source_session_id: str | None = None) -> dict:
+    from .workspace_transfer import assert_fresh_session, session_mutation
+    with session_mutation(session_id):
+        return await _send_session_admitted(session_id, text, source, force, client_message_id, source_session_id)
+
+
+async def _send_session_admitted(session_id: str, text: str, source: str = "agent",
+                                 force: bool = False,
+                                 client_message_id: str | None = None,
+                                 source_session_id: str | None = None) -> dict:
     """向 session（agent）发消息（阶段 6 寻址兼容）：编排对象是 agent，
     worker（CLI 进程）是顺带的。
 

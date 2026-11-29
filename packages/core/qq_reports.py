@@ -84,6 +84,7 @@ def kick(session_id: str) -> None:
 
 async def _drain(session_id: str) -> None:
     from packages.core.worker import queue_lock
+    from packages.core.workspace_transfer import session_mutation
     try:
         s = sess.get(session_id, load_history=False)
         if not s:
@@ -92,36 +93,37 @@ async def _drain(session_id: str) -> None:
             if record.get("state") != "pending":
                 continue
             async with queue_lock(session_id):
-                if sess.get(session_id, load_history=False) is not s:
-                    return
-                # Waiting for this lock can cross bell off/on or a metadata
-                # rollback that replaces the outbox. Never revive that snapshot.
-                if (s.qq_report_outbox.get(identity) is not record
-                        or record.get("state") != "pending"):
-                    continue
-                # Persist before any external effect, including a terminal
-                # commit which previously failed and left memory dirty.
-                if record["target"] not in s.qq_report_targets or s.readonly_session:
-                    record["state"] = "cancelled"
-                    await sess.save_async(s)
-                    continue
-                outcome = sess.DurableOutcome()
-                def claim():
-                    record["state"] = "attempted"
+                with session_mutation(session_id):
+                    if sess.get(session_id, load_history=False) is not s:
+                        return
+                    # Waiting for this lock can cross bell off/on or a metadata
+                    # rollback that replaces the outbox. Never revive that snapshot.
+                    if (s.qq_report_outbox.get(identity) is not record
+                            or record.get("state") != "pending"):
+                        continue
+                    # Persist before any external effect, including a terminal
+                    # commit which previously failed and left memory dirty.
+                    if record["target"] not in s.qq_report_targets or s.readonly_session:
+                        record["state"] = "cancelled"
+                        await sess.save_async(s)
+                        continue
+                    outcome = sess.DurableOutcome()
+                    def claim():
+                        record["state"] = "attempted"
+                        try:
+                            sess._save_body(s)
+                        except BaseException:
+                            # Roll back before retiring the ticket, so the next
+                            # writer cannot serialize an unsuccessful claim.
+                            record["state"] = "pending"
+                            raise
                     try:
-                        sess._save_body(s)
+                        await sess._persist_async_outcome(s.id, claim, outcome)
                     except BaseException:
-                        # Roll back before retiring the ticket, so the next
-                        # writer cannot serialize an unsuccessful claim.
-                        record["state"] = "pending"
+                        if not outcome.succeeded:
+                            record["state"] = "pending"
                         raise
-                try:
-                    await sess._persist_async_outcome(s.id, claim, outcome)
-                except BaseException:
-                    if not outcome.succeeded:
-                        record["state"] = "pending"
-                    raise
-                target = parse_target(record["target"])
+                    target = parse_target(record["target"])
             if target is None:
                 continue
             scope, peer, bot = target
@@ -133,16 +135,17 @@ async def _drain(session_id: str) -> None:
             except Exception:
                 response = {"ok": False, "error": {"code": "connection_error"}}
             async with queue_lock(session_id):
-                if sess.get(session_id, load_history=False) is not s:
-                    return
-                record["state"] = "sent" if response.get("ok") else "failed"
-                record["response"] = response
-                try:
-                    await sess.save_async(s)
-                except Exception:
-                    # The attempt is already durable; a diagnostic save must
-                    # not prevent the other contacts getting their attempt.
-                    _log.exception("QQ attempt response save failed for Session %s", session_id)
+                with session_mutation(session_id):
+                    if sess.get(session_id, load_history=False) is not s:
+                        return
+                    record["state"] = "sent" if response.get("ok") else "failed"
+                    record["response"] = response
+                    try:
+                        await sess.save_async(s)
+                    except Exception:
+                        # The attempt is already durable; a diagnostic save must
+                        # not prevent the other contacts getting their attempt.
+                        _log.exception("QQ attempt response save failed for Session %s", session_id)
         return True
     except Exception:
         _log.exception("QQ completion attempt failed for Session %s", session_id)

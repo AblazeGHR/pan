@@ -222,8 +222,19 @@ async def _shutdown_summary_projection_backfill(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from packages.core.workspace_transfer import practical_profile_owner
+    with practical_profile_owner():
+        async with _practical_owned_lifespan(app):
+            yield
+
+
+@asynccontextmanager
+async def _practical_owned_lifespan(app: FastAPI):
     """Startup: load all saved sessions (don't auto-spawn Workers).
     Shutdown: kill all child processes."""
+    from packages.core import workspace_transfer
+    # Recover before the first Session/Workspace load can populate caches.
+    workspace_transfer.recover_journal()
     sessions = sess.list_all(load_history=False)
     interrupted_restarts = _recover_interrupted_main_restart_jobs()
     if interrupted_restarts:
@@ -421,6 +432,35 @@ _character_manager: CharacterManager | None = None
 
 
 app = FastAPI(title="Pan", lifespan=lifespan)
+
+
+class TransferMetadataReadMiddleware:
+    """Pin one published transfer view for the lifetime of a read request."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http' and scope.get('method') in {'GET', 'HEAD'}:
+            from packages.core.workspace_transfer import (published_read_view,
+                published_read_view_pending, wait_for_published_read_view)
+            with published_read_view():
+                if published_read_view_pending():
+                    await asyncio.to_thread(wait_for_published_read_view)
+                await self.app(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+
+app.add_middleware(TransferMetadataReadMiddleware)
+
+
+from packages.core.workspace_transfer import MigrationConflict
+
+
+@app.exception_handler(MigrationConflict)
+async def _migration_conflict_response(request: Request, exc: MigrationConflict):
+    return JSONResponse(status_code=409, content={"ok": False, "error": {
+        "code": "workspace_transfer_busy", "message": str(exc), "retryable": True}})
 
 
 class PluginEventBindingsMiddleware:
@@ -2783,6 +2823,12 @@ def _check_session_name(name: str) -> str | None:
         return "Session name cannot contain spaces"
     for s in sess.list_all(load_history=False):
         if s.name == name:
+            return f"Session name '{name}' already exists"
+    from packages.core.workspace_transfer import current_read_view
+    if current_read_view() is not None:
+        # A published import view can hold an older unrelated Session object
+        # after a cold cache reload. Also check current live names.
+        if any(s.name == name for s in tuple(sess._cache.values())):
             return f"Session name '{name}' already exists"
     return None
 
@@ -6434,8 +6480,11 @@ async def api_summary_projection_repair_status():
 
 
 def _workspace_view(workspace: workspaces.Workspace) -> dict:
-    members = [s.id for s in sess.list_all(load_history=False)
-               if workspace.id in sess.effective_workspace_ids(s)]
+    from packages.core.workspace_transfer import published_workspace_members
+    members = published_workspace_members(workspace.id)
+    if members is None:
+        members = [s.id for s in sess.list_all(load_history=False)
+                   if workspace.id in sess.effective_workspace_ids(s)]
     return {
         "id": workspace.id,
         "name": workspace.name,
@@ -6454,6 +6503,148 @@ def _workspace_name_error(name) -> str | None:
     if len(name.strip()) > 128:
         return "Workspace name too long (max 128)"
     return None
+
+
+async def _transfer_user(request: Request):
+    from packages.automation.authorization import principal
+    if await principal(request) != "user":
+        raise HTTPException(403, "User administration required")
+
+
+def _transfer_plugin_fields(s):
+    ac = s.adapter_config
+    if "plugin_bindings" in ac:
+        return copy.deepcopy(ac["plugin_bindings"])
+    if "mcp_servers" not in ac:
+        return None
+    if not isinstance(ac["mcp_servers"], list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]
+            for item in ac["mcp_servers"]):
+        raise ValueError("Cannot determine legacy plugin selections")
+    aliases = {"pan-qq": "qq"}
+    manifest = getattr(_character_manager, "_manifest_config", None)
+    for plugin in getattr(manifest, "plugins", []):
+        aliases.update({alias: plugin["id"] for alias in plugin.get("aliases", [])})
+    return [{"plugin_id": aliases.get(item["name"], item["name"]),
+             "enabled": True, "mode": "standalone"} for item in ac["mcp_servers"]]
+
+
+def _transfer_plugin_check(binding):
+    from packages.plugins.catalog import Catalog
+    from packages.plugins.runtime import read_api_document
+    from packages.core.workspace_transfer import DependencyUnknown
+    if _character_manager is None or _character_manager._manifest_config is None:
+        raise DependencyUnknown("Plugin manifest is not loaded")
+    _transfer_manifest_fresh()
+    manifest = _character_manager._manifest_config
+    try:
+        catalog = Catalog(manifest)
+    except (ValueError, OSError) as exc:
+        raise DependencyUnknown("Plugin catalog could not be verified") from exc
+    plugin = catalog.get(binding["plugin_id"])
+    if plugin.id != binding["plugin_id"] or binding["mode"] not in plugin.supported_modes or plugin.source["kind"] == "panel":
+        raise ValueError("Plugin ID or mode is unavailable")
+    if binding["enabled"]:
+        if plugin.source["kind"] == "pan_api":
+            read_api_document(plugin)
+        else:
+            ref = plugin.source.get("server_ref", plugin.id)
+            source = next((entry for entry in manifest.mcp_servers if entry.name == ref), None)
+            if source is None:
+                raise ValueError("Plugin server configuration is unavailable")
+            if any(getattr(source, key, None) and getattr(source, key) not in VALID_MCP_TRANSPORTS for key in ("transport", "type")):
+                raise ValueError("Plugin transport is unavailable")
+            if source.command and not _mcp_command_available(str(source.command)):
+                raise ValueError("Plugin command is unavailable")
+            if source.cwd and not Path(source.cwd).is_dir():
+                raise ValueError("Plugin working directory is unavailable")
+            if not source.command and not source.url:
+                raise ValueError("Plugin connection is unavailable")
+
+
+def _transfer_template_check(name):
+    from packages.core.workspace_transfer import DependencyUnknown
+    if _character_manager is None or _character_manager._manifest_config is None:
+        raise DependencyUnknown("Session template manifest is not loaded")
+    _transfer_manifest_fresh()
+    if _character_manager.get_session_template(name) is None:
+        raise ValueError("Session template is unavailable")
+
+
+def _transfer_character_check(character_id):
+    from packages.core.workspace_transfer import DependencyUnknown
+    if _character_manager is None:
+        raise DependencyUnknown("Character store is not loaded")
+    path = _character_manager._characters_dir / f"{character_id}.json"
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise DependencyUnknown("Character store cannot be inspected") from exc
+    if _character_manager.get_character(character_id) is None:
+        raise DependencyUnknown("Character record cannot be verified")
+    return True
+
+
+def _transfer_manifest_fresh():
+    from packages.core.workspace_transfer import DependencyUnknown
+    try:
+        mtime, count = _character_manager._manifest_state()
+    except OSError as exc:
+        raise DependencyUnknown("Manifest state cannot be inspected") from exc
+    if mtime > _character_manager._manifest_mtime_snapshot or count != _character_manager._manifest_file_count:
+        raise DependencyUnknown("Manifest changed since it was loaded; refresh before preflight")
+
+
+def _transfer_preflight_call(workspace_transfer, package, choices, *, commit_mode=False):
+    return workspace_transfer.preflight(
+        package, plugin_fields=_transfer_plugin_fields,
+        plugin_check=_transfer_plugin_check, template_check=_transfer_template_check,
+        choices=choices, residual_check=_retention_job_reference_reason,
+        character_check=_transfer_character_check,
+        workspace_name_check=_workspace_name_error,
+        session_name_check=_check_session_name,
+        commit_mode=commit_mode,
+    )
+
+
+@app.post("/api/workspace-transfer/export")
+async def api_workspace_transfer_export(request: Request, data: dict):
+    await _transfer_user(request)
+    if set(data) - {"workspaceId", "omitExternalReferences"} or not isinstance(data.get("workspaceId"), str) or type(data.get("omitExternalReferences", False)) is not bool:
+        raise HTTPException(422, "Invalid export request")
+    from packages.core import workspace_transfer
+    return await _store_read(workspace_transfer.export_package, data["workspaceId"], _transfer_plugin_fields, data.get("omitExternalReferences", False))
+
+
+@app.post("/api/workspace-transfer/preflight")
+async def api_workspace_transfer_preflight(request: Request, data: dict):
+    await _transfer_user(request)
+    if set(data) - {"package", "choices"} or "package" not in data:
+        raise HTTPException(422, "Invalid preflight request")
+    from packages.core import workspace_transfer
+    return await _store_read(_transfer_preflight_call, workspace_transfer, data["package"], data.get("choices"))
+
+
+@app.post("/api/workspace-transfer/commit")
+async def api_workspace_transfer_commit(request: Request, data: dict):
+    await _transfer_user(request)
+    allowed = {"package", "choices", "expectedDigest", "operationId", "confirm"}
+    if (set(data) - allowed or "package" not in data or "choices" not in data
+            or not isinstance(data.get("expectedDigest"), str)
+            or not isinstance(data.get("operationId"), str)
+            or data.get("confirm") is not True):
+        raise HTTPException(422, "Commit requires package, choices, expectedDigest, operationId and confirm=true")
+    from packages.core import workspace_transfer
+    callback = lambda package, choices, commit_mode=False: _transfer_preflight_call(
+        workspace_transfer, package, choices, commit_mode=commit_mode)
+    return await asyncio.to_thread(
+        workspace_transfer.commit_package,
+        data["package"], choices=data["choices"],
+        expected_digest=data["expectedDigest"], operation_id=data["operationId"],
+        preflight_fn=callback,
+    )
 
 
 def _workspace_dirs_result(dirs) -> tuple[list[str] | None, str | None]:
@@ -6504,6 +6695,10 @@ def _workspace_write_allowed(actor_id: str | None, session: sess.Session) -> boo
 @app.get("/api/workspaces")
 async def api_list_workspaces():
     """List durable workspaces in their independent display order."""
+    from packages.core.workspace_transfer import published_workspace_view
+    published = published_workspace_view()
+    if published is not None:
+        return {"workspaces": published}
     return {"workspaces": [_workspace_view(w) for w in workspaces.list_all()]}
 
 
@@ -6513,15 +6708,22 @@ async def api_create_workspace(data: dict):
     if error:
         return {"ok": False, "error": {"code": "invalid_name", "message": error}}
     name = data["name"].strip()
-    if any(w.name == name for w in workspaces.list_all()):
-        return {"ok": False, "error": {"code": "name_taken", "message": "Workspace name already exists"}}
-    workspace = workspaces.create(name)
+    try:
+        workspace = await asyncio.to_thread(workspaces.create, name)
+    except ValueError as exc:
+        if str(exc) != 'Workspace name already exists':
+            raise
+        return {"ok": False, "error": {"code": "name_taken", "message": str(exc)}}
     await broadcast({"type": "workspace.created", "workspaceId": workspace.id})
     return {"ok": True, "workspace": _workspace_view(workspace)}
 
 
 @app.get("/api/workspaces/{workspace_id}")
 async def api_get_workspace(workspace_id: str):
+    from packages.core.workspace_transfer import published_workspace_view
+    published = published_workspace_view(workspace_id)
+    if published is not None:
+        return {"ok": True, "workspace": published}
     workspace = workspaces.get(workspace_id)
     if workspace is None:
         return {"ok": False, "error": {"code": "workspace_not_found", "message": "Workspace not found"}}
@@ -6539,26 +6741,39 @@ async def api_update_workspace(workspace_id: str, data: dict):
         if error:
             return {"ok": False, "error": {"code": "invalid_name", "message": error}}
         name = data["name"].strip()
-        if any(w.id != workspace_id and w.name == name for w in workspaces.list_all()):
-            return {"ok": False, "error": {"code": "name_taken", "message": "Workspace name already exists"}}
         changes["name"] = name
     if "dirs" in data:
-        dirs, dirs_error = _workspace_dirs_result(data["dirs"])
+        dirs, dirs_error = await asyncio.to_thread(_workspace_dirs_result, data["dirs"])
         if dirs_error:
             return {"ok": False, "error": {"code": "invalid_dirs", "message": dirs_error}}
         changes["dirs"] = dirs
     if changes:
-        workspaces.update(workspace, **changes)
+        try:
+            await asyncio.to_thread(workspaces.update, workspace, **changes)
+        except ValueError as exc:
+            if str(exc) != 'Workspace name already exists':
+                raise
+            return {"ok": False, "error": {"code": "name_taken", "message": str(exc)}}
         await broadcast({"type": "workspace.updated", "workspaceId": workspace_id})
     return {"ok": True, "workspace": _workspace_view(workspace)}
 
 
 @app.post("/api/workspaces/order")
 async def api_workspaces_order(data: dict):
+    from packages.core.workspace_transfer import workspace_mutation
     ids = data.get("workspaceIds")
     if not isinstance(ids, list) or not all(isinstance(i, str) and i.strip() for i in ids):
         return {"ok": False, "error": {"code": "invalid_params", "message": "workspaceIds is required"}}
-    error = workspaces.apply_order([i.strip() for i in ids])
+    ordered = [i.strip() for i in ids]
+    current_ids = [item.id for item in workspaces.list_all()]
+    contexts = [workspace_mutation(wid) for wid in dict.fromkeys(current_ids)]
+    for context in contexts:
+        context.__enter__()
+    try:
+        error = workspaces.apply_order(ordered)
+    finally:
+        for context in reversed(contexts):
+            context.__exit__(None, None, None)
     if error:
         return {"ok": False, "error": {"code": "workspace_not_found", "message": error}}
     order = [w.id for w in workspaces.list_all()]
@@ -6568,9 +6783,19 @@ async def api_workspaces_order(data: dict):
 
 @app.delete("/api/workspaces/{workspace_id}")
 async def api_delete_workspace(workspace_id: str):
+    from packages.core.workspace_transfer import workspace_mutation
+    with workspace_mutation(workspace_id):
+        return await _api_delete_workspace_admitted(workspace_id)
+
+
+async def _api_delete_workspace_admitted(workspace_id: str):
     if workspaces.get(workspace_id) is None:
         return {"ok": False, "error": {"code": "workspace_not_found", "message": "Workspace not found"}}
-    for session in sess.list_all(load_history=False):
+    from packages.core.workspace_transfer import _GATE_WRITER, _GATE_FAILURE
+    candidates = (list(sess._cache.values())
+                  if _GATE_WRITER is not None and not _GATE_FAILURE
+                  else sess.list_all(load_history=False))
+    for session in candidates:
         # Only roots persist membership. Children follow automatically.
         if not session.managed_by and workspace_id in session.workspace_ids:
             session.workspace_ids.remove(workspace_id)
@@ -6581,6 +6806,12 @@ async def api_delete_workspace(workspace_id: str):
 
 
 async def _set_workspace_membership(workspace_id: str, session_ids, actor_id=None):
+    from packages.core.workspace_transfer import migration_read
+    with migration_read():
+        return await _set_workspace_membership_admitted(workspace_id, session_ids, actor_id)
+
+
+async def _set_workspace_membership_admitted(workspace_id: str, session_ids, actor_id=None):
     workspace = workspaces.get(workspace_id)
     if workspace is None:
         return {"ok": False, "error": {"code": "workspace_not_found", "message": "Workspace not found"}}
@@ -6644,6 +6875,12 @@ async def api_get_workspace_sessions(workspace_id: str, summary: int = 0):
 
 @app.put("/api/sessions/{session_id}/workspaces")
 async def api_set_session_workspaces(session_id: str, data: dict):
+    from packages.core.workspace_transfer import migration_read
+    with migration_read():
+        return await _set_session_workspaces_admitted(session_id, data)
+
+
+async def _set_session_workspaces_admitted(session_id: str, data: dict):
     session = sess.get(session_id)
     if session is None:
         return {"ok": False, "error": {"code": "session_not_found", "message": "Session not found"}}
@@ -7450,7 +7687,7 @@ async def api_get_session(session_id: str, view: str = "full",
         # cache, which owns the store's read/write cache contract; BE-3 only
         # moves the bounded list/history reads that back the cold dashboard
         # load.  See the BE-3 note above _session_list_api.
-        s = sess.get(session_id)
+        s = await asyncio.to_thread(sess.get, session_id)
     if not s:
         return {"error": "Session not found"}
     if view in {"metadata", "detail"}:
@@ -9705,8 +9942,14 @@ _SESSION_SETTINGS_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDicti
 
 @app.patch("/api/sessions/{session_id}")
 async def api_update_session(session_id: str, data: dict):
+    from packages.core.workspace_transfer import session_mutation
+    with session_mutation(session_id):
+        return await _api_update_session_admitted(session_id, data)
+
+
+async def _api_update_session_admitted(session_id: str, data: dict):
     async with _SESSION_SETTINGS_LOCKS.setdefault(session_id, asyncio.Lock()):
-        s = sess.get(session_id)
+        s = await asyncio.to_thread(sess.get, session_id)
         if s is None:
             return {'error': 'Session not found'}
         if 'behavior' in data:
@@ -9830,6 +10073,15 @@ async def _update_session_settings(session_id: str, data: dict):
 
 @app.post("/api/sessions/{session_id}/rename")
 async def api_rename_session(session_id: str, data: dict):
+    from packages.core.workspace_transfer import session_name_mutation
+    name = (data.get('name') or '').strip()
+    if not name:
+        return {'error': 'name is required'}
+    with session_name_mutation(session_id, name):
+        return await _api_rename_session_admitted(session_id, data)
+
+
+async def _api_rename_session_admitted(session_id: str, data: dict):
     """Rename a session by its internal ID (no worker required)."""
     new_name = (data.get("name") or "").strip()
     if not new_name:
@@ -9842,7 +10094,9 @@ async def api_rename_session(session_id: str, data: dict):
     if s.name == new_name:
         return {"sessionId": s.id, "name": new_name, "status": "unchanged"}
 
-    err = _check_session_name(new_name)
+    from packages.core.workspace_transfer import published_read_view
+    with published_read_view():
+        err = _check_session_name(new_name)
     if err:
         return {"error": err}
 
@@ -10391,7 +10645,7 @@ def _retention_disk_session_record(session_id: str) -> tuple[dict, float | None,
     return record, activity, error
 
 
-def _retention_all_session_records(deadline: float | None = None) -> list[dict] | None:
+def _retention_all_session_records_impl(deadline: float | None = None) -> list[dict] | None:
     root = Path(sess.SESSION_DIR)
     try:
         resolved_root = _retention_safe_root(root)
@@ -10421,6 +10675,12 @@ def _retention_all_session_records(deadline: float | None = None) -> list[dict] 
         return records
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return None
+
+
+def _retention_all_session_records(deadline: float | None = None) -> list[dict] | None:
+    from packages.core.workspace_transfer import migration_read
+    with migration_read():
+        return _retention_all_session_records_impl(deadline)
 
 
 def _retention_job_reference_reason(session_id: str) -> str | None:
@@ -10552,6 +10812,12 @@ def _retention_plain_tree(path: Path, root: Path) -> bool:
 
 
 def _retention_workdir_reference_snapshot(deadline, session_id=""):
+    from packages.core.workspace_transfer import migration_read
+    with migration_read():
+        return _retention_workdir_reference_snapshot_coordinated(deadline, session_id)
+
+
+def _retention_workdir_reference_snapshot_coordinated(deadline, session_id=""):
     """Read/resolve references once, off-loop and outside the claim mutex."""
     def check_deadline():
         if time.monotonic() > deadline:
@@ -12559,6 +12825,14 @@ async def api_assign(data: dict):
 
 @app.post("/api/report-subscribe")
 async def api_report_subscribe(data: dict):
+    from packages.core.workspace_transfer import session_mutation
+    manager_id = (data.get("managerId") or "").strip()
+    target_id = (data.get("sessionId") or "").strip()
+    with session_mutation(manager_id), session_mutation(target_id):
+        return await _api_report_subscribe_admitted(data)
+
+
+async def _api_report_subscribe_admitted(data: dict):
     """meta-agent 订阅某个 managed session 的完成报告（立项 4.3 订阅制）。
 
     Body: {"managerId": <meta-agent session id>, "sessionId": <managed session id>}
@@ -12601,6 +12875,13 @@ async def api_report_subscribe(data: dict):
 
 @app.post("/api/report-unsubscribe")
 async def api_report_unsubscribe(data: dict):
+    from packages.core.workspace_transfer import session_mutation
+    manager_id = (data.get("managerId") or "").strip()
+    with session_mutation(manager_id):
+        return await _api_report_unsubscribe_admitted(data)
+
+
+async def _api_report_unsubscribe_admitted(data: dict):
     """取消订阅 managed session 的完成报告（立项 4.3）。"""
     manager_id = (data.get("managerId") or "").strip()
     session_id = (data.get("sessionId") or "").strip()
@@ -12621,6 +12902,15 @@ async def api_report_unsubscribe(data: dict):
 
 @app.put("/api/sessions/{session_id}/report-to-manager")
 async def api_set_reports_to_manager(session_id: str, data: dict):
+    from packages.core.workspace_transfer import session_mutation
+    manager_id = data.get("managerId")
+    if not isinstance(manager_id, str) or not manager_id:
+        return await _api_set_reports_to_manager_admitted(session_id, data)
+    with session_mutation(manager_id), session_mutation(session_id):
+        return await _api_set_reports_to_manager_admitted(session_id, data)
+
+
+async def _api_set_reports_to_manager_admitted(session_id: str, data: dict):
     """Toggle only the direct parent's subscription to this Session's reports."""
     manager_id = data.get("managerId")
     enabled = data.get("enabled")

@@ -57,14 +57,24 @@ def upstream(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["standalone", "pan_native", "gateway"])
-def test_all_seven_qq_tools_keep_legacy_wire_contract(mode, upstream, tmp_path):
+def test_all_seven_qq_tools_keep_legacy_wire_contract(mode, upstream, tmp_path, monkeypatch):
     async def run():
         manifest = load_manifests(["manifest.json", "packages/mcp/manifest.json"])
         catalog = Catalog(manifest)
         binding = {"plugin_id": "qq", "enabled": True, "mode": mode}
-        session = sess.Session(id="ses_qq_fixture", name="QQ fixture", adapter_config={"plugin_bindings": [binding]})
+        session = sess.Session(id="ses_qq_fixture", name="QQ fixture", adapter_config={"plugin_bindings": [
+            binding, {"plugin_id": "pan", "enabled": True, "mode": "standalone"}]})
         runtime = Runtime(lambda: manifest, lambda sid: session if sid == session.id else None)
+        async def fixture_core_http(sid, method, path, body):
+            assert sid == session.id and method == 'POST' and path in {'/api/qq/subscribe', '/api/qq/unsubscribe'}
+            import httpx
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.request(method, os.environ['PAN_API_URL'] + path, json=body)
+                response.raise_for_status()
+                return response.json()
+        runtime.core_http = fixture_core_http
         bridge = Bridge(runtime, tmp_path)
+        monkeypatch.setenv('PAN_PLUGIN_IPC', bridge.address)
         physical = catalog.compile([binding])[0]
         from packages.core.adapters.mcp import build_mcp_servers
         session.adapter_config["mcp_servers"] = [physical]
