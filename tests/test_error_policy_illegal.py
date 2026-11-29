@@ -332,3 +332,36 @@ def test_committed_save_waiter_cancellation_still_stops_once(monkeypatch):
         assert offline.is_illegal(s) and s.last_result["status"] == "error"
         assert s.offline_owner["token"] == w.offline_token
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("entry", ["helper", "stream-process-dead"])
+def test_unconfigured_terminal_completes_inside_outer_exception(monkeypatch, entry):
+    async def run():
+        configure([])
+        s = session.create("outer-spawn-exception", adapter="codex")
+        w = worker.Worker(worker_id="outer-error-worker", session_id=s.id,
+                          adapter=CodexAdapter(), status="running", pending_signal=asyncio.Queue())
+        w._execution_seq = 1
+        w._current_task_id = "original-task"
+        w._current_task_idempotent = True
+        w._task_done = asyncio.Event()
+        worker._task_status["original-task"] = {"status": "running"}
+        worker.workers[w.worker_id] = w
+        offline.begin(s, offline.owner(w))
+        published = AsyncMock()
+        report = AsyncMock()
+        monkeypatch.setattr(worker, "_publish_terminal_events", published)
+        monkeypatch.setattr(worker, "_enqueue_report", report)
+        try:
+            raise RuntimeError("synthetic outer exception")
+        except RuntimeError:
+            if entry == "helper":
+                await worker._finish_task_error(w, s, "synthetic preflight failure")
+            else:
+                await worker._consumer_stream(w, "synthetic input", "user", s)
+        assert published.await_count == report.await_count == 1
+        assert w._current_task_id is None
+        assert w._task_done.is_set() and not w._terminal_finishing
+        assert worker._task_status["original-task"]["status"] == "error"
+        assert s.last_result["status"] == "error" and not offline.is_illegal(s)
+    asyncio.run(run())

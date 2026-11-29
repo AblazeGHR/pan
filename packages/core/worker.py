@@ -25,7 +25,6 @@ import inspect
 import json
 import logging
 import os
-import sys
 import tempfile
 import time
 import uuid
@@ -2810,6 +2809,7 @@ async def _finish_task_error(w: Worker, s, result: str, *,
     )
     if terminal is None:
         return
+    terminal_effects_completed = False
     try:
         await _publish_terminal_events(w, terminal, s)
         await _enqueue_report(
@@ -2817,8 +2817,9 @@ async def _finish_task_error(w: Worker, s, result: str, *,
             terminal["taskId"], w.worker_id,
             diagnostic=terminal.get("reportDiagnostic"),
         )
+        terminal_effects_completed = True
     finally:
-        if w._policy_stop_pending or sys.exc_info()[0] is None:
+        if w._policy_stop_pending or terminal_effects_completed:
             _finish_terminal_bookkeeping(w, terminal)
 
 
@@ -3508,6 +3509,7 @@ async def _read_stdout(w: Worker):
                 continue
             # Base state is durable before this point.  Usage enrichment is only
             # scheduled after the result/idle pair and never delays either.
+            terminal_effects_completed = False
             try:
                 await _publish_terminal_events(w, terminal, s)
                 # Snapshot the input metadata before any cleanup.  Reports must be
@@ -3521,11 +3523,12 @@ async def _read_stdout(w: Worker):
                                       admission=terminal.get("autoReportAdmission"),
                                       diagnostic=terminal.get("reportDiagnostic"),
                                       prompt=terminal)
+                terminal_effects_completed = True
             finally:
                 was_native = w._native_external_turn_active
                 w._native_external_turn_active = False
                 w._native_reservation_busy = False
-                if w._policy_stop_pending or sys.exc_info()[0] is None:
+                if w._policy_stop_pending or terminal_effects_completed:
                     _finish_terminal_bookkeeping(w, terminal)
             if was_native and w.native_control_mode == "pan" and w.pending_signal is not None:
                 w.pending_signal.put_nowait({"type": "queue_signal"})
@@ -8175,6 +8178,7 @@ async def _consumer_oneshot(w: Worker, text: str, source: str, s, *, on_handoff=
 
     # Base persistence has succeeded.  Publish terminal state without waiting
     # for usage enrichment, then preserve the existing report delivery path.
+    terminal_effects_completed = False
     try:
         await _publish_terminal_events(w, terminal, s)
         # 订阅制报告：完成 → 若被订阅则 append 到 manager 的落盘队列（立项 4.3）
@@ -8183,8 +8187,9 @@ async def _consumer_oneshot(w: Worker, text: str, source: str, s, *, on_handoff=
                               admission=terminal.get("autoReportAdmission"),
                               diagnostic=terminal.get("reportDiagnostic"),
                               prompt=terminal)
+        terminal_effects_completed = True
     finally:
-        if w._policy_stop_pending or sys.exc_info()[0] is None:
+        if w._policy_stop_pending or terminal_effects_completed:
             _finish_terminal_bookkeeping(w, terminal)
 
 
