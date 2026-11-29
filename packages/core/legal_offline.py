@@ -8,6 +8,7 @@ fences replacement objects and generations independently of reusable ids.
 from __future__ import annotations
 
 import copy
+import hashlib
 import time
 import uuid
 
@@ -79,6 +80,8 @@ def is_illegal(s) -> bool:
 
 def auto_lock_queue(s) -> bool:
     """Resolve the Session override, falling back to the current global policy."""
+    if any(batch.get("policyTerminal") and not batch.get("recovered") for batch in s.illegal_batches.values()):
+        return True
     override = getattr(s, "behavior_override", None)
     value = override.get("auto_lock_illegal_queue") if isinstance(override, dict) else None
     return value if type(value) is bool else illegal_queue_lock_behavior()
@@ -204,7 +207,7 @@ def finish(s, identity: dict, *, reason: str, state: str = "idle") -> bool:
     return finish_operation(s, run["id"], identity, reason=reason, state=state)
 
 
-def detect(s, reason: str, *, eligible, remember, identity: dict | None = None) -> bool:
+def detect(s, reason: str, *, eligible, remember, identity: dict | None = None, policy_terminal: dict | None = None) -> bool:
     run = s.offline_run
     identity = identity or run or s.offline_owner
     cohort = sorted((op for op in outstanding(s, identity)
@@ -217,7 +220,7 @@ def detect(s, reason: str, *, eligible, remember, identity: dict | None = None) 
     key = cohort[0]["id"]
     members = []
     seen = set()
-    auto_lock = auto_lock_queue(s)
+    auto_lock = bool(policy_terminal) or auto_lock_queue(s)
     for item in s.queue_pending:
         if not auto_lock or not isinstance(item, dict) or not eligible(item):
             continue
@@ -232,7 +235,12 @@ def detect(s, reason: str, *, eligible, remember, identity: dict | None = None) 
         op_id = record["id"]
         s.illegal_batches[op_id] = {"id": op_id, "run": copy.deepcopy(record),
             "messages": members if op_id == key else [], "incidentId": key,
-            "reason": reason, "createdAt": time.time(), "recovered": False}
+            "reason": reason, "createdAt": time.time(), "recovered": False,
+            **({"policyTerminal": copy.deepcopy(policy_terminal), "messageRevisions": {
+                (row.get("queueItemId") or row.get("id")): row.get("revision")
+                for row in s.queue_pending if isinstance(row, dict)
+                and (row.get("queueItemId") or row.get("id")) in members}}
+               if policy_terminal and op_id == key else {})}
         record.update(state="illegal", incidentId=key, reason=reason)
     s.operation_revision += 1
     attach_foreground(s)
@@ -264,6 +272,8 @@ def lock_new_message(s, item: dict) -> bool:
     queue_locks.set_lock(item, "illegal", batch=carrier["id"])
     if item_id not in carrier["messages"]:
         carrier["messages"].append(item_id)
+    if carrier.get("policyTerminal"):
+        carrier.setdefault("messageRevisions", {})[item_id] = item.get("revision")
     return True
 
 
@@ -273,6 +283,10 @@ def activate(s, identity: dict, *, remember, predecessors: set[str] | None = Non
     s.offline_owner = dict(identity)
     for batch in s.illegal_batches.values():
         if batch.get("recovered") or (predecessors is not None and batch["id"] not in predecessors):
+            continue
+        if batch.get("policyTerminal") and not batch.get("wakeAuthorized") and not any(
+                (row.get("queueItemId") or row.get("id")) in batch.get("messages", [])
+                and queue_locks.source(row) is None for row in s.queue_pending if isinstance(row, dict)):
             continue
         # All pending predecessors in this Session precede this activation.
         if batch["run"].get("token") == identity["token"]:
@@ -354,3 +368,52 @@ def diagnostics(s) -> dict:
             "outstanding": [{"operationId": op["id"], "kind": op.get("kind"),
                 "state": op.get("state"), "reason": op.get("uncertainty") or op.get("reason")}
                 for op in outstanding(s)]}
+
+
+def current_incident(s):
+    """Body-free identity of one current incident; refuse mixed incidents."""
+    batches = [b for b in s.illegal_batches.values() if b["id"] == b.get("incidentId") and not b.get("recovered")
+               and any(op.get("incidentId") == b.get("incidentId") for op in outstanding(s))]
+    if len(batches) != 1:
+        return None
+    batch = batches[0]
+    if batch.get("wakeAuthorized") or any(
+            (row.get("queueItemId") or row.get("id")) in batch.get("messages", [])
+            and queue_locks.source(row) is None for row in s.queue_pending if isinstance(row, dict)):
+        return None  # An explicit recovery already took responsibility.
+    identity = {"id": batch["incidentId"], "operationRevision": s.operation_revision}
+    from .config import load_config
+    config = load_config()
+    lifecycle = config.get("session_lifecycle") or {}
+    message = lifecycle.get("wakeMessage") if isinstance(lifecycle, dict) else None
+    if not isinstance(message, str) or not message.strip() or len(message) > 32000:
+        message = "继续"
+    identity["wakeMessageHash"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+    terminal = batch.get("policyTerminal")
+    if not terminal:
+        return identity
+    revisions = batch.get("messageRevisions", {})
+    if set(revisions) - {row.get("queueItemId") or row.get("id") for row in s.queue_pending if isinstance(row, dict)}:
+        return None
+    if any((row.get("queueItemId") or row.get("id")) in revisions
+           and row.get("revision") != revisions[row.get("queueItemId") or row.get("id")]
+           for row in s.queue_pending if isinstance(row, dict)):
+        return None
+    last = s.last_result if isinstance(s.last_result, dict) else {}
+    diagnostic = last.get("reportDiagnostic") or {}
+    issue = diagnostic.get("runtimeIssue") or {}
+    expected_issue = terminal.get("runtimeIssue") or {}
+    if (last.get("status") != "error"
+            or last.get("terminalKey") != terminal.get("terminalKey")
+            or s.history_epoch != terminal.get("historyEpoch")
+            or issue.get("issueId") != expected_issue.get("issueId")
+            or issue.get("correlation") != expected_issue.get("correlation")):
+        return None
+    from .terminal_behavior import normalize
+    if normalize((config.get("ui") or {}).get("terminalBehavior"))["illegalByErrorType"] != batch["policyTerminal"].get("policy"):
+        return None
+    return {**identity, **copy.deepcopy(terminal)}
+
+
+def incident_matches(s, expected):
+    return isinstance(expected, dict) and current_incident(s) == expected

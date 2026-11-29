@@ -236,7 +236,8 @@ def permit(profile, method, path, body):
         return not body and (q == {'existing_worker_only': 'true'} if method == 'POST' else not q)
     if route == '/api/sessions/wake':
         ids = body.get('sessionIds')
-        return (not q and set(body) == {'sessionIds', 'source', 'clientMessageId'}
+        return (not q and set(body) in ({'sessionIds', 'source', 'clientMessageId'}, {'sessionIds', 'source', 'clientMessageId', 'expectedIncident'})
+                and ('expectedIncident' not in body or isinstance(body['expectedIncident'], dict) and bool(body['expectedIncident']))
                 and isinstance(ids, list) and len(ids) == 1 and isinstance(ids[0], str) and ids[0] in profile['sessions']
                 and body['source'] == 'automation' and isinstance(body['clientMessageId'], str)
                 and 0 < len(body['clientMessageId']) <= 256)
@@ -366,6 +367,7 @@ def bind(runtime, root):
             keys = ('id', 'adapter', 'workerId', 'workerStatus', 'historyEpoch',
                     'historyRevision', 'queuePaused', 'illegalOffline')
             result = {key: detail[key] for key in keys if key in detail}
+            result['currentIncident'] = detail.get('currentIncident')
             last = detail.get('lastResult')
             if isinstance(last, dict):
                 keys = ('status', 'terminalKey', 'workerId', 'generation', 'taskSeq',

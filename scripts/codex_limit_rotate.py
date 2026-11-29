@@ -98,6 +98,16 @@ class Pan:
             "source": "automation", "clientMessageId": key, "expectedVersion": version,
         })
 
+    def enqueue_incident(self, sid, key, expected_incident):
+        response = self.request("POST", "/api/sessions/wake", {
+            "sessionIds": [sid], "source": "automation", "clientMessageId": key,
+            "expectedIncident": expected_incident})
+        results = response.get("results")
+        if (response.get("ok") is not True or not isinstance(results, list) or len(results) != 1
+                or not isinstance(results[0], dict) or results[0].get("sessionId") != sid):
+            raise Uncertain("incident continuation receipt unconfirmed")
+        return results[0]
+
     def events(self, cursor):
         return self.get(f"/api/automation/events?after={cursor}&limit={PAGE}")
 
@@ -183,10 +193,29 @@ def valid_issue(event):
     return {"issueId": p["issueId"], "correlation": c}
 
 
+def quota_incident(issue, detail):
+    incident = detail.get("currentIncident")
+    if not isinstance(incident, dict) or detail.get("illegalOffline") is not True:
+        return None
+    structured = incident.get("runtimeIssue")
+    if (not isinstance(structured, dict) or structured.get("issueId") != issue["issueId"]
+            or structured.get("correlation") != issue["correlation"]
+            or (structured.get("adapter"), structured.get("classification"), structured.get("confidence")) !=
+               ("codex", "codex_quota_exhausted", "structured")
+            or not isinstance(incident.get("id"), str) or not incident["id"]
+            or type(incident.get("operationRevision")) is not int
+            or incident.get("terminalKey") != (detail.get("lastResult") or {}).get("terminalKey")
+            or incident.get("historyEpoch") != detail.get("historyEpoch")):
+        return None
+    return incident
+
+
 def correlate(issue, detail):
     """Return matched, pending, or stale; no prose or generic 429 inference."""
     c = issue["correlation"]
     if detail.get("id") != c["sessionId"] or detail.get("adapter") != "codex":
+        return "stale"
+    if detail.get("illegalOffline") is True and not quota_incident(issue, detail):
         return "stale"
     last = detail.get("lastResult")
     if not isinstance(last, dict):
@@ -209,8 +238,10 @@ def correlate(issue, detail):
         return "stale"
     if (not isinstance(last.get("historyEpoch"), str) or not last["historyEpoch"]
             or type(last.get("historyRevision")) is not int
+            or type(detail.get("historyRevision")) is not int
+            or detail["historyRevision"] < last["historyRevision"]
             or detail.get("historyEpoch") != last["historyEpoch"]
-            or detail.get("historyRevision") != last["historyRevision"]):
+            or (detail.get("historyRevision") != last["historyRevision"] and not quota_incident(issue, detail))):
         return "stale"
     return "matched"
 
@@ -370,14 +401,27 @@ def observe(api, ledger):
                 inventory = api.inventory()
                 c = issue["correlation"]
                 target = inventory.get(c["sessionId"])
-                if not target or target["workerId"] != c["workerId"] or target["generation"] != c["generation"]:
+                incident = quota_incident(issue, detail)
+                if incident:
+                    candidate = {"trigger": issue, "terminalKey": terminal_key,
+                        "targetSessionId": detail["id"], "historyEpoch": last.get("historyEpoch"),
+                        "historyRevision": last.get("historyRevision"), "incident": incident}
+                    active = next((b for b in reversed(state["batches"])
+                        if b["status"] in {"observed_only", "waiting_reset", "restarting"}
+                        and b.get("targets") and all(t.get("incident") for t in b["targets"])), None)
+                    if active is None:
+                        state["batches"].append({"targets": [candidate], "workers": {}, "status": "observed_only"})
+                    else:
+                        active["targets"].append(candidate)
+                elif not target or target["workerId"] != c["workerId"] or target["generation"] != c["generation"]:
                     outcome = "stale"
                 else:
                     candidate = {"trigger": issue, "terminalKey": terminal_key,
                         "targetSessionId": detail["id"], "historyEpoch": last.get("historyEpoch"),
                         "historyRevision": last.get("historyRevision")}
                     active = next((b for b in reversed(state["batches"])
-                                   if b["status"] in {"observed_only", "waiting_reset", "restarting"}), None)
+                                   if b["status"] in {"observed_only", "waiting_reset", "restarting"}
+                                   and not any(t.get("incident") for t in b.get("targets", []))), None)
                     if active is None:
                         state["batches"].append({"targets": [candidate], "workers": inventory,
                                                  "status": "observed_only"})
@@ -616,6 +660,31 @@ def reconcile(api, bridge, ledger, now=time.time):
                 continue
             sid = target["targetSessionId"]
             detail = api.session(sid)
+            if target.get("incident"):
+                if (quota_incident(target["trigger"], detail) != target["incident"]
+                        or correlate(target["trigger"], detail) != "matched" or detail.get("queuePaused") is not False):
+                    target["continuation"] = {"status": "skipped_changed_or_blocked"}
+                    ledger.save()
+                    continue
+                key = "codex-limit:" + hashlib.sha256((sid + "\0" + target["terminalKey"]).encode()).hexdigest()
+                target["continuation"] = {"status": "dispatching", "clientMessageId": key}
+                ledger.save()
+                try:
+                    result = api.enqueue_incident(sid, key, target["incident"])
+                except AuthDenied:
+                    target["continuation"]["status"] = "unknown"
+                    ledger.save()
+                    raise
+                except Exception:
+                    target["continuation"]["status"] = "unknown"
+                    ledger.save()
+                    continue
+                queued = result.get("status") == "queued" and isinstance(result.get("queueItemId"), str) and bool(result["queueItemId"])
+                target["continuation"]["status"] = "queued" if queued else "unknown"
+                if queued:
+                    target["continuation"]["queueItemId"] = result["queueItemId"]
+                ledger.save()
+                continue
             if not _continuation_safe(detail, target):
                 target["continuation"] = {"status": "skipped_changed_or_blocked"}
                 ledger.save()

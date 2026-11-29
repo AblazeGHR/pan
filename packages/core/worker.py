@@ -327,6 +327,7 @@ class Worker:
     _stream_raw_spill: object | None = None
     _stream_raw_line_count: int = 0
     _host_exit_illegal: bool = False
+    _policy_stop_pending: bool = False
     _terminal_handled: bool = False
     # 已完成的协议序列化快照（仅兼容旧测试/嵌入方，队列真源仍在 Session）。
     _current_serialized: bytes | None = None
@@ -2252,6 +2253,14 @@ async def _persist_terminal_state_locked(
     # worker.result and idle broadcasts, as required by the terminal contract.
     outcome = _sess.DurableOutcome()
     terminal_owner = _offline.owner(w)
+    from . import terminal_behavior
+    from .config import load_config
+    selected = terminal_behavior.matched_illegal_types((error_context or {}).get("cli_raw"),
+        (load_config().get("ui") or {}).get("terminalBehavior")) if status == "error" else []
+    policy_terminal = {"terminalKey": terminal_key, "historyEpoch": history_epoch,
+        "types": selected, "policy": terminal_behavior.normalize((load_config().get("ui") or {}).get("terminalBehavior"))["illegalByErrorType"],
+        "runtimeIssue": {key: value for key, value in ((report_diagnostic or {}).get("runtimeIssue") or {}).items()
+                         if key in {"issueId", "correlation", "adapter", "classification", "confidence"}}} if selected else None
     offline_before = (s.legal_offline, s.offline_run)
     rolled_back = False
     def rollback_terminal():
@@ -2270,7 +2279,7 @@ async def _persist_terminal_state_locked(
         w.status = status
     try:
         await _flush_history_now(w, outcome=outcome, rollback=rollback_terminal,
-                                 offline_identity=terminal_owner)
+                                 offline_identity=terminal_owner, policy_terminal=policy_terminal)
     except BaseException:
         if outcome.succeeded:
             # Cancellation still propagates, but the authoritative ticket
@@ -2282,6 +2291,7 @@ async def _persist_terminal_state_locked(
         raise
     w.status = status
     w._terminal_handled = True
+    w._policy_stop_pending = bool(policy_terminal)
     return {
         "autoReportAdmission": copy.deepcopy(w._auto_report_admission or {"version": 1, "inputs": [], "enabled": False}),
         "taskSeq": task_seq,
@@ -2362,10 +2372,27 @@ def _finish_terminal_bookkeeping(w: Worker, terminal: dict) -> None:
     w._auto_report_admission = None
     w._prompt_ref = None
     w.last_activity = time.monotonic()
-    _signal_task_done(w)
-    _maybe_restart_pending(w)
+    if w._policy_stop_pending:
+        asyncio.create_task(_stop_policy_worker(w), name="terminal-policy-stop:" + w.worker_id)
+    else:
+        _signal_task_done(w)
+        _maybe_restart_pending(w)
     if terminal.get("enrichmentKey"):
         _schedule_usage_enrichment(w.session_id)
+
+
+async def _stop_policy_worker(w):
+    # Capture the Worker object as well as its ID: IDs can be reused before
+    # this task acquires the existing lifecycle lock.
+    if workers.get(w.worker_id) is not w or not w._policy_stop_pending:
+        return
+    try:
+        error = await kill_worker(w.worker_id)
+    except Exception:
+        _log.exception("[Worker %s] policy stop failed; original owner retained", w.worker_id)
+        return
+    if error:
+        _log.error("[Worker %s] policy stop unconfirmed: %s", w.worker_id, error)
 
 
 def _runtime_stopped(w: Worker) -> bool:
@@ -2853,7 +2880,7 @@ async def _flush_history_loop(w: Worker) -> None:
 
 async def _flush_history_now(
     w: Worker, *, outcome: _sess.DurableOutcome | None = None, rollback=None,
-    offline_identity: dict | None = None,
+    offline_identity: dict | None = None, policy_terminal: dict | None = None,
 ) -> None:
     """立即落盘（result 处理 / worker 退出 / kill / 重启前调用），保证缓冲块不丢。
 
@@ -2882,7 +2909,13 @@ async def _flush_history_now(
                     for key, value in _offline.snapshot(s).items():
                         setattr(candidate, key, value)
                     _offline.attach_foreground(candidate)
-                    if not w._host_exit_illegal:
+                    if policy_terminal:
+                        if not _offline.same_owner(candidate.offline_run, offline_identity) or candidate.offline_run.get("executionSeq") != offline_identity.get("executionSeq"):
+                            raise RuntimeError("Policy terminal has no matching execution owner")
+                        _offline.detect(candidate, "terminal/error-policy", identity=offline_identity,
+                            eligible=lambda item: _is_dispatchable(item) and _message_locks.source(item) is None,
+                            remember=lambda item: _remember_offline_lock(candidate, item), policy_terminal=policy_terminal)
+                    elif not w._host_exit_illegal:
                         _offline.finish(candidate, offline_identity, reason="task/safe-terminal")
                     offline_values = _offline.snapshot(candidate)
                 _sess._save_body(s, offline_override=offline_values)
@@ -4717,6 +4750,16 @@ def _queue_item_locked(item) -> bool:
     )
 
 
+def _policy_queue_eligible(s, item):
+    current = find_worker_by_session(s.id)
+    for batch in s.illegal_batches.values():
+        if not batch.get("policyTerminal") or batch.get("recovered"):
+            continue
+        if current is not None and _offline.same_owner(batch.get("run"), _offline.owner(current)):
+            return False
+    return True
+
+
 def queue_item_eligible(s, item, *, queued: bool = True) -> bool:
     """Shared own-queue and final handoff gates; lock sources are authoritative.
 
@@ -4726,6 +4769,7 @@ def queue_item_eligible(s, item, *, queued: bool = True) -> bool:
     """
     return (s is not None and isinstance(item, dict)
             and not getattr(s, "queue_paused", False) and not _native_handoff_blocked(s)
+            and _policy_queue_eligible(s, item)
             and _queue_item_kind(item) is not None
             and not _queue_item_locked(item)
             and not queue_item_edit_locked(s, _queue_item_id(item))
@@ -6221,10 +6265,16 @@ def _stage_new_queue_item(s, item: dict, *, wake: bool = False) -> None:
 
 
 async def _append_new_queue_item(s, item: dict, *, wake: bool = False,
-                                 metadata: dict | None = None, conditional_guard=None) -> dict:
+                                 metadata: dict | None = None, conditional_guard=None, expected_incident=None) -> dict:
     # queue_lock is held by caller. Stage before atomic replacement so an
     # unrelated metadata writer cannot persist an unlocked new Illegal row.
     def stage(candidate):
+        if expected_incident is not None and not _offline.incident_matches(candidate, expected_incident):
+            raise RuntimeError("Incident changed before Wake commit")
+        if wake:
+            for batch in candidate.illegal_batches.values():
+                if not batch.get("recovered"):
+                    batch["wakeAuthorized"] = True
         for key, value in (metadata or {}).items():
             setattr(candidate, key, copy.deepcopy(value))
         _stage_new_queue_item(candidate, item.copy(), wake=wake)
@@ -10736,7 +10786,7 @@ async def _persist_task_item(s, text: str, source: str, seq: int | None,
                              locked: bool = False, wake: bool = False,
                              auto_force: bool = True,
                              source_plugin_id: str | None = None,
-                             conditional_guard=None) -> tuple[dict | None, str | None]:
+                             conditional_guard=None, expected_incident=None) -> tuple[dict | None, str | None]:
     """Durably append one task, atomically with the browser receipt ledger.
 
     ``auto_force=False`` is used by the explicit Force branches, which already
@@ -10817,7 +10867,7 @@ async def _persist_task_item(s, text: str, source: str, seq: int | None,
         metadata["active_task_id"] = task_id
     try:
         item = await _append_new_queue_item(s, item, wake=wake, metadata=metadata,
-                                           conditional_guard=conditional_guard)
+                                           conditional_guard=conditional_guard, expected_incident=expected_incident)
     except ConditionalSnapshotConflict:
         raise
     except Exception as exc:
@@ -10935,7 +10985,7 @@ async def conditional_wake_session(session_id, *, client_message_id, expected_ve
 
 
 async def wake_session(session_id: str, *, client_message_id: str | None = None,
-                       source: str = "user", source_session_id: str | None = None) -> dict:
+                       source: str = "user", source_session_id: str | None = None, expected_incident=None) -> dict:
     """Explicit wake: enqueue, release only its Illegal lock and place first.
 
     Persist all three in one ordered write. A repeated receipt never moves or
@@ -10946,7 +10996,7 @@ async def wake_session(session_id: str, *, client_message_id: str | None = None,
         return {"status": "error", "result": f"Session {session_id} not found"}
     async with queue_lock(session_id):
         item, error = await _persist_task_item(s, configured_wake_message(), source,
-            None, None, client_message_id, source_session_id, wake=True, auto_force=False)
+            None, None, client_message_id, source_session_id, wake=True, auto_force=False, expected_incident=expected_incident)
         if error:
             return {"status": "error", "result": error}
         item_id = _queue_item_id(item) if item else None
