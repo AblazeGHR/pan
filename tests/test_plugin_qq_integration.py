@@ -63,7 +63,8 @@ def test_all_seven_qq_tools_keep_legacy_wire_contract(mode, upstream, tmp_path, 
         manifest = load_manifests(["manifest.json", "packages/mcp/manifest.json"])
         catalog = Catalog(manifest)
         binding = {"plugin_id": "qq", "enabled": True, "mode": mode}
-        session = sess.Session(id="ses_qq_fixture", name="QQ fixture", adapter_config={"plugin_bindings": [binding]})
+        session = sess.Session(id="ses_qq_fixture", name="QQ fixture", adapter_config={"plugin_bindings": [
+            binding, {"plugin_id": "pan", "enabled": True, "mode": "standalone"}]})
         runtime = Runtime(lambda: manifest, lambda sid: session if sid == session.id else None)
         # bind/unbind now cross the private Core IPC gate. The upstream is
         # still the owned wire recorder, reached through the real permit layer.
