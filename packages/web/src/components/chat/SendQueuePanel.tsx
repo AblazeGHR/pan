@@ -129,7 +129,7 @@ export function SendQueuePanel({ nativeMode = false, onNewRemindingCard, remindi
   const selectedAdapter = useSessionStore((state) => state.sessions.find((session) => session.id === state.currentSessionId)?.adapter);
   const selectedTransportAllowsSteer = useSessionStore((state) => {
     const selected = state.sessions.find((session) => session.id === state.currentSessionId);
-    return selected?.outputMode !== 'oneshot' && !(selected?.adapter === 'cbc' && selected.nativeControl);
+    return !(selected?.adapter === 'cbc' && selected.nativeControl);
   });
   const supportsSteer = useAdapterStore((state) => !nativeMode && selectedTransportAllowsSteer && state.adapters.some((adapter) => adapter.name === selectedAdapter && adapter.supportsSteer === true));
   const runtimeWorker = useWorkerStore((state) => sessionId ? state.workers[sessionId] : undefined);

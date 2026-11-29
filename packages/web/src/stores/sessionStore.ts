@@ -218,7 +218,6 @@ interface SessionStore {
       permissionMode?: string;
       alwaysThinkingEnabled?: boolean;
       effort?: string;
-      outputMode?: string;
       modelContextWindow?: number;
       modelAutoCompactTokenLimit?: number;
       systemPrompt?: string;
@@ -481,7 +480,6 @@ const SESSION_SETTING_KEYS = [
   'permissionMode',
   'alwaysThinkingEnabled',
   'effort',
-  'outputMode',
   'modelContextWindow',
   'modelAutoCompactTokenLimit',
 ] as const satisfies readonly (keyof Session)[];

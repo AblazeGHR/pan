@@ -1,7 +1,7 @@
 """Deterministic local provider for session-error-log E2E tests.
 
-Supports CBC stream mode (stdin stream-json) and CBC one-shot mode (prompt as
-the last argv).  No network, no real model.
+Drives CBC stream mode (stdin stream-json) only; the retired Oneshot
+(prompt-as-last-argv) mode is no longer exercised.  No network, no real model.
 """
 
 from __future__ import annotations
@@ -171,30 +171,16 @@ def _handle(text: str, mode: str) -> None:
         _emit({"type": "result", "is_error": False, "cancelled": True,
                "result": ""})
         return
-    if "oneshot-error" in text:
-        # CBC exits 0 on a structured error and emits no result event.
-        _emit({"type": "error", "error": {
-            "message": "oneshot structured failure\n第二行",
-            "type": "invalid_session",
-            "code": "resume_not_found",
-            "status": 404,
-            "retryable": False,
-        }})
-        return
     _assistant(f"ack:{text}")
     _emit({"type": "result", "is_error": False, "result": text})
 
 
 def main() -> None:
-    mode = "stream" if "--input-format" in sys.argv else "oneshot"
+    mode = "stream"
     _append({"kind": "init", "mode": mode, "argv": sys.argv[1:],
              "pid": os.getpid(), "at": time.time()})
     _emit({"type": "system", "subtype": "init",
            "session_id": f"fake-{os.getpid()}", "model": "fake-model"})
-    if mode == "oneshot":
-        text = sys.argv[-1] if len(sys.argv) > 1 else ""
-        _handle(text, mode)
-        return
     # stdin is Pan's UTF-8 stream-json.  Use the binary stream so a cp936
     # default text encoding cannot corrupt or reject Chinese prompts.
     for raw in sys.stdin.buffer:

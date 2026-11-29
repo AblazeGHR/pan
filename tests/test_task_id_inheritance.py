@@ -141,7 +141,6 @@ def test_inherited_send_does_not_consume_formal_assign_idempotency(monkeypatch):
     _reset()
 
 
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
 def test_report_uses_the_task_id_carried_by_the_current_input(monkeypatch):
     """A report is paired from the current queue item, not old task state."""
     _reset()
@@ -158,8 +157,7 @@ def test_report_uses_the_task_id_carried_by_the_current_input(monkeypatch):
             current_worker.worker_id)
 
     monkeypatch.setattr(_sess, "save_async", no_save)
-    monkeypatch.setattr(worker, "_consumer_oneshot", fake_consumer)
-    monkeypatch.setattr(worker, "resolve_execution_mode", lambda *_: "oneshot")
+    monkeypatch.setattr(worker, "_consumer_stream", fake_consumer)
     s, w = _setup()
     manager = _sess.Session(id="ses-manager", name="manager")
     s.managed_by = manager.id

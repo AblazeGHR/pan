@@ -1,4 +1,4 @@
-"""Session Template manifest-save and one-shot creation contract tests."""
+"""Session Template manifest-save and single Session creation contract tests."""
 
 from __future__ import annotations
 

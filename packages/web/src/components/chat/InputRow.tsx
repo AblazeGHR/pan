@@ -1957,7 +1957,6 @@ export function InputRow() {
         : (validEffortValues[0] ?? '');
   const canSteer =
     (steerCapability ?? currentSession?.adapter === 'codex') &&
-    currentSession?.outputMode !== 'oneshot' &&
     !(currentSession?.adapter === 'cbc' && currentSession.nativeControl) &&
     currentWorker?.status === 'running' &&
     !!currentWorker.id;

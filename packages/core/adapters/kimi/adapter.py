@@ -61,9 +61,9 @@ class KimiAdapter:
     # native --agent-file without putting the prompt body in argv.
     supports_spawn_system_prompt_file = True
 
-    # 执行模式（adapter-p1-oneshot.md）：kimi 用 wrapper 长驻，worker 只走
-    # stream；wrapper 内部逐条 `kimi -p` 的一次性语义对 worker 透明，故不暴露
-    # oneshot。oneshot_args 不会被调用，返回 [] 作为防御兜底。
+    # 执行模式：kimi 用 wrapper 长驻，worker 只走 stream。worker 不再有 Oneshot
+    # 逐任务执行路径；wrapper 内部逐条 `kimi -p` 的一次性调用对 worker 透明，
+    # 属于 Stream 实现细节，不是执行模式。
     execution_modes = ["stream"]
 
     # Native control（Terminal TUI）能力位：真实传输是 native_adapter 的 PTY
@@ -143,9 +143,8 @@ class KimiAdapter:
         cls._cached_models = None
 
     # kimi `-S <id>` 恢复上下文但不重放历史事件（与 cbc --resume 的差异：
-    # cbc 续写 JSONL 且 worker 在 one-shot MCP 路径 resume；kimi 仅恢复对话
-    # 上下文，无 init 事件回放）。语义上等价于 cbc resume，故置 True 让 worker
-    # 在 one-shot MCP 路径 resume，stream 路径由 wrapper 自己 -S（§4.8）。
+    # cbc 续写 JSONL；kimi 仅恢复对话上下文，无 init 事件回放）。语义上等价于
+    # cbc resume，故置 True；stream 路径的 resume 由 wrapper 自己 -S（§4.8）。
     # 2026-10-24 kimi 2.3.1 实测复核：-S resume 上下文完整保留（二轮问答可见
     # 一轮的 assistant 消息）；resume_hint 事件另广告 `kimi -r <id>`（等价入口）。
     supports_resume = True
@@ -236,11 +235,6 @@ class KimiAdapter:
         if extra_args:
             args.extend(extra_args)
         return args
-
-    def oneshot_args(self, s: Session, text: str) -> list[str]:
-        # kimi 的 worker 驱动方式只有 stream（wrapper 长驻），never 进入 oneshot
-        # 路径，故返回 []（防御兜底，详见 execution_modes 注释）。
-        return []
 
     def mcp_args(self, s: Session) -> list[str]:
         """MCP 注入（方案 C：KIMI_CODE_HOME 隔离 HOME）。
@@ -352,7 +346,7 @@ class KimiAdapter:
     def extract_assistant_blocks(self, event: dict) -> list[dict]:
         blocks: list[dict] = []
 
-        # ── flat string content (one-shot -p mode) ──
+        # ── flat string content（wrapper 内部单次 `kimi -p` 调用的输出形态）──
         content = event.get("content")
         if isinstance(content, str):
             role = event.get("role", "")

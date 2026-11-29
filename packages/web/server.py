@@ -77,6 +77,7 @@ from packages.core.adapters import (
     provider_kwargs,
     adapter_supports_native_control,
 )
+from packages.core.adapters.resolution import available_execution_modes
 from packages.core.adapters.validation import (
     AdapterCapabilityError,
     is_valid_model,
@@ -2536,8 +2537,11 @@ def _session_to_api(
         # Currently-enabled MCP server names (extracted from the adapter_config
         # mcp_servers list of config dicts, each carrying a "name" key).
         **_session_plugin_fields(s),
+        # Legacy read-only projection: Oneshot execution is retired, so a
+        # persisted output_mode="oneshot" is reported as what it actually runs
+        # as (stream). The value is never offered back as a selectable mode.
         "outputMode": "stream" if ac.get("output_mode") == "oneshot" else ac.get("output_mode"),
-        "executionModes": [mode for mode in a.execution_modes if mode != "oneshot"],
+        "executionModes": available_execution_modes(a),
         "gameId": s.game_id,
         # Bounded, raw summary projection.  The full view keeps its existing
         # history/attachment behavior; these fields let metadata/detail
@@ -3410,16 +3414,12 @@ def _build_session_params(
     for api_key, native_key in _CODEX_CONTEXT_SETTING_KEYS:
         if api_key in data and data[api_key] is not None:
             params["adapter_config"][native_key] = data[api_key]
-    # Optional worker execution mode ("stream" | "oneshot"); validated against
-    # the adapter's execution_modes. Unset/"auto" = automatic (existing behaviour).
+    # Legacy "outputMode" field: Oneshot execution is retired, so a new Session
+    # can no longer select an execution mode. An explicit value is still
+    # validated (a retired/unknown value is rejected) but never persisted.
     raw_mode = data.get("outputMode")
     if raw_mode not in (None, "", "auto"):
-        allowed = [mode for mode in a.execution_modes if mode != "oneshot"]
-        if raw_mode not in allowed:
-            raise ValueError(
-                f"outputMode must be one of {allowed} for adapter '{a.name}', got {raw_mode!r}"
-            )
-        params["adapter_config"]["output_mode"] = raw_mode
+        validate_output_mode(a, str(raw_mode))
 
     # An explicit mcpServers array is a one-time override for this creation:
     # [] deliberately disables MCP, while omission keeps the current template
@@ -3962,31 +3962,27 @@ def _apply_mcp_servers(s: sess.Session, server_names, force: bool = False) -> No
         s.set_adapter_field(key, ac[key])
 
 
-_VALID_OUTPUT_MODES = ("stream",)
-
-
 def _apply_output_mode(s: sess.Session, mode):
-    """Apply outputMode: worker execution channel ("stream" | "oneshot").
+    """历史 "outputMode" 写入口的兼容守卫。
 
-    - "stream": long-running stream-json process; if MCP is also enabled,
-      the process is spawned with --mcp-config (stream + MCP, cbc >= 2.137.0).
-    - "oneshot": per-task one-shot cbc process (legacy MCP path).
-    - None/""/"auto" clears the field -> automatic (按 adapter 默认解析，
-      见 packages/core/adapters/resolution.py:resolve_execution_mode)。
+    Oneshot 执行模式已彻底退役，执行模式不再是可配置项：每个 Worker 都是
+    stream Worker（长驻 stream-json 进程；启用 MCP 时以 --mcp-config spawn）。
 
-    校验：mode 必须 ∈ 该 adapter 的 execution_modes，否则拒绝（避免"不可能"的
-    配置，如给 one-shot-only adapter 设 stream）。adapter-architecture P1 建议 4。
+    因此：
+
+    - ``None`` / ``""`` / ``"auto"``：无操作；
+    - 其他显式值：只按 adapter 当前可用模式校验（退役的 ``"oneshot"`` 和任意
+      未知值被拒绝），校验通过也**不持久化**——旧数据里的历史值留在原处，由
+      ``resolve_execution_mode`` 收敛为 stream（不做数据迁移）。
     """
     if mode in (None, "", "auto"):
-        s.adapter_config.pop("output_mode", None)
         return
     a = get_adapter(s.adapter)
-    allowed = [value for value in getattr(a, "execution_modes", _VALID_OUTPUT_MODES) if value != "oneshot"]
+    allowed = available_execution_modes(a)
     if mode not in allowed:
         raise ValueError(
             f"outputMode must be one of {allowed} for adapter '{a.name}', got {mode!r}"
         )
-    s.set_adapter_field("output_mode", mode)
 
 
 async def _open_takeover_terminal(w, cmd, cwd, generation):
@@ -9403,7 +9399,7 @@ async def api_session_queue_order_route(session_id: str, data: dict):
 async def api_session_queue_paused(session_id: str, data: dict):
     """Pause this Session's entire queue without changing any item locks.
 
-    queue_lock also surrounds CLI write/drain and one-shot process creation.
+    queue_lock also surrounds the CLI stdin write/drain hand-off.
     Success therefore linearizes after every handoff already in that section
     and before every not-yet-started handoff, including reserved rows.
     """
@@ -10074,7 +10070,6 @@ async def _update_session_settings(session_id: str, data: dict):
     changing_plugins = "pluginBindings" in data or "mcpServers" in data
     previous_config = copy.deepcopy(s.adapter_config) if changing_plugins else None
     old_mcp_servers = s.adapter_config.get("mcp_servers")
-    old_output_mode = s.adapter_config.get("output_mode")
     try:
         if changing_plugins:
             def prepare_plugins():
@@ -10093,10 +10088,8 @@ async def _update_session_settings(session_id: str, data: dict):
             s.adapter_config = previous_config
         return {"error": str(e)}
     new_mcp_servers = s.adapter_config.get("mcp_servers")
-    new_output_mode = s.adapter_config.get("output_mode")
-    # MCP servers 增删或执行模式切换都需要重启 worker 才生效
-    require_restart = (old_mcp_servers != new_mcp_servers
-                       or old_output_mode != new_output_mode)
+    # MCP servers 增删需要重启 worker 才生效
+    require_restart = old_mcp_servers != new_mcp_servers
     if previous_config is not None:
         def enabled_action_groups(config):
             return {b['plugin_id'] for b in config.get('plugin_bindings', [])
@@ -10523,8 +10516,9 @@ async def _api_session_handoff_new(session_id: str, data: dict):
             }],
         }
     # 跨 adapter 复制设置时，清洗 adapter_config：源 adapter 的 effort /
-    # thinking / output_mode / maxThinkingTokens 对新 adapter 不成立的降级为
-    # 默认（复制残值的既有降级语义；显式传参已在上面硬校验）。
+    # thinking / maxThinkingTokens 对新 adapter 不成立的降级为默认（复制残值
+    # 的既有降级语义；显式传参已在上面硬校验）。退役执行模式的遗留
+    # output_mode 不随复制传递。
     if switched and copy_settings:
         b.adapter_config = sanitize_adapter_config(
             new_adapter_name, b.adapter_config, model=b.model)
@@ -11529,7 +11523,7 @@ async def api_adapter_config(adapter: str = "cbc"):
         "permissionModes": a.permission_modes,
         "defaultPermissionMode": a.default_permission_mode,
         "supportedSettings": getattr(a, "supported_settings", ["model", "permissionMode", "thinking", "effort"]),
-        "executionModes": [mode for mode in a.execution_modes if mode != "oneshot"],
+        "executionModes": available_execution_modes(a),
     }
 
 
@@ -11554,7 +11548,12 @@ async def api_list_adapters():
 
 # ── App settings (config.json ui) ──
 
-_NEW_SESSION_DEFAULT_KEYS = {"adapter", "outputMode", "sessionTemplate", "workdir"}
+# Required keys of the New Session defaults document. "outputMode" is a legacy
+# key from the retired Oneshot execution mode: it is still tolerated (validated
+# and preserved verbatim so existing config.json values need no migration) but
+# it is no longer a choice and never selects an execution path.
+_NEW_SESSION_DEFAULT_KEYS = {"adapter", "sessionTemplate", "workdir"}
+_LEGACY_NEW_SESSION_DEFAULT_KEYS = {"outputMode"}
 
 
 @app.get("/api/new-session-defaults")
@@ -11566,12 +11565,13 @@ async def api_get_new_session_defaults():
 @app.put("/api/new-session-defaults")
 async def api_put_new_session_defaults(data: dict):
     """Strictly validate and atomically persist New Session form defaults."""
-    unknown = set(data) - _NEW_SESSION_DEFAULT_KEYS - {"pluginBindings"}
+    accepted = _NEW_SESSION_DEFAULT_KEYS | _LEGACY_NEW_SESSION_DEFAULT_KEYS
+    unknown = set(data) - accepted - {"pluginBindings"}
     missing = _NEW_SESSION_DEFAULT_KEYS - set(data)
     if unknown or missing:
         raise HTTPException(
             status_code=400,
-            detail=f"Expected exactly {sorted(_NEW_SESSION_DEFAULT_KEYS)}; "
+            detail=f"Expected exactly {sorted(accepted)}; "
             f"missing={sorted(missing)}, unknown={sorted(unknown)}",
         )
 
@@ -11583,7 +11583,7 @@ async def api_put_new_session_defaults(data: dict):
     except KeyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    output_mode = data["outputMode"]
+    output_mode = data.get("outputMode", "")
     if not isinstance(output_mode, str):
         raise HTTPException(status_code=400, detail="outputMode must be a string")
     if output_mode:
@@ -11616,10 +11616,18 @@ async def api_put_new_session_defaults(data: dict):
 
     defaults = {
         "adapter": adapter_name,
-        "outputMode": output_mode,
         "sessionTemplate": template_name,
         "workdir": workdir.strip(),
     }
+    if "outputMode" in data:
+        # Explicitly supplied: echo the validated value verbatim ("" or stream).
+        defaults["outputMode"] = output_mode
+    else:
+        # Callers no longer choose an execution mode; keep a previously stored
+        # legacy value untouched instead of rewriting existing config data.
+        previous = read_config_file().get("new_session_defaults")
+        if isinstance(previous, dict) and isinstance(previous.get("outputMode"), str):
+            defaults["outputMode"] = previous["outputMode"]
     if "pluginBindings" in data:
         try:
             defaults["pluginBindings"] = _plugin_catalog().bindings(data["pluginBindings"])

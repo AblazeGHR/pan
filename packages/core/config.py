@@ -57,8 +57,8 @@ DEFAULT_CONFIG: dict = {
     },
     # Worker 生命周期管理
     "worker": {
-        # 静默超时（秒）：running/queued 状态下持续无任何 stdout 输出超过该值时 kill。
-        # stream 模式由 watchdog 判定；MCP one-shot 模式由读取超时承担（同一配置）。
+        # 静默超时（秒）：running/queued 状态下持续无任何 stdout 输出超过该值时 kill
+        # （stream Worker 由 watchdog 判定；任务运行时长另有 task_timeout_sec）。
         "timeout_sec": 300,
         # 空闲回收（秒）：idle 状态（任务完成）持续超过该值时回收进程。held/zombie 跳过。
         "idle_sec": 300,

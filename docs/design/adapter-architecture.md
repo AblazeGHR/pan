@@ -1,6 +1,6 @@
 # Pan CLI Adapter 抽象层架构研究
 
-> 状态：研究结论 + **P0 三项已全部落地**（P0-1 共享 MCP helper `adapters/mcp.py` / P0-2 sessions provider 化 `SessionsProvider` Protocol + registry / P0-3 本文 §8 模式差异表）；P1 执行模式显式化亦已实现（`execution_modes` + `oneshot_args`，见 adapter-p1-oneshot.md）。2026-08-27 更新：claude / codex adapter 已接入；2026-10-24 更新：dsh adapter 已接入（共 6 个，dsh 细节见 [dsh-adapter.md](dsh-adapter.md)）；kimi 按 2.3.1 实测复核并修复，阶段 2 Terminal TUI 落地（PTY + wire 事实，无 steer，见 kimi-adaptation.md §8/§9）。native control 门禁已改为 adapter 能力位 `supports_native_control`（codex/cbc/kimi），不再是硬编码 adapter 名集合。
+> 状态：研究结论 + **P0 三项已全部落地**（P0-1 共享 MCP helper `adapters/mcp.py` / P0-2 sessions provider 化 `SessionsProvider` Protocol + registry / P0-3 本文 §8 模式差异表）；P1 执行模式显式化为 `execution_modes`。**2026-11-30：Oneshot 执行模式已彻底退役**（`oneshot_args` / `_consumer_oneshot` 已删除，`execution_modes` 恒为 `["stream"]`），见 [退役记录](../archive/oneshot-execution-retirement.md)；本文 §1/§3 中描述 one-shot 路径的段落属于当时的事实记录，仍保留历史设计链接 [adapter-p1-oneshot.md](../archive/adapter-p1-oneshot.md)。2026-08-27 更新：claude / codex adapter 已接入；2026-10-24 更新：dsh adapter 已接入（共 6 个，dsh 细节见 [dsh-adapter.md](dsh-adapter.md)）；kimi 按 2.3.1 实测复核并修复，阶段 2 Terminal TUI 落地（PTY + wire 事实，无 steer，见 kimi-adaptation.md §8/§9）。native control 门禁已改为 adapter 能力位 `supports_native_control`（codex/cbc/kimi），不再是硬编码 adapter 名集合。
 > 日期：2026-08-26（08-27、10-24 更新）
 > 研究问题：adapter 抽象层是否应当增加/改变架构，以适应越来越多的 agent CLI（cbc / kimi / opencode / claude code / gemini cli / codex / aider）。
 > 范围：packages/core/adapters/base.py 协议、worker.py 消费逻辑、server.py 分发点、外部 CLI 调研。
@@ -41,6 +41,8 @@ worker.py 里**三条执行路径 + 一个 cbc 专用判定矩阵**，都不在�
 - `_spawn_process`（:1760）：`cwd=s.workdir`、stdin=PIPE——**假设长驻进程有 stdin**（one-shot 时也建了 stdin pipe 但不用）。
 
 这些用 `hasattr(adapter, 'base_args_stream')` / `hasattr(adapter, 'mcp_args')` 探测协议外方法（worker.py:1207/1210/1223），说明**协议边界已经破了**——`mcp_args`、`base_args_stream` 事实上成了非正式协议成员。
+
+> **历史方案（2026-11-30 已收束）**：下面这两条曾落地为协议成员，其中 `oneshot_args` 已随 Oneshot 退役删除；`execution_modes` 保留，但取值恒为 `["stream"]`。新 adapter 不要再实现 oneshot。
 
 **结论：执行模式值得显式建模。** 但不需要全新的传输层；最小方案是给协议加一个能力字段 + 把 one-shot 拼装搬进 adapter：
 
@@ -139,7 +141,7 @@ cbc sessions（sessions.py）与 kimi sessions（sessions.py）**实现了几乎
 3. **文档沉淀**：本文件即起点——每个 adapter 的模式差异（transport/MCP/storage/resume）记录成表，作为协议外的"约定层"。
 
 ### P1 中风险、下个 adapter（opencode/gemini）落地时做
-4. ~~**执行模式显式化**~~：**已完成（2026-08，commit `275f7e2`）**——协议加 `execution_modes` + `oneshot_args`，worker 去 `hasattr` 探测，见 `docs/design/adapter-p1-oneshot.md`。
+4. ~~**执行模式显式化**~~：**已完成（2026-08，commit `275f7e2`）**——协议加 `execution_modes`；2026-11-30 Oneshot 退役后只剩 stream，详见 `docs/archive/oneshot-execution-retirement.md`。
 5. ~~**MCP 语义分离**~~：**已由 kimi 方案 C（KIMI_CODE_HOME 隔离）取代/覆盖**——kimi `mcp_args` 返回 `--kimi-home`，文件副作用移入 `_prepare_kimi_home`（见 `docs/design/kimi-mcp-solution.md`）。
 
 ### P2 大改动、需立项（仅在确定要接 ACP/serve 时）
@@ -163,7 +165,7 @@ MCP / enrich 的既有差异，接入新 CLI 前先对照本表。表格基于�
 
 | 维度 | cbc | kimi | opencode | claude | codex | dsh |
 |---|---|---|---|---|---|---|
-| **执行模式** | stream 长驻（原生 stdin/stdout）+ one-shot MCP（`base_args_stream`，worker `_consumer_oneshot`）；native = PTY bridge | wrapper 长驻（wrapper.py 内逐条 `kimi -p`）；native = **PTY TUI bridge**（`kimi/native_bridge.py`：ConPTY + wire.jsonl 事实，无 hook；steer 不支持、interrupt=Ctrl+C+wire 回执） | wrapper 长驻（wrapper.py 内逐条 `opencode run`） | stream + oneshot（`--input-format stream-json`；`outputMode=oneshot` 时短进程） | stream 长驻（wrapper.py → 原生 `codex app-server --stdio`，`execution_modes=["stream"]`） | wrapper 长驻（wrapper.py 内逐条 `dsh headless --json`，`execution_modes=["stream"]`） |
+| **执行模式** | stream 长驻（原生 stdin/stdout，可带 `--mcp-config`）；native = PTY bridge | wrapper 长驻（wrapper.py 内逐条 `kimi -p`）；native = **PTY TUI bridge**（`kimi/native_bridge.py`：ConPTY + wire.jsonl 事实，无 hook；steer 不支持、interrupt=Ctrl+C+wire 回执） | wrapper 长驻（wrapper.py 内逐条 `opencode run`） | stream 长驻（`--input-format stream-json`） | stream 长驻（wrapper.py → 原生 `codex app-server --stdio`，`execution_modes=["stream"]`） | wrapper 长驻（wrapper.py 内逐条 `dsh headless --json`，`execution_modes=["stream"]`） |
 | **事件协议** | stdin JSONL `{"type":"user","message":...}`；stdout stream-json（system.init/assistant/result/error） | wrapper stdin JSONL `{"text":text}`；`kimi -p --output-format stream-json`（meta/system.version、meta/session.resume_hint、assistant（含 tool_calls）、2.3.1 新增 `role:"tool"` 结果事件、content.part；wrapper 转发并合成 result） | wrapper stdin JSONL `{"text":text}`；`opencode run --format json`（step_start/text/tool_use/step_finish/error，wrapper 合成 result） | stdin/stdout stream-json（system/assistant/result/error；`--include-partial-messages` 的 `stream_event` 归一化为 Pan 增量事件） | wrapper stdin JSONL → app-server JSON-RPC；原生 agent/reasoning/tool delta 转译为 Pan worker.stream，turn/completed 合成 result | wrapper stdin JSONL `{"text":text}`；`dsh headless --json` NDJSON（session/status/text/thinking/tool_call/tool_result/final/error）归一为 cbc 形状 system.init/assistant，按 turn_end.reason + 退出码合成 result |
 | **session 存储** | JSONL：`~/.codebuddy/projects/<sanitized-cwd>/<sid>.jsonl`（+ `.meta.json`） | wire.jsonl：`~/.kimi-code/sessions/<ws>/session_*/agents/main/wire.jsonl` + `state.json`；索引**双源**：旧 `session_index.jsonl`（仍在追加）+ 2.3.1 的 `sessions/.index-cache/scan.json`（同步更新；新建隔离 home 只有它） | SQLite：`~/.local/share/opencode/opencode.db`（session/message/part 表，事件溯源） | JSONL：`~/.claude/projects/<encoded-cwd>/<sid>.jsonl` | `~/.codex/`：`state_5.sqlite`（threads 元数据，含 rollout_path）+ `sessions/<yyyy>/<mm>/<dd>/rollout-*.jsonl`（完整事件日志） | `$DSH_HOME/sessions/<projectKey(cwd)>/<session-id>/session.v4.jsonl.zstd`（多帧 zstd，header 独占首帧）+ `storages/session_projcache/sessions/<sid>.json`（投影缓存） |
 | **resume / fork** | `--resume <id>` / `--fork-session`（JSONL 复制 + meta.json） | `-S <id>`（恢复上下文、不重放历史；resume_hint 另广告 `-r <id>` 别名）/ **原生 `kimi fork <id> --cwd <wd> -y`**（2.3.1+，自动注册 scan.json + forkedFrom），旧版回退目录复制 | `--session <id>`（wrapper 持有并复用 sessionID）/ SQLite 行复制（parent_id 指向父） | `--resume <id>` / fork 经 JSONL 复制（`sessions.fork_session`） | resume 保留 session（wrapper thread 复用 + `-c` 覆盖 resume 通用）/ fork 物化 rollout 复制并注册新 thread | `--session-id <id>`（未知 id 直接报错）/ 目录复制 + header 改写 + 逐帧重写（实测可被 `--session-id` 采用） |

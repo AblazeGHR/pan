@@ -74,7 +74,6 @@ def test_offline_upgrade_then_downgrade_is_config_only(target, monkeypatch):
     spawn = AsyncMock()
     monkeypatch.setattr(worker, "create_worker", spawn)
     assert request(app, {"enabled": True}).json()["result"] == {"enabled": True, "pendingEnabled": None, "delayedRestart": None}
-    assert s.adapter_config["output_mode"] == "stream"
     assert request(app, {"enabled": False}).json()["result"]["enabled"] is False
     assert "native_control" not in s.adapter_config
     assert spawn.await_count == 0 and s.cli_session_id == "same-thread"
@@ -106,7 +105,7 @@ def test_pending_promotion_is_atomic_and_preserves_other_settings(target, monkey
     assert s.adapter_config == before
     monkeypatch.setattr(session, "save_async", AsyncMock())
     asyncio.run(worker._apply_pending_native_configuration(s))
-    assert s.adapter_config == {"native_control": True, "effort": "high", "output_mode": "stream", "cli_session_id": "same-thread"}
+    assert s.adapter_config == {"native_control": True, "effort": "high", "cli_session_id": "same-thread"}
     assert s.cli_session_id == "same-thread" and s.queue_pending[0]["id"] == "keep-queue"
 
 

@@ -147,101 +147,11 @@ def test_runtime_argv_avoids_cmd_shim():
     print(f"PASS: runtime argv avoids shim → {argv[0]}")
 
 
-# ── oneshot_args structure ──
-
 FAKE_MCP_PATH = "/fake/data/mcp-configs/ses_claudetest.mcp.json"
 
 
 def _patched_mcp_json(path, s):
     return {"pan": {"command": "x"}}
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_oneshot_args_basic():
-    a = ClaudeAdapter()
-    s = _make_session()
-    with patch(
-        "packages.core.adapters.claude.adapter.write_mcp_json", _patched_mcp_json
-    ):
-        args = a.oneshot_args(s, "hello world")
-    # base: -p stream-json verbose
-    assert "-p" in args
-    assert "--output-format" in args
-    assert "stream-json" in args
-    assert "--verbose" in args
-    # no model configured → no --model
-    assert "--model" not in args
-    # default permission mode always injected (non-interactive safety)
-    assert "--permission-mode" in args
-    pm_idx = args.index("--permission-mode")
-    assert args[pm_idx + 1] == "bypassPermissions"
-    # no resume / effort / system-prompt / mcp
-    assert "--resume" not in args
-    assert "--effort" not in args
-    assert "--system-prompt" not in args
-    assert "--mcp-config" not in args
-    # prompt is the LAST arg
-    assert args[-1] == "hello world"
-    print("PASS: oneshot_args basic (default permission, no extras)")
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_oneshot_args_with_model_resume_effort_system_prompt():
-    a = ClaudeAdapter()
-    s = _make_session(
-        adapter_config={"cli_session_id": "real-cli-id", "effort": "high"},
-        model="claude-opus-4-8",
-        system_prompt="You are a helpful assistant.",
-    )
-    with patch(
-        "packages.core.adapters.claude.adapter.write_mcp_json", _patched_mcp_json
-    ):
-        args = a.oneshot_args(s, "do the thing")
-    # model present
-    mi = args.index("--model")
-    assert args[mi + 1] == "claude-opus-4-8"
-    # resume present (cli_session_id set)
-    ri = args.index("--resume")
-    assert args[ri + 1] == "real-cli-id"
-    # effort present
-    ei = args.index("--effort")
-    assert args[ei + 1] == "high"
-    # system_prompt MUST be skipped when resuming (would duplicate as user msg)
-    assert "--system-prompt" not in args
-    assert args[-1] == "do the thing"
-    print("PASS: oneshot_args with model + resume + effort (system_prompt skipped)")
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_oneshot_args_system_prompt_only_when_fresh():
-    a = ClaudeAdapter()
-    s = _make_session(system_prompt="System instructions here.")
-    with patch(
-        "packages.core.adapters.claude.adapter.write_mcp_json", _patched_mcp_json
-    ):
-        args = a.oneshot_args(s, "first message")
-    # fresh session (no cli_session_id) → system-prompt injected
-    assert "--system-prompt" in args
-    spi = args.index("--system-prompt")
-    assert args[spi + 1] == "System instructions here."
-    print("PASS: oneshot_args injects --system-prompt only for fresh session")
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_oneshot_args_with_mcp():
-    a = ClaudeAdapter()
-    s = _make_session(adapter_config={"mcp_servers": [{"name": "pan", "command": "x"}]})
-    with patch(
-        "packages.core.adapters.claude.adapter.write_mcp_json", _patched_mcp_json
-    ):
-        args = a.oneshot_args(s, "with mcp")
-    assert "--mcp-config" in args
-    mcp_idx = args.index("--mcp-config")
-    # Claude's --mcp-config is variadic; a positional prompt after it is
-    # parsed as another config path and causes "Invalid MCP configuration".
-    assert args.index("with mcp") < mcp_idx
-    assert args[mcp_idx + 1].endswith("ses_claudetest.mcp.json")
-    print("PASS: oneshot_args places prompt before variadic --mcp-config")
 
 
 def test_claude_mcp_args_writes_pan_descriptor(tmp_path, monkeypatch):
@@ -466,16 +376,6 @@ def test_result_event_and_error_flag():
     print("PASS: result event parsing + error flag")
 
 
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_extract_oneshot_error():
-    a = ClaudeAdapter()
-    output = b'{"type":"system","subtype":"init"}\n{"type":"error","error":{"message":"resume failed"}}\n'
-    assert a.extract_oneshot_error(output) == "resume failed"
-    output = b'{"type":"result","is_error":true,"result":"tool denied"}\n'
-    assert a.extract_oneshot_error(output) == "tool denied"
-    print("PASS: structured one-shot error extraction")
-
-
 def test_result_usage_cache_bridges_enrich():
     """extract_result_text caches the result event's usage+cost; enrich_after_result
     pops it to fill raw_usage (cost is only available on stdout, not in JSONL)."""
@@ -675,11 +575,7 @@ if __name__ == "__main__":
           f"({len(tests)} tests) ===")
 
 
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_retired_oneshot_claude_capability_declaration():
-    assert ClaudeAdapter().execution_modes == ["stream", "oneshot"]
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_retired_oneshot_excludes_stream_input_protocol():
-    assert "--input-format" not in ClaudeAdapter().oneshot_args(_make_session(), "hello")
+def test_claude_declares_only_stream_execution_mode():
+    """Oneshot is retired: stream is the only declared worker transport."""
+    assert ClaudeAdapter.execution_modes == ["stream"]
+    assert "--input-format" in ClaudeAdapter().base_args()

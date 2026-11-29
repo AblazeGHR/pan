@@ -507,22 +507,6 @@ def test_successful_delivery_broadcasts_user_message_after_durable_commit(monkey
     _cleanup()
 
 
-class _OneShotStdout:
-    async def read(self, _size):
-        return b""
-
-
-class _OneShotProcess:
-    returncode = 0
-    stdout = _OneShotStdout()
-
-    async def wait(self):
-        return self.returncode
-
-    def kill(self):
-        self.returncode = -9
-
-
 def _queue_item(value, qid, *, source="user", kind="task", text="x"):
     item = {"type": kind, "kind": kind, "queueItemId": qid, "id": qid,
             "source": source, "text": text, "deliveryState": "reserved",
@@ -530,63 +514,6 @@ def _queue_item(value, qid, *, source="user", kind="task", text="x"):
     value.queue_pending.append(item)
     value.queue_delivery_ledger[qid] = dict(item)
     return item
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_one_shot_spawn_success_dequeues_after_argv_handoff(monkeypatch):
-    _cleanup()
-    monkeypatch.setattr(sess, "save_async", _save)
-    value = _session()
-    item = _queue_item(value, "q-one-shot")
-    current = worker.Worker(
-        worker_id="w-one-shot", session_id=value.id, adapter=CbcAdapter(),
-        status="idle", process=None, pending_signal=asyncio.Queue(),
-        _task_done=asyncio.Event(), _hist_flush_event=asyncio.Event(),
-        _current_queue_item=item,
-    )
-    worker.workers[current.worker_id] = current
-    spawned = []
-
-    async def create(*args, **kwargs):
-        spawned.append(args)
-        return _OneShotProcess()
-
-    monkeypatch.setattr(current.adapter, "oneshot_args", lambda _s, _text: ["fake-cli", "prompt"])
-    monkeypatch.setattr(worker.asyncio, "create_subprocess_exec", create)
-
-    asyncio.run(worker._consumer_oneshot(current, "x", "user", value))
-
-    assert spawned == [("fake-cli", "prompt")]
-    assert value.queue_pending == []
-    assert value.queue_delivery_ledger["q-one-shot"]["deliveryState"] == "sent_to_cli"
-    _cleanup()
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_one_shot_spawn_failure_requeues_same_item(monkeypatch):
-    _cleanup()
-    monkeypatch.setattr(sess, "save_async", _save)
-    value = _session()
-    item = _queue_item(value, "q-one-shot-fail")
-    current = worker.Worker(
-        worker_id="w-one-shot-fail", session_id=value.id, adapter=CbcAdapter(),
-        status="idle", process=None, pending_signal=asyncio.Queue(),
-        _task_done=asyncio.Event(), _hist_flush_event=asyncio.Event(),
-        _current_queue_item=item,
-    )
-    worker.workers[current.worker_id] = current
-    monkeypatch.setattr(current.adapter, "oneshot_args", lambda _s, _text: ["missing-cli"])
-
-    async def fail(*_args, **_kwargs):
-        raise OSError("spawn failed")
-
-    monkeypatch.setattr(worker.asyncio, "create_subprocess_exec", fail)
-    asyncio.run(worker._consumer_oneshot(current, "x", "user", value))
-
-    assert [entry["queueItemId"] for entry in value.queue_pending] == ["q-one-shot-fail"]
-    assert value.queue_pending[0]["deliveryState"] == "queued"
-    assert value.queue_delivery_ledger["q-one-shot-fail"]["deliveryState"] == "queued"
-    _cleanup()
 
 
 def test_report_batch_write_failure_requeues_every_item(monkeypatch):

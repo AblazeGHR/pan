@@ -224,7 +224,6 @@ class Worker:
     status: str = "idle"      # idle | running | held | done | error | cancelled | queued | zombie
     process: asyncio.subprocess.Process | None = None
     system_prompt_file: str | None = None  # fresh-spawn transport; removed with the worker
-    _mcp_proc: asyncio.subprocess.Process | None = None  # in-flight one-shot MCP process
     _stdout_task: asyncio.Task | None = None
     _consume_task: asyncio.Task | None = None
     _watchdog_task: asyncio.Task | None = None
@@ -337,7 +336,7 @@ class Worker:
     # CLI hand-off 组成一个 delivery unit。
     _current_report_items: list[dict] = field(default_factory=list)
     # True only after the provider-specific hand-off boundary has committed:
-    # stream write+drain, or successful one-shot process creation.
+    # the stream stdin write+drain.
     _current_handoff_acked: bool = False
     _zombie_reported: bool = False  # 异常死亡 zombie 报告是否已推送（防 watchdog/EOF 双路径重复）
     # ── 流式块防抖落盘（A1）──
@@ -529,8 +528,8 @@ _task_status: dict[str, dict] = {}
 
 # Claude Code's non-interactive permission-prompt MCP tool calls back into Pan
 # while the CLI is blocked waiting for a decision.  Keep the waiter on the
-# Worker boundary so both stream and one-shot workers use the same dashboard
-# control path.  The future is deliberately process-local: a respawn cannot
+# Worker boundary so every stream Worker uses the same dashboard control path.
+# The future is deliberately process-local: a respawn cannot
 # safely answer a permission request owned by the old Claude process.
 _CLAUDE_PERMISSION_TIMEOUT_SEC: float = 300.0
 _claude_permission_requests: dict[str, tuple[str, asyncio.Future]] = {}
@@ -1736,7 +1735,7 @@ async def _record_terminal_error_sample(
     result_text = result_text if isinstance(result_text, str) else ""
     if isinstance(cli_text, str) and cli_text.strip():
         text, source = cli_text, "cli.error"
-    elif ctx.get("origin") in {"worker.stream.result", "worker.oneshot"}:
+    elif ctx.get("origin") == "worker.stream.result":
         # The provider reported a failed terminal without an error object.
         # Keep its complete text, but label it as the terminal result so no
         # assistant message can be mistaken for the error detail.
@@ -2370,10 +2369,10 @@ def _finish_terminal_bookkeeping(w: Worker, terminal: dict) -> None:
 
 
 def _runtime_stopped(w: Worker) -> bool:
-    """Return true only after all tracked provider runtimes are stopped."""
-    for process in (w.process, w._mcp_proc):
-        if process is not None and getattr(process, "returncode", None) is None:
-            return False
+    """Return true only after the tracked provider runtime is stopped."""
+    process = w.process
+    if process is not None and getattr(process, "returncode", None) is None:
+        return False
     return True
 
 
@@ -3602,14 +3601,11 @@ async def _read_stdout(w: Worker):
 # ── consumer ──
 
 async def _legacy_consumer_reference(w: Worker):
-    """Consumer loop. Two execution modes (selected by resolve_execution_mode):
+    """Consumer loop (superseded by ``_consumer`` below; kept as a reference).
 
-    - Stream mode (default, no MCP): long-running cbc process with
-      --input-format stream-json. Each message is written to stdin.
-    - Stream + MCP mode: same long-running process, spawned with --mcp-config
-      (cbc >= 2.137.0). Enabled via adapter_config.output_mode == "stream".
-    - One-shot mode: new provider process per message with --mcp-config when
-      the selected adapter exposes that mode and output_mode=oneshot.
+    - Stream mode: long-running cbc process with --input-format stream-json.
+      Each message is written to stdin. With MCP configured the same process is
+      spawned with --mcp-config (cbc >= 2.137.0).
 
     Report consumption (订阅制，立项 4.3): a ``report_signal`` item only
     wakes the consumer; the report payload lives in the persisted
@@ -3732,8 +3728,8 @@ async def _legacy_consumer_reference(w: Worker):
                     _sess.append_history(s, hist_entry)
                 try:
                     # Queue consumption is committed together with the history
-                    # receipt before writing stdin/spawning oneshot.  Once this
-                    # save succeeds, a restart must never see this item again.
+                    # receipt before writing stdin.  Once this save succeeds, a
+                    # restart must never see this item again.
                     await _save_receipt(s)
                 except Exception as e:
                     if not already_delivered:
@@ -3758,14 +3754,9 @@ async def _legacy_consumer_reference(w: Worker):
             # provider later exits without a terminal result; that would violate
             # the at-most-once execution boundary.
 
-            # 选择执行模式：oneshot（每次任务新开进程）vs stream（长驻，可带 MCP）。
-            # 由 adapter.execution_modes + session.output_mode 决定（去 cbc 化）。
-            mode = resolve_execution_mode(w.adapter, s)
-
-            if mode == "oneshot":
-                await _consumer_oneshot(w, text, source, s)
-            else:
-                await _consumer_stream(w, text, source, s)
+            # Provider hand-off: every Worker is a stream Worker (long-lived
+            # process, optional MCP). Oneshot execution was retired.
+            await _consumer_stream(w, text, source, s)
             # The task is already consumed.  Do not consume another signal if an
             # adapter returned without producing a terminal result (for example
             # because its process died); the current execution must settle before
@@ -4198,8 +4189,7 @@ async def _deliver_queue_unit(w: Worker, s, items: list[dict]) -> None:
         async def on_handoff() -> bool:
             return await _commit_queue_handoff(w, s, items)
 
-        mode = resolve_execution_mode(w.adapter, s)
-        consumer = _consumer_oneshot if mode == "oneshot" else _consumer_stream
+        consumer = _consumer_stream
         params = inspect.signature(consumer).parameters.values()
         supports_callback = any(
             parameter.name == "on_handoff"
@@ -4469,9 +4459,10 @@ def _format_report_batch(reports: list[dict]) -> str:
 def _process_alive(w: Worker) -> bool:
     """检查 worker runtime 是否仍可接收任务。
 
-    stream worker 由 cbc 子进程的 returncode 表示活性；oneshot worker 没有
-    常驻 OS 进程（process=None），此时由其常驻 consumer task 表示 runtime。
-    ``_consume_task is None`` 兼容构造完成、尚未启动 consumer 的短暂窗口。
+    常规 stream worker 由长驻 CLI 子进程的 returncode 表示活性。窗口期
+    （构造完成、provider 进程尚未挂上）没有 ``process`` 句柄，此时由其常驻
+    consumer task 表示 runtime 活性；``_consume_task is None`` 兼容尚未启动
+    consumer 的短暂窗口。
     """
     if w.process is not None:
         return w.process.returncode is None
@@ -5992,11 +5983,7 @@ async def _legacy_consume_pending_reports(w: Worker, s):
 
     w._current_report_items = reports
 
-    mode = resolve_execution_mode(w.adapter, s)
-    if mode == "oneshot":
-        await _consumer_oneshot(w, injected_text, "report", s)
-    else:
-        await _consumer_stream(w, injected_text, "report", s)
+    await _consumer_stream(w, injected_text, "report", s)
 
 
 # 任务投递的 in-flight 标记（内存）：已认领、尚未确认出队的 task item id。
@@ -6024,8 +6011,7 @@ async def _legacy_claim_pending_task(w: Worker, task_id: str | None) -> dict | N
         _log.warning("[Worker %s] task_signal: session %s not found",
                      w.worker_id, w.session_id)
         return None
-    # Stream workers must have a live provider before accepting the durable
-    # item.  One-shot workers have process=None and are considered live here.
+    # Stream workers must have a live provider before accepting the durable item.
     if not _process_alive(w):
         _log.warning(
             "[Worker %s] task_signal: provider process is dead; leaving task id=%s queued",
@@ -7123,12 +7109,10 @@ async def _enqueue_zombie_report(w: Worker, reason: str) -> None:
 async def _watchdog(w: Worker):
     """周期性检查 worker 活性，超时/空闲则 kill。
 
-    - stream 模式（w.process 非 None）：
+    - stream Worker（w.process 非 None）：
       - running：任务运行时长（_task_started_at 起算）超 _WORKER_TASK_TIMEOUT_SEC → 判定卡死 → kill
       - queued：持续无输出（last_activity 起算）超 _WORKER_TIMEOUT_SEC → 判定卡死 → kill
       - idle：任务完成且长时间无新任务 → 空闲回收 → kill
-    - MCP one-shot 模式（w.process 为 None）：
-      - 只做 idle 回收（超时已由 _consumer_oneshot 读取超时承担，running 不干预）
     - held（takeover 模式）/ zombie：跳过，不回收
 
     每个动作（kill / 跳过）都写日志，记录 worker_id、idle_for、阈值
@@ -7167,26 +7151,7 @@ async def _watchdog(w: Worker):
             continue
         last_skip_status = None
 
-        # MCP one-shot：只回收长期 idle 的 worker（running 由读取超时兜底）
-        if w.process is None:
-            if w.status == "idle" and idle_for > _WORKER_IDLE_SEC:
-                if _worker_has_pending_work(w):
-                    _log.debug(
-                        "[Worker %s] watchdog keep: reason=pending_work mode=mcp "
-                        "idle_for=%.0fs branch=mcp_pending_work",
-                        w.worker_id, idle_for,
-                    )
-                    continue
-                _log.info(
-                    "[Worker %s] watchdog kill: reason=idle_reclaim mode=mcp status=%s "
-                    "idle_for=%.0fs idle_threshold=%.0fs branch=mcp_idle_reclaim",
-                    w.worker_id, w.status, idle_for, _WORKER_IDLE_SEC,
-                )
-                await kill_worker(w.worker_id)
-                return
-            continue
-
-        # stream 模式：running 用任务运行时长判定，queued 用静默时长判定，idle 空闲回收
+        # stream Worker：running 用任务运行时长判定，queued 用静默时长判定，idle 空闲回收
         if (w.native_control_mode != "pan" or w._native_reservation_busy or w._native_external_turn_active
                 or w.native_input_uncertain):
             # User-owned native turns and their resident kernel are not abandoned
@@ -7518,11 +7483,6 @@ class _QueuePausedBeforeHandoff(Exception):
     pass
 
 
-class _OneShotSpawnFailed(Exception):
-    """Only raised by the subprocess creation operation, before a handle exists."""
-
-
-
 async def _queue_handoff(w: Worker, s, operation, on_handoff):
     from packages.plugins.lifecycle import session_claim, action_groups, pinned
     async with session_claim(s):
@@ -7680,8 +7640,7 @@ async def _consumer_stream(w: Worker, text: str, source: str, s, *, on_handoff=N
 
     # Receipt/history 已在 _consumer 中持久化完成；这里仅保存 stdin 写入后可能
     # 产生的运行态元数据（例如 provider session id），不再承担 queue 消费语义。
-    # 重取 session 避免把已删除会话写回复活（#10 模式，同
-    # _consumer_oneshot 的输出处理处）。
+    # 重取 session 避免把已删除会话写回复活（#10 模式）。
     sess = _session(w)
     if sess:
         await _sess.save_async(sess)
@@ -7700,29 +7659,6 @@ async def _consumer_stream(w: Worker, text: str, source: str, s, *, on_handoff=N
     # 用独立 Event 标记"本次任务完成"，_consumer 才能串行推进下一个排队任务。
     if ev is not None:
         await ev.wait()
-
-
-def _extract_cbc_error(output: bytes) -> str | None:
-    """Extract cbc's structured error message from one-shot stream-json output.
-
-    cbc exits 0 even on failure (e.g. ``--resume`` pointing at a session that
-    no longer exists), emitting ``{"type":"error","error":"..."}`` instead of
-    a ``result`` event. Without this, a broken ``cli_session_id`` surfaces as
-    a silent ``(no output)`` error, masking the real cause.
-    """
-    for line in output.decode(errors="replace").split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if event.get("type") == "error":
-            msg = event.get("error")
-            if isinstance(msg, str) and msg.strip():
-                return msg.strip()
-    return None
 
 
 def _log_mcp_launch(worker_id: str, session, args: list[str]) -> None:
@@ -7762,388 +7698,6 @@ def _log_mcp_launch(worker_id: str, session, args: list[str]) -> None:
         [arg for arg in args if isinstance(arg, str) and arg.startswith("--")],
         descriptors,
     )
-
-
-async def _consumer_oneshot(w: Worker, text: str, source: str, s, *, on_handoff=None):
-    """One-shot mode: 每任务 spawn 一个一次性进程（prompt 作末参）。
-
-    argv 由 ``adapter.oneshot_args(s, text)`` 提供（cbc/Claude 实现；kimi/opencode 因
-    ``execution_modes == ["stream"]`` 永不进入此路径）。stdout 收集后用统一
-    ``adapter.parse_event`` 事件模型解析。取代旧 ``_consumer_mcp`` 的 cbc 特定
-    拼装与 ``hasattr`` 探测（adapter-architecture P1 建议 4）。
-
-    详见 docs/design/adapter-p1-oneshot.md §4。
-    """
-    if w.status == "restarting" or (w.pending_restart and w.status in {"idle", "queued"}):
-        return
-    _reset_raw_capture(w)
-    w._current_task_last_assistant_text = None
-    w._current_task_last_assistant_seq = None
-    w._current_task_assistant_ids.clear()
-    w._terminal_handled = False
-    standalone_items = []
-    if on_handoff is None:
-        if w._current_queue_item is not None:
-            standalone_items = [w._current_queue_item]
-        elif w._current_report_items:
-            standalone_items = list(w._current_report_items)
-        if standalone_items:
-            on_handoff = lambda: _commit_queue_handoff(w, s, standalone_items)
-
-    await _begin_offline_run(w)
-    w.status = "running"
-    await _record_legal_worker_state(w, "running", "task/start")
-    await _bcast({
-        "type": "worker.status",
-        "workerId": w.worker_id,
-        "sessionId": w.session_id,
-        "generation": w.generation,
-        "status": "running",
-        "taskSeq": w._current_seq,
-        "executionSeq": w._execution_seq or None,
-        "source": source,
-        "sourceSessionId": w._current_source_session_id,
-    })
-
-    adapter = w.adapter
-
-    # argv 全部来自 adapter（去 provider 特化）：one-shot 不传
-    # --input-format stream-json，
-    # --resume / --mcp-config / --system-prompt（仅首条）/ prompt 末参。
-    args = adapter.oneshot_args(s, text) if hasattr(adapter, "oneshot_args") else []
-    if not args:
-        # 防御：adapter 不支持 oneshot 却进入此路径（不应发生，resolve 已 gate）。
-        _log.error(
-            "[Worker %s] oneshot_args 返回空 argv（adapter=%s 不支持 oneshot？）；跳过本次任务",
-            w.worker_id, getattr(adapter, "name", "?"),
-        )
-        await _finish_task_error(
-            w, s, "adapter 不支持 oneshot 执行模式",
-            error_context={"origin": "worker.preflight.oneshot_args"},
-        )
-        w.last_activity = time.monotonic()
-        _maybe_restart_pending(w)
-        return
-
-    _log_mcp_launch(w.worker_id, s, args)
-    _log.info(
-        "[Worker %s] one-shot spawn: executable=%s argc=%d",
-        w.worker_id, args[0], len(args),
-    )
-
-    execution_owner = _offline.owner(w)
-    proc = None
-    try:
-        try:
-            async def spawn_input():
-                nonlocal proc
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *args,
-                        cwd=s.workdir or None,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                        **_worker_spawn_options(),
-                    )
-                except Exception as exc:
-                    raise _OneShotSpawnFailed(str(exc)) from exc
-                w._mcp_proc = proc
-                identity = _offline.owner(w)
-                def attach_process(candidate):
-                    if not _offline.same_owner(candidate.offline_run, identity):
-                        raise RuntimeError("One-shot execution owner changed")
-                    candidate.offline_run = {**candidate.offline_run, "processes": identity["processes"]}
-                    candidate.offline_owner = dict(identity)
-                await _commit_offline(s, attach_process)
-                return proc
-            proc = await _queue_handoff(w, s, spawn_input, on_handoff)
-        except asyncio.CancelledError:
-            if standalone_items and not w._current_handoff_acked:
-                await asyncio.shield(_requeue_queue_unit(
-                    w, s, standalone_items, "worker cancelled before CLI hand-off"))
-            raise
-        except _QueuePausedBeforeHandoff:
-            if standalone_items:
-                await _requeue_queue_unit(w, s, standalone_items, "Session queue paused")
-            else:
-                raise
-            w.status = "idle"
-            await _record_legal_worker_state(w, "idle", "queue/paused")
-            return
-        except _OneShotSpawnFailed as e:
-            _log.error("[Worker %s] one-shot spawn failed: %s", w.worker_id, e)
-            if standalone_items:
-                await _requeue_queue_unit(w, s, standalone_items,
-                                           f"one-shot spawn failed: {e}")
-            await _finish_task_error(
-                w, s, format_cli_spawn_error(adapter.name, e),
-                error_context={"origin": "worker.oneshot.spawn_failed"},
-            )
-            # M3: 置 idle 同步刷新活性时间，避免该 worker 刚忙完就被 watchdog 当空闲回收
-            w.last_activity = time.monotonic()
-            _maybe_restart_pending(w)
-            return
-        except Exception as exc:
-            if standalone_items and not w._current_handoff_acked:
-                await _requeue_queue_unit(w, s, standalone_items,
-                                           f"one-shot hand-off callback failed: {exc}")
-            raise
-
-        # Track in-flight process so kill_worker can terminate it (see #3).
-        w._mcp_proc = proc
-
-        # Save provider/session metadata only; queue removal was committed by the
-        # callback above and does not wait for provider business output.
-        sess = _session(w)
-        if sess:
-            await _sess.save_async(sess)
-
-        # Collect output
-        output = b""
-        timed_out = False
-        if not _DEFAULTS_INITIALIZED:
-            load_worker_config()
-        read_timeout = _WORKER_TIMEOUT_SEC
-        try:
-            while True:
-                chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=read_timeout)
-                if not chunk:
-                    break
-                output += chunk
-                if len(output) > 16 * 1024 * 1024:
-                    _log.warning(
-                        "[Worker %s] MCP output exceeded 16MB, aborting read",
-                        w.worker_id,
-                    )
-                    proc.kill()
-                    break
-        except asyncio.TimeoutError:
-            timed_out = True
-            _log.warning("[Worker %s] MCP process timeout", w.worker_id)
-
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=10)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-    finally:
-        # This scope begins before creation and covers the handoff callback,
-        # metadata persistence and reads. Never abandon a successfully created
-        # process when any of those operations raises or is cancelled.
-        if proc is not None:
-            async def cleanup_process():
-                if proc.returncode is None:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=10)
-                except (asyncio.TimeoutError, OSError) as exc:
-                    _log.warning("[Worker %s] one-shot cleanup wait failed: %s", w.worker_id, exc)
-
-            cleanup_task = asyncio.create_task(cleanup_process())
-            try:
-                await asyncio.shield(cleanup_task)
-            except asyncio.CancelledError:
-                # A second cancellation must not interrupt reap/cleanup.
-                while not cleanup_task.done():
-                    try:
-                        await asyncio.shield(cleanup_task)
-                    except asyncio.CancelledError:
-                        continue
-                cleanup_task.result()
-                raise
-            finally:
-                if w._mcp_proc is proc:
-                    w._mcp_proc = None
-
-    returncode = proc.returncode
-    _log.info(
-        "[Worker %s] one-shot exit: code=%s timed_out=%s output_bytes=%d",
-        w.worker_id, returncode, timed_out, len(output),
-    )
-
-    # DEBUG: save raw provider output for inspection
-    debug_path = (
-        os.path.join(s.workdir, f".pan-{adapter.name}-raw.jsonl") if s else None
-    )
-    if debug_path:
-        try:
-            os.makedirs(s.workdir, exist_ok=True)
-            with open(debug_path, "wb") as df:
-                df.write(output)
-        except Exception:
-            pass
-
-    # Parse stream-json output through the adapter protocol — collect first,
-    # apply to the session only after confirming it still exists (#10).  This
-    # keeps Claude's one-shot fallback on the same event contract as cbc and
-    # avoids hard-coding provider event names in the Worker.
-    result_text = ""
-    result_event: dict | None = None
-    cli_session_id = None
-    captured_model = None
-    mcp_statuses: list[dict] = []
-    assistant_events: list[dict] = []  # raw assistant events, re-broadcast as worker.stream
-    assistant_blocks: list[dict] = []  # extracted history blocks (assistant/thinking/tool)
-    error_events: list[dict] = []      # raw structured CLI errors (for the sample log)
-    unparsed_lines: list[str] = []     # non-JSON stdout, kept for the sample log
-    for line in output.decode(errors="replace").split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        event = adapter.parse_event(line)
-        if event is None:
-            unparsed_lines.append(line)
-            continue
-        if event.get("type") == "error":
-            error_events.append(event)
-
-        if adapter.is_result_event(event):
-            result_event = event
-            extracted = adapter.extract_result_text(event)
-            result_text = str(extracted) if extracted is not None else ""
-        elif adapter.is_init_event(event):
-            await _activate_offline_worker(w, ready_proof=True, expected_owner=execution_owner)
-            cli_session_id = adapter.extract_session_id(event)
-            captured_model = adapter.extract_model(event)
-            if adapter.name == "claude":
-                raw_statuses = event.get("mcp_servers")
-                if isinstance(raw_statuses, list):
-                    mcp_statuses = [
-                        {"name": item.get("name"), "status": item.get("status")}
-                        for item in raw_statuses
-                        if isinstance(item, dict)
-                    ]
-        elif adapter.is_assistant_event(event):
-            # Extract blocks the same way stream mode's _read_stdout does, so
-            # history format and the re-broadcast event match stream mode.
-            blocks = adapter.extract_assistant_blocks(event)
-            if blocks:
-                assistant_events.append(event)
-                assistant_blocks.extend(blocks)
-
-    if mcp_statuses:
-        _log.info("[Worker %s] Claude MCP status: %s", w.worker_id, mcp_statuses)
-
-    # Re-fetch the session: it may have been deleted while the process ran.
-    # Never write through a stale reference — that would resurrect a deleted
-    # session on disk (#10).
-    s = _sess.get(w.session_id)
-    if s is None:
-        _log.warning(
-            "[Worker %s] Session %s deleted while task in flight; discarding result",
-            w.worker_id,
-            w.session_id,
-        )
-        # M3: 置 idle 同步刷新活性时间，避免该 worker 刚忙完就被 watchdog 当空闲回收
-        w.last_activity = time.monotonic()
-        w.status = "idle"
-        return
-
-    if cli_session_id:
-        # Bind cli_session_id only when the session has none yet, or when the
-        # captured id matches the existing binding (idempotent no-op). Never
-        # overwrite a working binding with an unrelated id: a failed resume
-        # (cbc exits 0, emits {"type":"error"} and NO init event) leaves
-        # cli_session_id=None here, but a stale/mismatched init event must
-        # not clobber the session's real cbc session (#bind-override).
-        if not s.cli_session_id:
-            s.cli_session_id = cli_session_id
-        elif s.cli_session_id != cli_session_id:
-            _log.warning(
-                "[Worker %s] cli_session_id mismatch: existing=%s captured=%s; keeping existing",
-                w.worker_id, s.cli_session_id, cli_session_id,
-            )
-    if captured_model and not s.model:
-        s.model = captured_model
-    # Append extracted blocks (assistant/thinking/tool) — same as stream mode.
-    for block in assistant_blocks:
-        _sess.append_history(s, block)
-        if (block.get("role") == "assistant"
-                and _sess.is_pan_message_id(block.get("messageId"))):
-            w._current_task_assistant_ids.add(block["messageId"])
-            if isinstance(block.get("content"), str) and block["content"].strip():
-                w._current_task_last_assistant_text = block["content"]
-                w._current_task_last_assistant_seq = w._current_seq
-
-    # Surface failures the user can actually see (#8 timeout, #9 non-zero exit).
-    if result_event is not None and adapter.is_result_error(result_event):
-        extract_err = getattr(adapter, "extract_oneshot_error", None)
-        structured_error = extract_err(output) if extract_err else None
-        status, result = "error", structured_error or result_text or "(no output)"
-    elif timed_out and not result_text:
-        status, result = (
-            "error",
-            f"Task timed out after {read_timeout:.0f}s (no output) and the process was killed",
-        )
-    elif result_event is None and returncode not in (None, 0):
-        tail = output.decode(errors="replace")[-2000:].strip()
-        status, result = "error", f"{adapter.name} exited with code {returncode}:\n{tail}"
-    elif result_event is None and returncode == 0:
-        # A zero exit without a result can still carry a structured provider
-        # error (for example an invalid --resume id).
-        extract_err = getattr(adapter, "extract_oneshot_error", _extract_cbc_error)
-        structured_error = extract_err(output)
-        status, result = "error", structured_error or "(no output)"
-    else:
-        status, result = (
-            "done" if result_event is not None and result_text else "error",
-            result_text or "(no output)",
-        )
-
-    # Persist last_result/history/task association first.  In particular, do
-    # not let usage lookup (which may wait on provider files) sit on this path.
-    previous_snapshot = None
-    if status in {"error", "cancelled"}:
-        try:
-            previous_snapshot = _sess.history_tail_snapshot(s)
-        except Exception:
-            previous_snapshot = None
-    if result_event is not None:
-        await _activate_offline_worker(w, ready_proof=True, expected_owner=execution_owner)
-    terminal = await _persist_terminal_state(
-        w, s, status, result, expected_owner=execution_owner,
-        error_context={
-            "origin": "worker.oneshot",
-            "cli_raw": result_event,
-            "cli_error_events": error_events,
-            "cli_raw_output": "\n".join(unparsed_lines),
-            "returncode": returncode,
-            "timed_out": timed_out,
-            "previous_message": previous_snapshot,
-            "previous_captured": True,
-        },
-    )
-    if terminal is None:
-        return
-
-    # Broadcast assistant events as worker.stream so the frontend displays the
-    # reply in real-time — MCP mode otherwise only emits worker.result, which
-    # both frontends render as a bare "[DONE]" system message (#stream-mcp).
-    for event in assistant_events:
-        await _bcast({
-            "type": "worker.stream",
-            "workerId": w.worker_id,
-            "sessionId": w.session_id,
-            "generation": w.generation,
-            "taskSeq": w._current_seq,
-            "executionSeq": w._execution_seq or None,
-            "taskId": w._current_task_id,
-            "event": event,
-        })
-
-    # Base persistence has succeeded.  Publish terminal state without waiting
-    # for usage enrichment, then preserve the existing report delivery path.
-    await _publish_terminal_events(w, terminal, s)
-    # 订阅制报告：完成 → 若被订阅则 append 到 manager 的落盘队列（立项 4.3）
-    await _enqueue_report(w.session_id, terminal["status"], terminal["result"],
-                          terminal["taskId"], w.worker_id,
-                          admission=terminal.get("autoReportAdmission"),
-                          diagnostic=terminal.get("reportDiagnostic"),
-                          prompt=terminal)
-    _finish_terminal_bookkeeping(w, terminal)
 
 
 # ── lifecycle ──
@@ -8191,12 +7745,10 @@ async def create_worker(session_id: str) -> Worker | str:
     已有活 worker 时直接复用现有 Worker，不重复创建（任何 session 不应被重复
     spawn worker）。显式重启场景（/api/spawn 等）会先 kill 再进入本函数，不受影响。
 
-    Three execution modes (see resolve_execution_mode):
-    - Stream mode (default, no MCP): long-running process with --input-format stream-json.
-    - Stream + MCP mode: long-running process spawned with --mcp-config
-      (adapter_config.output_mode == "stream", requires cbc >= 2.137.0).
-    - One-shot MCP mode: no long-running process. Each task spawns a one-shot
-      cbc process. Used when MCP configured and output_mode unset/oneshot.
+    One execution mode: a long-running stream process with
+    --input-format stream-json.  With MCP configured the same process is spawned
+    with --mcp-config (cbc >= 2.137.0).  (The retired Oneshot mode spawned a
+    process per task; it no longer exists.)
     """
     if _shutdown_started:
         return "Pan main service is shutting down"
@@ -8344,7 +7896,6 @@ async def _apply_pending_native_configuration(s) -> None:
     before = dict(s.adapter_config)
     if desired:
         s.adapter_config["native_control"] = True
-        s.adapter_config["output_mode"] = "stream"
     else:
         s.adapter_config.pop("native_control", None)
     s.adapter_config.pop("native_control_next", None)
@@ -8438,30 +7989,20 @@ async def _create_worker(session_id: str) -> Worker | str:
             f"Available adapters: {available}"
         )
     mcp_on = _mcp_configured(s)
-    mode = resolve_execution_mode(adapter, s)
     prompt_files: list[str] = []
 
-    if mode == "oneshot":
-        # One-shot mode: no long-running process, consumer spawns per-task
-        # (no stdin). See docs/design/adapter-p1-oneshot.md.
-        from packages.plugins.lifecycle import capture_async
-        await capture_async(s)
-        proc = None
-        spawn_injected = False
-    else:
-        # Stream mode: spawn long-running process.
-        # If MCP is configured (mcp_on, output_mode="stream"), the process is
-        # spawned with --mcp-config (build_spawn_args -> mcp_args) so the
-        # long-running stream keeps MCP tools (cbc >= 2.137.0).
-        from packages.plugins.lifecycle import io
-        extra_args = await io(_spawn_system_prompt_args, adapter, s, mcp_on, prompt_files)
-        spawn_injected = extra_args is not None
-        proc = await _spawn_process(session_id, adapter=adapter, extra_args=extra_args)
-        if isinstance(proc, str):
-            for path in prompt_files:
-                _cleanup_system_prompt_file(path)
-            await _record_worker_start_failure(s, session_id, _next_worker_id(), proc)
-            return proc
+    # Single execution mode: spawn the long-running stream process.  When MCP is
+    # configured the process is spawned with --mcp-config (build_spawn_args ->
+    # mcp_args) so the long-running stream keeps MCP tools (cbc >= 2.137.0).
+    from packages.plugins.lifecycle import io
+    extra_args = await io(_spawn_system_prompt_args, adapter, s, mcp_on, prompt_files)
+    spawn_injected = extra_args is not None
+    proc = await _spawn_process(session_id, adapter=adapter, extra_args=extra_args)
+    if isinstance(proc, str):
+        for path in prompt_files:
+            _cleanup_system_prompt_file(path)
+        await _record_worker_start_failure(s, session_id, _next_worker_id(), proc)
+        return proc
 
     # Different Sessions have different spawn locks. Allocate only after the
     # asynchronous spawn, immediately before synchronous registration, so two
@@ -8492,9 +8033,8 @@ async def _create_worker(session_id: str) -> Worker | str:
         workers.pop(worker_id, None)
         _unregister_worker(w)
         raise
-    if mode != "oneshot":
-        w._stdout_task = asyncio.create_task(_read_stdout(w))
-    # watchdog 两种模式都启用：stream 做超时+空闲回收，MCP 只做空闲回收
+    w._stdout_task = asyncio.create_task(_read_stdout(w))
+    # watchdog：running/queued 超时判定 + idle 空闲回收
     if not _DEFAULTS_INITIALIZED:
         load_worker_config()
     w._watchdog_task = asyncio.create_task(_watchdog(w))
@@ -8534,10 +8074,10 @@ async def _create_worker(session_id: str) -> Worker | str:
 
     # Inject system_prompt
     # - Pure stream (no MCP): injected as a separate first message (existing).
-    # - With MCP (one-shot or stream+MCP with adapter support): skipped here —
-    #   injected via --system-prompt at spawn / in _consumer_oneshot, because a
-    #   separate first message biases the LLM into pure roleplay and prevents it
-    #   from discovering MCP tools via ToolSearch.
+    # - With MCP and adapter support: skipped here — injected via
+    #   --system-prompt at spawn, because a separate first message biases the
+    #   LLM into pure roleplay and prevents it from discovering MCP tools via
+    #   ToolSearch.
     # - stream+MCP 但 adapter 不支持 spawn 注入（supports_spawn_system_prompt
     #   为 False，见上方 spawn 块注释）：退化为首条消息注入——功能可用优先于
     #   roleplay 风险。
@@ -8546,12 +8086,8 @@ async def _create_worker(session_id: str) -> Worker | str:
     #   已由 cbc JSONL（模型侧上下文）承载，再以消息注入会把 system_prompt 当作
     #   一条 user 消息塞进对话——表现为 fork 首句话前 / takeover 恢复后重复出现
     #   系统提示词。与 stream 路径的 `not s.cli_session_id` 守卫保持一致。
-    # - oneshot 模式：system_prompt 由 CbcAdapter.oneshot_args 在每轮任务里
-    #   以 --system-prompt 注入（仅首条），此处不再注入，避免重复。
     if s.system_prompt and not s.cli_session_id:
-        if mode == "oneshot":
-            _log.info("[Worker %s] oneshot mode: system_prompt 由 oneshot_args 逐任务注入", worker_id)
-        elif not spawn_injected and not any(
+        if not spawn_injected and not any(
                 isinstance(item, dict) and item.get("type") == "task"
                 and item.get("source") == "system_prompt"
                 and item.get("text") == s.system_prompt
@@ -8786,7 +8322,7 @@ async def _kill_process_tree(w: Worker) -> None:
             except (asyncio.TimeoutError, ProcessLookupError, OSError):
                 _log.warning("[Worker %s] %s still has not exited", w.worker_id, label)
 
-    # Stream mode: w.process is the long-running cbc
+    # w.process is the long-running CLI process.
     if w.process:
         process = w.process
         pid = w.process.pid
@@ -8804,19 +8340,6 @@ async def _kill_process_tree(w: Worker) -> None:
             # kill/restart must retire them before reporting terminal cleanup.
             await asyncio.shield(launch_cleanup)
 
-    # One-shot mode: w._mcp_proc is the in-flight short-lived provider process
-    # (may be None).
-    if w._mcp_proc:
-        process = w._mcp_proc
-        mpid = w._mcp_proc.pid
-        try:
-            await asyncio.to_thread(_kill_pid_tree, mpid)
-        except Exception:
-            try:
-                process.kill()
-            except (ProcessLookupError, Exception):
-                pass
-        await wait_for_exit(process, "MCP process")
     _cleanup_system_prompt_file(w.system_prompt_file)
     w.system_prompt_file = None
 
@@ -8859,7 +8382,6 @@ async def _takeover_worker_unlocked(worker_id: str) -> str | None:
     if _runtime_stopped(w):
         await _record_legal_worker_state(w, "held", "pan/takeover")
     w.process = None
-    w._mcp_proc = None
     if w._hist_dirty:
         await _flush_history_now(w)
     await _finish_offline_stop(w, retiring_owner, "pan/takeover")
@@ -9459,28 +8981,6 @@ async def _restart_worker_unlocked(worker_id: str) -> str | None:
         await _record_legal_worker_state(w, "offline", "pan/restart-stop")
     w.process = None
 
-    # One-shot workers deliberately have no long-running stream process.
-    # Restarting one therefore means rebuilding the Pan consumer/runtime only;
-    # calling _spawn_process here would launch a stream CLI with the wrong
-    # protocol and can leave force-send callers waiting forever.
-    if resolve_execution_mode(w.adapter, _session(w)) == "oneshot":
-        from packages.plugins.lifecycle import session_claim, capture_async
-        async with session_claim(_session(w)):
-            await capture_async(_session(w))
-        w.status = "idle"
-        await _restart_tasks(w)
-        await _record_legal_worker_state(w, "idle", "pan/restart-start")
-        s = _session(w)
-        await _bcast({
-            "type": "worker.restarted",
-            "workerId": worker_id,
-            "sessionId": w.session_id,
-            "generation": w.generation,
-            "name": s.name if s else worker_id,
-            "status": w.status,
-        })
-        return None
-
     proc = await _spawn_process(w.session_id, adapter=w.adapter)
     if isinstance(proc, str):
         w.status = "error"
@@ -9570,25 +9070,6 @@ async def _respawn_worker_unlocked(worker_id: str, extra_args: list[str] | None 
     if _runtime_stopped(w):
         await _record_legal_worker_state(w, "offline", "pan/respawn-stop")
     w.process = None
-
-    # Settings changes can also request a respawn.  Keep one-shot sessions on
-    # their consumer path for the same reason as restart: their provider
-    # process is created per task by _consumer_oneshot, never by this helper.
-    if resolve_execution_mode(w.adapter, _session(w)) == "oneshot":
-        from packages.plugins.lifecycle import session_claim, capture_async
-        async with session_claim(_session(w)):
-            await capture_async(_session(w))
-        w.status = "idle"
-        await _restart_tasks(w)
-        await _record_legal_worker_state(w, "idle", "pan/respawn-start")
-        await _bcast({
-            "type": "worker.reconfigured",
-            "workerId": worker_id,
-            "sessionId": w.session_id,
-            "generation": w.generation,
-            "status": "idle",
-        })
-        return None
 
     proc = await _spawn_process(w.session_id, adapter=w.adapter, extra_args=extra_args)
     if isinstance(proc, str):
@@ -11859,7 +11340,7 @@ async def send_session(session_id: str, text: str, source: str = "agent",
     """向 session（agent）发消息（阶段 6 寻址兼容）：编排对象是 agent，
     worker（CLI 进程）是顺带的。
 
-    - 有活 worker（含 oneshot 注册，process 为 None）→ 常规投递；
+    - 有活 worker → 常规投递；
       force=True 仅在 running 时按能力路由：支持原生 Steer 则按原队列项
       Steer；不支持才把原项提到队首后 restart+send。idle/queued/held 或
       空队列一律普通 handoff，不重启。
@@ -12168,10 +11649,10 @@ async def send_session_control(session_id: str, control: dict) -> Worker | str |
 def find_alive_worker_by_session(session_id: str) -> Worker | None:
     """Like find_worker_by_session, but only returns live worker runtimes.
 
-    Stream workers are checked by their OS process. CBC one-shot workers have no
-    OS process (``process=None``), so their resident consumer task is the runtime
-    liveness signal. ``status`` is deliberately not used: an idle worker is still
-    alive and must be reused by the queue/watchdog.
+    A live Worker is one whose OS process is still running (or whose runtime is
+    inside the pre-provider-process window, where the resident consumer task is
+    the liveness signal). ``status`` is deliberately not used: an idle worker is
+    still alive and must be reused by the queue/watchdog.
     """
     w = find_worker_by_session(session_id)
     # A live CLI with a finished consumer cannot consume durable signals.  Do

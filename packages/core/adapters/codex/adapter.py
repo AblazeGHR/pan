@@ -46,8 +46,7 @@ class CodexAdapter:
 
     name = "codex"
 
-    # 执行模式：codex 用原生 app-server 长驻，worker 只走 stream；wrapper 负责协议桥接，
-    # 故不暴露 oneshot。
+    # 执行模式：codex 用原生 app-server 长驻，worker 只走 stream；wrapper 负责协议桥接。
     execution_modes = ["stream"]
 
     # 元信息
@@ -383,11 +382,6 @@ class CodexAdapter:
                 opts.append("-c")
                 opts.append(_c_override(f"mcp_servers.{name}.env.{k}", v))
         return opts
-
-    def oneshot_args(self, s: Session, text: str) -> list[str]:
-        # codex 的 worker 驱动方式只有 stream（wrapper 长驻），never 进入 oneshot
-        # 路径（execution_modes == ["stream"]），故返回 []（防御兜底）。
-        return []
 
     # ── stdin 消息编码 ──
 

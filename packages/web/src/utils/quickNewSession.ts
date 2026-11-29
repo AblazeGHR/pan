@@ -1,5 +1,4 @@
 import {
-  fetchAdapterConfig,
   fetchCliStatus,
   fetchNewSessionDefaults,
   fetchSessionTemplates,
@@ -49,22 +48,14 @@ export function createQuickNewSession(): Promise<void> {
       }
     }
 
-    const config = await fetchAdapterConfig(defaults.adapter);
-    const executionModes = config.executionModes?.filter(mode => mode !== 'oneshot') || ['stream'];
-    let outputMode = defaults.outputMode === 'oneshot' ? '' : defaults.outputMode;
-    if (outputMode && !executionModes.includes(outputMode)) {
-      throw new Error(`已保存的 Output Mode「${outputMode}」不适用于 adapter「${defaults.adapter}」，未创建 Session。请在 New Session 中更新默认配置。`);
-    }
-    // Match the form's behavior when the saved mode is blank but this adapter
-    // now offers multiple modes: select its first supported mode.
-    if (!outputMode && executionModes.length > 1) outputMode = executionModes[0] || 'stream';
-
+    // Execution mode is not selectable any more (Oneshot retired): every
+    // Session runs as a stream Worker, so no mode is sent on creation.
     await store.createNewSession(
       name,
       defaults.workdir || null,
       defaults.adapter,
       templateName || undefined,
-      { outputMode: outputMode || undefined, workspaceIds },
+      { workspaceIds },
     );
   })();
   const sharedRequest = request.finally(() => {

@@ -43,7 +43,7 @@ def _setup_session(sid):
 
 
 def _setup_worker(session_id, worker_id="worker-test"):
-    """oneshot 式注册 worker（process=None，send_task 视为活）。"""
+    """未挂 provider 进程的 worker（process=None，window 内视为活）。"""
     w = worker.Worker(
         worker_id=worker_id,
         session_id=session_id,
@@ -122,9 +122,8 @@ def test_send_session_live_worker_delivers():
     _cleanup()
 
 
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_send_session_oneshot_worker_delivers():
-    """oneshot MCP worker（process=None）视作活 worker，正常投递。"""
+def test_send_session_worker_without_provider_process_delivers():
+    """window 内（process=None）的 worker 视作活 worker，正常投递。"""
     _cleanup()
     s = _setup_session("ses_os")
     w = worker.Worker(
@@ -220,60 +219,6 @@ def test_send_session_unknown_session_errors():
 
     result = asyncio.run(scenario())
     assert result["status"] == "error" and "ses_ghost" in result["result"], result
-    _cleanup()
-
-
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_send_session_force_live_oneshot_restarts_without_stream_spawn(monkeypatch):
-    """force=True + running one-shot worker resets its consumer, never stream-spawns.
-
-    An idle Worker now takes the ordinary send path; restart remains the
-    no-Steer fallback only while a turn is actually running.
-    """
-    _cleanup()
-    s = _setup_session("ses_d")
-    s.adapter_config["output_mode"] = "oneshot"
-    w = _setup_worker(s.id, worker_id="worker-d1")
-    w.status = "running"
-    delivered = []
-    delivered_event = asyncio.Event()
-
-    async def forbidden_stream_spawn(*_args, **_kwargs):
-        raise AssertionError("one-shot restart must not spawn a stream process")
-
-    async def fake_oneshot(w, text, source, session, *, on_handoff=None):
-        if on_handoff is not None:
-            await on_handoff()
-        delivered.append((w.worker_id, text, source, session.id))
-        w.status = "idle"
-        delivered_event.set()
-
-    monkeypatch.setattr(worker, "_spawn_process", forbidden_stream_spawn)
-    monkeypatch.setattr(worker, "_consumer_oneshot", fake_oneshot)
-    monkeypatch.setattr(_sess, "save_async", _noop_save_async)
-    w = worker.workers["worker-d1"]
-
-    async def scenario():
-        try:
-            result = await worker.send_session(s.id, "urgent", force=True)
-            await asyncio.wait_for(delivered_event.wait(), timeout=1)
-            return result
-        finally:
-            tasks = [w._consume_task, w._watchdog_task]
-            for task in tasks:
-                if task is not None and not task.done():
-                    task.cancel()
-            await asyncio.gather(
-                *(task for task in tasks if task is not None),
-                return_exceptions=True,
-            )
-
-    result = asyncio.run(scenario())
-    assert result["status"] == "queued", result
-    assert result["workerId"] == "worker-d1", result
-    assert delivered == [("worker-d1", "urgent", "agent", "ses_d")]
-    assert s.queue_pending == []
-    assert w.generation == 1
     _cleanup()
 
 
@@ -593,7 +538,7 @@ def test_api_send_requires_params():
 
 if __name__ == "__main__":
     test_send_session_live_worker_delivers()
-    test_send_session_oneshot_worker_delivers()
+    test_send_session_worker_without_provider_process_delivers()
     test_send_session_no_worker_enqueues_pending()
     test_send_session_dead_process_worker_enqueues()
     test_send_session_unknown_session_errors()

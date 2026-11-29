@@ -764,7 +764,8 @@ def test_native_submit_without_durable_admission_times_out_closed():
     assert not any(e["type"] == "pan.native_turn_started" for e in events)
 
 
-@pytest.mark.skip(reason="Oneshot mode retired by user; implementation retained")
-def test_retired_oneshot_cbc_capability_declaration():
+def test_cbc_declares_only_stream_execution_mode():
+    """Oneshot is retired: stream is the only declared worker transport."""
     from packages.core.adapters.cbc.adapter import CbcAdapter
-    assert CbcAdapter.execution_modes == ["stream", "oneshot"]
+    assert CbcAdapter.execution_modes == ["stream"]
+    assert "--input-format" in CbcAdapter().base_args()

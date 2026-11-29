@@ -131,7 +131,13 @@ def validate_effort(a: CliAdapter, effort: str, model: str | None = None) -> Non
 
 
 def validate_output_mode(a: CliAdapter, mode: str) -> None:
-    """显式 outputMode 硬校验：必须在 adapter 的 execution_modes 内。"""
+    """历史 ``outputMode`` 写入守卫：只接受 adapter 当前的可用执行模式。
+
+    Oneshot 执行模式已退役，因此 ``"oneshot"`` 会被明确拒绝（新配置无法再选用
+    退役模式）；``"stream"`` 仍被接受，但它不再改变任何执行路径——每个 Worker
+    都是 stream Worker。持久化数据里的历史值由 ``resolve_execution_mode`` 收敛，
+    不在这里做数据迁移。
+    """
     from .resolution import available_execution_modes
     allowed = available_execution_modes(a)
     if mode not in allowed:
@@ -175,7 +181,7 @@ def validate_session_settings(
       ``current_model``（session 当前 model）；
     - maxThinkingTokens：目前没有任何 adapter 消费 → 一律拒绝，不再
       伪成功持久化；
-    - outputMode：须在 execution_modes 内；
+    - outputMode：历史字段；只接受当前可用执行模式（退役的 oneshot 被拒绝）；
     - modelContextWindow / modelAutoCompactTokenLimit：非 None 时必须是
       正整数，且 adapter 必须声明该设置。
     """
@@ -214,11 +220,11 @@ def sanitize_adapter_config(
     """把一份 adapter_config 清洗成目标 adapter 可接受的形态。
 
     用于 handoff 跨 adapter 复制设置：源 adapter 的配置（effort / thinking /
-    output_mode / maxThinkingTokens）对目标 adapter 可能不成立。清除不受
-    支持的键（交还 adapter 默认值），保留合法键。与显式请求不同，复制来的
-    残值降级为默认是既有语义（参见 _apply_session_updates 的 model 切换
-    effort 重置）。``model`` 为 B 会话的（新）model，供按 model 收窄的
-    effort 校验。
+    maxThinkingTokens）对目标 adapter 可能不成立。清除不受支持的键（交还
+    adapter 默认值），保留合法键。与显式请求不同，复制来的残值降级为默认是
+    既有语义（参见 _apply_session_updates 的 model 切换 effort 重置）。``model``
+    为 B 会话的（新）model，供按 model 收窄的 effort 校验。退役执行模式的遗留
+    ``output_mode`` 一律丢弃。
     """
     a = resolve_adapter(adapter_name)
     out = dict(cfg or {})
@@ -246,6 +252,7 @@ def sanitize_adapter_config(
                 isinstance(value, bool) or not isinstance(value, int) or value <= 0
             ):
                 out.pop(key, None)
-    if out.get("output_mode") and out["output_mode"] not in a.execution_modes:
-        out.pop("output_mode")
+    # output_mode 是退役执行模式的遗留键：跨 adapter 复制一律丢弃（不迁移、
+    # 也没有任何 adapter 会因此改变执行路径）。
+    out.pop("output_mode", None)
     return out

@@ -167,7 +167,8 @@ def test_init_event_extracts_metadata_only(read_delay):
     """init event extracts cli_session_id/model but leaves status unchanged.
 
     stream mode has no init event on startup; when one does arrive
-    (e.g. MCP one-shot), it must not clobber worker status.
+    (e.g. a Worker whose provider process is not attached yet), it must not
+    clobber worker status.
     """
     _cleanup()
     s = _setup_session()

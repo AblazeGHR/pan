@@ -140,22 +140,20 @@ def is_legal_offline(reason: str, next_state: str, context: dict) -> bool:
 
 def owner(w) -> dict:
     processes = []
-    for handle in (w.process, w._mcp_proc):
-        pid = getattr(handle, "pid", None)
-        if not isinstance(pid, int) or pid <= 0:
-            continue
+    handle = w.process
+    pid = getattr(handle, "pid", None)
+    if isinstance(pid, int) and pid > 0:
         try:
             process = psutil.Process(pid)
             for candidate in [process, *process.children(recursive=True)]:
                 processes.append({"pid": candidate.pid, "createdAt": candidate.create_time()})
         except psutil.NoSuchProcess:
-            continue
+            pass
         except psutil.AccessDenied:
             processes.append({"pid": pid, "createdAt": None})
-    expected = any(isinstance(getattr(handle, "pid", None), int)
-                   and getattr(handle, "pid", 0) > 0
-                   and getattr(handle, "returncode", None) is None
-                   for handle in (w.process, w._mcp_proc))
+    expected = (isinstance(getattr(handle, "pid", None), int)
+                and getattr(handle, "pid", 0) > 0
+                and getattr(handle, "returncode", None) is None)
     return {"runtimeExpected": expected, "token": w.offline_token, "generation": w.generation,
             "workerId": w.worker_id, "serviceId": SERVICE_ID,
             "executionSeq": w._execution_seq, "processes": processes}

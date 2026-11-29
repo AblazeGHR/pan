@@ -124,7 +124,7 @@ describe('New Session directory input', () => {
           models: ['model-x'], defaultModel: '', effortValues: ['high'],
           permissionModes: [{ value: 'safe', label: 'Safe' }], defaultPermissionMode: '',
           supportedSettings: ['model', 'permissionMode', 'effort', 'thinking', 'modelContextWindow', 'modelAutoCompactTokenLimit'],
-          executionModes: ['stream', 'oneshot'],
+          executionModes: ['stream'],
         },
       },
     });
@@ -187,7 +187,7 @@ describe('New Session directory input', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Basic' }));
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
-      'session-1', null, 'cbc', undefined, { outputMode: undefined, workspaceIds: [] },
+      'session-1', null, 'cbc', undefined, { workspaceIds: [] },
     ));
 
     createNewSession.mockClear();
@@ -196,7 +196,6 @@ describe('New Session directory input', () => {
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'session-1', null, 'cbc', undefined,
       {
-        outputMode: undefined,
         workspaceIds: [],
         model: 'model-x',
         permissionMode: 'safe',
@@ -347,18 +346,20 @@ describe('New Session directory input', () => {
     }) as HTMLInputElement).checked).toBe(false);
   });
 
-  it.skip('prefills the adapter, output mode, and template while retaining the template adapter lock', async () => {
+  it('prefills the adapter and template while retaining the template adapter lock and offering no Output Mode', async () => {
     const kimiStatus = { ...cliStatus(), name: 'kimi', label: 'kimi' };
     useAdapterStore.setState({
       cliStatus: { adapters: [cliStatus(), kimiStatus], available: ['cbc', 'kimi'], hasAvailable: true },
       adapterConfigs: {
         cbc: { models: [], defaultModel: '', effortValues: [], permissionModes: [], defaultPermissionMode: '', supportedSettings: [], executionModes: ['stream'] },
-        kimi: { models: [], defaultModel: '', effortValues: [], permissionModes: [], defaultPermissionMode: '', supportedSettings: [], executionModes: ['stream', 'oneshot'] },
+        kimi: { models: [], defaultModel: '', effortValues: [], permissionModes: [], defaultPermissionMode: '', supportedSettings: [], executionModes: ['stream'] },
       },
     });
     apiMock.fetchSessionTemplates.mockResolvedValue([
       { name: 'kimi-template', adapter: 'kimi', model: 'model-x', mcpServers: [] },
     ]);
+    // Legacy config data: a retired execution mode must be tolerated on load
+    // but never surfaced as a selectable control or sent on creation.
     apiMock.fetchNewSessionDefaults.mockResolvedValue({
       adapter: 'kimi', outputMode: 'oneshot', sessionTemplate: 'kimi-template', workdir: '',
     });
@@ -366,7 +367,7 @@ describe('New Session directory input', () => {
     await renderReady();
 
     expect((screen.getAllByRole('combobox')[0] as HTMLSelectElement).value).toBe('kimi');
-    expect((screen.getByRole('combobox', { name: 'Output Mode' }) as HTMLSelectElement).value).toBe('oneshot');
+    expect(screen.queryByRole('combobox', { name: 'Output Mode' })).toBeNull();
     expect(screen.getByRole('combobox', { name: /Session Template/ }).textContent).toContain('kimi-template');
     expect((screen.getAllByRole('combobox')[0] as HTMLSelectElement).disabled).toBe(true);
   });
@@ -504,7 +505,7 @@ describe('New Session directory input', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     await waitFor(() => expect(createNewSession).toHaveBeenCalled());
     await waitFor(() => expect(apiMock.saveNewSessionDefaults).toHaveBeenCalledWith({
-      adapter: 'cbc', outputMode: '', sessionTemplate: '', workdir: 'D:\\workspace\\app',
+      adapter: 'cbc', sessionTemplate: '', workdir: 'D:\\workspace\\app',
     }));
   });
 
@@ -563,7 +564,7 @@ describe('New Session directory input', () => {
     await renderReady();
     fireEvent.change(screen.getByTestId('new-session-workdir-input'), { target: { value: 'D:\\workspace\\app' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
-    await waitFor(() => expect(createNewSession).toHaveBeenCalledWith('session-1', 'D:\\workspace\\app', 'cbc', undefined, { outputMode: undefined, workspaceIds: [] }));
+    await waitFor(() => expect(createNewSession).toHaveBeenCalledWith('session-1', 'D:\\workspace\\app', 'cbc', undefined, { workspaceIds: [] }));
     expect(apiMock.fetchDirectories).toHaveBeenLastCalledWith('D:\\workspace\\app');
   });
 
@@ -604,7 +605,7 @@ describe('New Session directory input', () => {
     await waitFor(() => expect(screen.getByRole('dialog', { name: 'Create Working Directory' }).textContent).toContain('This directory does not exist. Create it?'));
     fireEvent.click(screen.getByRole('button', { name: 'Create Directory' }));
     await waitFor(() => expect(apiMock.createDirectory).toHaveBeenCalledWith('D:\\workspace\\new'));
-    await waitFor(() => expect(createNewSession).toHaveBeenCalledWith('session-1', 'D:\\workspace\\new', 'cbc', undefined, { outputMode: undefined, workspaceIds: [] }));
+    await waitFor(() => expect(createNewSession).toHaveBeenCalledWith('session-1', 'D:\\workspace\\new', 'cbc', undefined, { workspaceIds: [] }));
   });
 
   it('assigns a new Session to the selected Workspace at submit time', async () => {
@@ -620,7 +621,7 @@ describe('New Session directory input', () => {
 
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'session-1', null, 'cbc', undefined,
-      { outputMode: undefined, workspaceIds: ['ws-current'] },
+      { workspaceIds: ['ws-current'] },
     ));
   });
 
@@ -638,7 +639,7 @@ describe('New Session directory input', () => {
 
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'session-1', null, 'cbc', undefined,
-      { outputMode: undefined, workspaceIds: [] },
+      { workspaceIds: [] },
     ));
   });
 
@@ -667,7 +668,7 @@ describe('New Session directory input', () => {
 
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'session-1', 'D:\\workspace\\app', 'cbc', undefined,
-      { outputMode: undefined, workspaceIds: ['ws-at-submit'] },
+      { workspaceIds: ['ws-at-submit'] },
     ));
   });
 
@@ -690,7 +691,7 @@ describe('New Session directory input', () => {
 
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'session-1', null, 'cbc', undefined,
-      { outputMode: undefined, workspaceIds: [] },
+      { workspaceIds: [] },
     ));
   });
 
@@ -703,7 +704,7 @@ describe('New Session directory input', () => {
 
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'session-1', null, 'cbc', undefined,
-      { outputMode: undefined, workspaceIds: [] },
+      { workspaceIds: [] },
     ));
   });
 
@@ -716,7 +717,7 @@ describe('New Session directory input', () => {
 
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'session-1', null, 'cbc', undefined,
-      { outputMode: undefined, workspaceIds: ['ws-deleted'] },
+      { workspaceIds: ['ws-deleted'] },
     ));
   });
 

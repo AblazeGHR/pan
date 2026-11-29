@@ -55,9 +55,9 @@ class OpencodeAdapter:
 
     name = "opencode"
 
-    # 执行模式（adapter-p1-oneshot.md）：opencode 用 wrapper 长驻，worker 只走
-    # stream（与 kimi 同形）；wrapper 内部逐条 `opencode run` 的一次性语义对
-    # worker 透明，故不暴露 oneshot。oneshot_args 不会被调用，返回 [] 兜底。
+    # 执行模式：opencode 用 wrapper 长驻，worker 只走 stream（与 kimi 同形）。
+    # worker 不再有 Oneshot 逐任务执行路径；wrapper 内部逐条 `opencode run`
+    # 的一次性调用对 worker 透明，属于 Stream 实现细节。
     execution_modes = ["stream"]
 
     _DEFAULT_MODEL = "opencode/big-pickle"
@@ -332,11 +332,6 @@ class OpencodeAdapter:
                 except OSError:
                     pass
                 return {}
-
-    def oneshot_args(self, s: Session, text: str) -> list[str]:
-        # opencode 的 worker 驱动方式只有 stream（wrapper 长驻），never 进入
-        # oneshot 路径，故返回 []（防御兜底，详见 execution_modes 注释）。
-        return []
 
     # ── stdin 消息编码 ──
 
