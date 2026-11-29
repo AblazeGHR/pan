@@ -124,6 +124,11 @@ CAPABILITIES: Mapping[str, Capability] = {
         "job.runtimeOwner", frozenset({WINDOWS, DARWIN, LINUX}),
         "本地文件系统进程锁与 SQLite epoch CAS；不提供跨主机 owner 租约",
     ),
+    # Ordinary TerminalService is separate from adapter Session TUI support.
+    "terminal.local": Capability(
+        "terminal.local", frozenset({WINDOWS}),
+        "Ordinary local TerminalService; POSIX admission awaits current target evidence",
+    ),
     # Windows ConPTY + Job Object + ConPTY 命名管道；POSIX PTY 见 Phase D。
     "terminal.native": Capability(
         "terminal.native",

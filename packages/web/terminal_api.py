@@ -10,7 +10,7 @@
    Host 与允许 origin 的 authority 匹配、忽略 ``X-Forwarded-*``、
    ``Sec-Fetch-Site`` 只接受 ``same-origin`` / ``same-site``、POST 必须
    ``application/json``；非 loopback 绑定默认禁用（``PAN_TERMINAL_ALLOW_REMOTE=1``
-   才解除），非 Windows 默认禁用。
+   才解除），平台须通过独立的 terminal.local 能力准入。
 2. **参数校验 + 出口字段投影**：拒绝额外字段、真整数边界、cursor/uint64 精确
    校验；响应只用白名单字段（不外泄未知键、token、pipe、路径、秘密）。
 3. **生命周期/异步纪律**：所有同步 ``TerminalService`` 方法离开事件循环
@@ -1368,10 +1368,10 @@ def build_runtime(
     allow_remote = str(env.get("PAN_TERMINAL_ALLOW_REMOTE") or "").strip() == "1"
 
     # 平台判定统一走平台层（不在这里复制 sys.platform 规则）。
-    is_windows = platform_layer.is_windows(resolved_platform)
+    terminal_supported = platform_layer.supports("terminal.local", resolved_platform)
     loopback = is_loopback_host(resolved_host)
-    enabled = is_windows and (loopback or allow_remote)
-    if not is_windows:
+    enabled = terminal_supported and (loopback or allow_remote)
+    if not terminal_supported:
         disabled_reason = "platform-not-windows"
     elif not loopback and not allow_remote:
         disabled_reason = "non-loopback-binding"

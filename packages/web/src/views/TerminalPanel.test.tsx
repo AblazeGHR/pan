@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import TerminalPanel from './TerminalPanel';
+import { usePlatformStore } from '@/stores/platformStore';
+import type { CapabilityMap } from '@/utils/platformCapabilities';
 
 const fixtures = vi.hoisted(() => ({ request: vi.fn(), closeFails: false, removeFails: false, removed: false, archived: false, pending: false, scope: {} as { workspace_id?: string | null; session_id?: string | null }, listStatus: 'running', listReason: undefined as string | undefined, binds: 0,
   changed: (_state: object) => {} }));
@@ -19,7 +21,15 @@ vi.mock('@/services/terminalWs', () => ({ TerminalStream: class {
   resize() {} dispose() {}
 } }));
 
+it.each<CapabilityMap | null>([null, {}, { 'terminal.local': false, 'terminal.native': true }])('refuses unknown or unsupported ordinary terminal admission: %j', (capabilities) => {
+  usePlatformStore.setState({ platform: 'linux', capabilities });
+  render(<TerminalPanel />);
+  expect(screen.getByTestId('terminal-unsupported')).toBeTruthy();
+  expect(fixtures.request).not.toHaveBeenCalled();
+});
+
 beforeEach(() => {
+  usePlatformStore.setState({ platform: 'windows', capabilities: { 'terminal.local': true } });
   fixtures.closeFails = false;
   fixtures.removeFails = false;
   fixtures.removed = false;

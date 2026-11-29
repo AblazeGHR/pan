@@ -31,7 +31,7 @@ export type ViewEntry = {
 export const entries: ViewEntry[] = [
   { id: 'builtin:chat', to: '/', label: 'Chat', icon: MessageSquare, end: true },
   { id: 'builtin:editor', to: '/editor', label: 'Editor', icon: Code },
-  { id: 'builtin:terminals', to: '/terminals', label: 'Terminal', icon: TerminalSquare, capability: 'terminal.native' },
+  { id: 'builtin:terminals', to: '/terminals', label: 'Terminal', icon: TerminalSquare, capability: 'terminal.local' },
   { id: 'builtin:locker', to: '/locker', label: 'Locker', icon: PanelsTopLeft },
   { id: 'builtin:actions', to: '/actions', label: 'Actions', icon: PanelsTopLeft },
   { id: 'builtin:automation', to: '/automation', label: 'Automation', icon: ListChecks },

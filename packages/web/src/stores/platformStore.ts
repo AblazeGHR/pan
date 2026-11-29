@@ -47,7 +47,7 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
   },
 }));
 
-/** Reactive capability check; defaults to allowed while unknown. */
+/** Reactive capability check; ordinary terminals require explicit admission. */
 export function useCapability(capability: PlatformCapability | string): boolean {
   return usePlatformStore((state) => capabilityAllowed(state.capabilities, capability));
 }

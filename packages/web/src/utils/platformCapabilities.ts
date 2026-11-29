@@ -2,13 +2,15 @@
  * Capability vocabulary shared with `GET /api/platform`.
  *
  * The backend owns the truth; this module only knows how the UI must react to
- * it. The single rule that matters: an unknown capability set never hides or
+ * it. Legacy capabilities retain their historical unknown behavior; terminal.local
+ * requires explicit admission. An unknown legacy capability set never hides or
  * disables anything, so a dashboard talking to a server without the endpoint
  * (or to a temporarily failing one) behaves exactly like the Windows baseline
  * instead of rendering a blank or gutted page.
  */
 
 export type PlatformCapability =
+  | 'terminal.local'
   | 'terminal.native'
   | 'terminal.detach'
   | 'rewind'
@@ -26,6 +28,8 @@ export function capabilityAllowed(
   capabilities: CapabilityMap | null | undefined,
   capability: PlatformCapability | string,
 ): boolean {
+  // Ordinary terminal must never mount before its own admission is known.
+  if (capability === 'terminal.local') return capabilities?.[capability] === true;
   if (!capabilities) return true;
   return capabilities[capability] !== false;
 }

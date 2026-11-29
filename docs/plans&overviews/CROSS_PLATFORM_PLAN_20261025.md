@@ -225,3 +225,10 @@ macOS 需要 `open`，Linux 需要 `xdg-open` 且存在 `DISPLAY`/`WAYLAND_DISPL
 不支持平台的契约沿用既有 picker 状态而不是新增 `501`：非 Windows 或
 `interactive_desktop()` 为假时返回 `status: unavailable`，前端读取
 `fileDialog.native` 能力禁用新按钮并显示可见说明，手工目录浏览保持可用。
+
+## CP-X5 main checkpoint (2026-11-29)
+
+普通终端采用独立 `terminal.local` 准入；`terminal.native` 继续仅 Windows，POSIX
+Session TUI 不开放。当前普通终端也仅 Windows 准入，Linux/macOS 后端候选尚缺本轮
+目标平台证据。完整矩阵、文件来源、非持久与 unknown/no-replay 边界见
+[CP-X5 checkpoint](CP_X5_MAIN_CHECKPOINT_20261129.md)。

@@ -24,6 +24,7 @@ CAPABILITY_KEYS = {
     "auth.persistence",
     "time.hostZone",
     "job.runtimeOwner",
+    "terminal.local",
     "terminal.native",
     "terminal.detach",
     "rewind",

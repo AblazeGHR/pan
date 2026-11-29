@@ -18,7 +18,7 @@ const STARTUP_FAILURE_MESSAGES: Record<string, string> = {
   'sidecar-dependency-missing': '终端引擎依赖未安装（emulator sidecar 的 npm 包缺失），本次没有启动任何 shell。',
   'node-missing': '未找到 Node 运行时，终端引擎无法启动，本次没有启动任何 shell。',
   'sidecar-script-missing': '终端引擎脚本缺失，无法启动，本次没有启动任何 shell。',
-  'unsupported-platform': '当前平台不支持常驻终端（仅 Windows 生产宿主）。',
+  'unsupported-platform': '当前平台尚未通过普通本机终端验收，无法启动终端。',
   'guard-create-failed': '终端引擎的进程守卫创建失败，无法启动，本次没有启动任何 shell。',
   'engine-startup-failed': '终端引擎启动失败，本次没有启动任何 shell。',
   'bootstrap-failed': '终端引导失败，本次没有启动任何 shell。',
@@ -29,13 +29,11 @@ function startupFailureMessage(reason?: string | null): string | undefined {
 }
 
 /**
- * Route guard: the POSIX backends do not implement the native PTY terminal
- * yet, so the server advertises `terminal.native: false`. Navigating here
- * directly must explain that instead of polling an API that answers
- * "unsupported" and showing an empty shell that looks broken.
+ * Ordinary terminals use their own admission; Session TUI remains gated by
+ * terminal.native. Unknown admission never starts polling or creates a shell.
  */
 export default function TerminalPanel() {
-  const supported = useCapability('terminal.native');
+  const supported = useCapability('terminal.local');
   const platform = usePlatformStore((state) => state.platform);
   if (!supported) {
     return (
@@ -47,7 +45,7 @@ export default function TerminalPanel() {
         >
           <h1 className="mb-2 font-semibold">当前平台暂不支持终端</h1>
           <p className="text-text-secondary">
-            服务端运行在 {platformLabel(platform)} 上，尚未提供原生 PTY 终端（terminal.native）。
+            服务端运行在 {platformLabel(platform)} 上，普通本机终端尚不可用（terminal.local）。
             Session、Worker、编辑器与自动化不受影响；本入口不会创建任何进程。
           </p>
         </div>
@@ -58,6 +56,7 @@ export default function TerminalPanel() {
 }
 
 function TerminalWorkspace() {
+  const platform = usePlatformStore((state) => state.platform);
   const [records, setRecords] = useState<TerminalView[]>([]);
   const [showArchived, setShowArchived] = useState(false);
   const [selected, setSelected] = useState('');
@@ -235,6 +234,9 @@ function TerminalWorkspace() {
   }
 
   return <section className="flex flex-col flex-1 min-h-0 p-3 gap-2" aria-label="全局终端">
+    {(platform === 'linux' || platform === 'darwin') && <p role="note" className="text-sm text-text-secondary">
+      本机终端由当前服务托管；服务退出或重启后无法恢复旧终端。Session Terminal TUI 与持久分离在此平台不受支持。
+    </p>}
     <header className="flex flex-wrap items-center gap-2 rounded-xl border border-border-default bg-bg-secondary p-3">
       <h1 className="font-semibold mr-2">全局终端 <span className="text-xs font-normal text-text-tertiary">{records.filter(record => !record.archived).length} 个未归档 · {records.filter(record => record.archived).length} 个已归档</span></h1>
       <input aria-label="工作目录" placeholder="工作目录（留空用默认值）" value={cwd} onChange={(event) => setCwd(event.target.value)}
