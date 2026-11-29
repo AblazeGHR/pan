@@ -7,6 +7,7 @@ import subprocess
 import sys
 import os
 import time
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -283,7 +284,7 @@ def test_first_scan_emits_sanitized_health(service, tmp_path):
 @pytest.mark.skipif(os.name != 'nt', reason='candidate launcher targets Windows PowerShell')
 def test_candidate_launcher_first_scan_and_single_owner(service, tmp_path):
     api, state = service
-    launcher = 'D:/project/Pan/.workflow/codex-rotation-incident-20261123/run-live.candidate.ps1'
+    launcher = str(Path(__file__).parent / 'support' / 'codex_limit_watch.ps1')
     command = ['powershell.exe', '-NoProfile', '-File', launcher, '-Python', sys.executable,
                '-Script', rotate.__file__, '-Api', api.base, '-Ledger', str(tmp_path / 'ledger.json'),
                '-Bridge', str(tmp_path / 'bridge'), '-OwnerLock', str(tmp_path / 'owner.lock'),
