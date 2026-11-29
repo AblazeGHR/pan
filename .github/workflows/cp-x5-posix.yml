@@ -16,6 +16,7 @@ on:
       - 'packages/web/src/utils/platformCapabilities.ts'
       - 'packages/web/e2e/cp-x5-terminal.mjs'
       - 'tests/test_x5_*.py'
+      - 'tests/support/cp_x5_ci_evidence.py'
       - 'tests/test_platform_layer.py'
       - 'tests/test_platform_api.py'
       - 'tests/test_terminal_api.py'
@@ -76,7 +77,7 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pan-playwright
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
-            python scripts/install_ci_playwright.py --evidence-dir evidence/cp-x5-posix/${RUNNER_OS}/dependencies
+            python scripts/install_ci_playwright.py --evidence-dir evidence/cp-x5-posix/${{ matrix.os }}/dependencies
           else
             python -m playwright install chromium
           fi
@@ -97,6 +98,9 @@ jobs:
           tests/test_terminal_ws.py
           -q -ra --tb=short
           --junitxml=evidence/cp-x5-posix/${{ matrix.os }}/pytest.xml
+
+      - name: Require actual native product and ownership evidence
+        run: python -m tests.support.cp_x5_ci_evidence evidence/cp-x5-posix/${{ matrix.os }}/pytest.xml
 
       - name: Upload CP-X5 POSIX evidence
         if: always()

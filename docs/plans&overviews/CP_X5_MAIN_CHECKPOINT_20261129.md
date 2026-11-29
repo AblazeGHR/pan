@@ -5,7 +5,7 @@
 The ordinary-terminal source port is small and clean. Rev2 opens `terminal.local` on
 Linux and macOS behind a dedicated, branch/path-limited CI workflow; the final support
 claim remains conditional on that workflow's exact-SHA green runs. This is a reviewable
-source checkpoint until both native runners produce the required evidence.
+source checkpoint until the final exact SHA completes both native and core gates.
 
 - Worktree: `D:/project/pan-worktrees/cp-x5-main-checkpoint`.
 - Branch: `feat/cp-x5-main-checkpoint`.
@@ -52,12 +52,13 @@ attachments; it does not transfer process ownership. Service exit/restart cannot
 restore an old terminal. Missing runtime/owner stays cleanup-failed/unknown, keeps
 its identity, and cannot respawn the same registry ID. Unknown cleanup retains the
 original resource; stale PID/PGID never grants signal authority. Detach is refused.
-An explicit POSIX UI note describes this boundary if admission is later enabled.
+An explicit POSIX UI note describes this boundary on admitted platforms.
 
 ## Current validation
 
-All Python commands use `D:/project/Pan/.venv/Scripts/python.exe` and
-`scripts/run_tests_isolated.py`; only disposable data and non8767/8768 ports are used.
+Local Python commands use `D:/project/Pan/.venv/Scripts/python.exe`; native CI uses
+setup-python 3.12. All product tests use `scripts/run_tests_isolated.py`, disposable
+data and non8767/8768 ports.
 
 - Frontend dependency install: `pnpm install --frozen-lockfile`, exit 0.
 - Emulator dependency install: `npm ci --ignore-scripts`, exit 0, existing exact lock.
@@ -85,7 +86,18 @@ All Python commands use `D:/project/Pan/.venv/Scripts/python.exe` and
   sidecar and Chromium, then runs the real POSIX PTY/owner, authenticated HTTP/WS and
   production Chromium test set on `ubuntu-latest` and `macos-latest`. Existing
   `platform-fast` and other core workflows remain unchanged.
-- Rev2 target evidence is pending the authorized candidate push and exact-SHA CI run.
+- Rev2 native acceptance on `ca64aabe325d0dc641d76ac79d25f124465e4c65`:
+  [dedicated run 46279062786](https://github.com/AblazeGHR/pan/actions/runs/46279062786)
+  succeeded with two actual jobs. Linux: 138 passed / 4 skipped. macOS: 137 passed /
+  5 skipped. Both JUnit files record the real authenticated product HTTP/WS and
+  Chromium test as passed, alongside real PTY, host, lease, ownership and no-replay
+  cases. Skips are Windows-only contracts plus the Linux EIO case on macOS.
+  Artifacts: `cp-x5-posix-{ubuntu,macos}-latest-ca64aabe325d0dc641d76ac79d25f124465e4c65`.
+  Downloaded JUnit copies are in `.pytest_cache/cp-x5-ci/ca64aabe/posix/`.
+- The same SHA's [core run 46279062696](https://github.com/AblazeGHR/pan/actions/runs/46279062696)
+  was still running when this evidence was recorded. It must not be reported as
+  passed. Later candidate commits need their own exact-SHA dedicated/core results.
+- Remote main was verified by GitHub API as the original baseline `d9fcc2f...`.
 
 Setup corrections: the sidecar ships an npm lock, so frozen pnpm correctly refused
 to install without its own lock; corrected to `npm ci`, without changing lockfiles.
@@ -98,13 +110,33 @@ absolute paths through apply_patch; repository inspections run from the explicit
 root. This prevents a frontend cwd from silently selecting a different file. These
 setup failures did not alter protected worktrees, product state or existing data.
 
+Rev2 red evidence and persistent corrections:
+
+- `854f5a90`, run 46272323181: failed during workflow admission, no jobs/logs.
+  `runner.temp` was incorrectly used at job env scope. Moving it to the browser
+  install/test steps produced both real jobs on the next run. The Node/Python
+  browser path is identical at those steps. No no-job run counts as evidence.
+- `1f165bab`, run 46275142502: two real jobs, both failed the legacy WebSocket
+  test expecting Linux ordinary terminals to be unsupported. `ca64aabe` now tests
+  READY plus unknown-terminal 404/zero lease without weakening refusal assertions.
+- A local Windows product shutdown timed out once. Adding a Windows skip was an
+  unjustified response and violated the no-new-skip requirement. The skip is now
+  removed. Restored test: 8 passed in 17.35s, JUnit
+  `.pytest_cache/cp-x5-windows-product-restored.xml`. This does not prove the
+  intermittent shutdown timeout impossible; a recurrence remains a real failure.
+- CI now inspects JUnit and requires the named PTY/host/owner/no-replay/product
+  cases to exist once and have no skip/error/failure. That rejects capability skip
+  and missing product evidence before acceptance. Chromium also waits for the real
+  snapshot frame, checks the applied cursor validity and the shell witness bytes.
+
 ## Remaining work and acceptance boundary
 
 1. Complete the dedicated Linux/macOS exact-SHA workflow and inspect JUnit/artifacts.
    A green workflow is required before treating either POSIX platform as supported.
 2. Freeze candidate SHA, run three-platform imports/collection/contract subset and
    Windows ownership/emulator/TerminalService regression. Only MA decides acceptance
-   and integration. No changes to main/practical refs, push, merge or deployment.
+   and integration. Candidate pushes are authorized; main/practical advancement,
+   force push, merge and deployment are not.
 
 Engineering estimate (not measured acceptance): the dedicated workflow should provide
 the first low-cost Linux/macOS evidence; CI availability and unexpected PTY cleanup

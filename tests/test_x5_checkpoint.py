@@ -46,8 +46,8 @@ def test_local_admission_does_not_admit_session_tui(monkeypatch, adapter):
 
 
 @pytest.mark.skipif(
-    os.name == "nt" or not platform.supports("terminal.local"),
-    reason="Dedicated authenticated POSIX acceptance runs on Linux/macOS; Windows has the owned regression",
+    not platform.supports("terminal.local"),
+    reason="Ordinary terminal product admission is explicitly unsupported on this host",
 )
 def test_product_authenticated_http_ws_and_browser(tmp_path):
     from tests.test_terminal_pan_lifecycle_ma import Pan

@@ -229,6 +229,7 @@ macOS 需要 `open`，Linux 需要 `xdg-open` 且存在 `DISPLAY`/`WAYLAND_DISPL
 ## CP-X5 main checkpoint (2026-11-29)
 
 普通终端采用独立 `terminal.local` 准入；`terminal.native` 继续仅 Windows，POSIX
-Session TUI 不开放。当前普通终端也仅 Windows 准入，Linux/macOS 后端候选尚缺本轮
-目标平台证据。完整矩阵、文件来源、非持久与 unknown/no-replay 边界见
+Session TUI 不开放。候选已声明 Windows/Linux/macOS 普通终端，POSIX 使用非持久
+TerminalService + PTY + 原 emulator。专用原生 Linux/macOS CI 已在 `ca64aabe` 验证；
+后续精确 SHA 仍须经过同一门禁与通用三平台检查。完整矩阵、文件来源、非持久与 unknown/no-replay 边界见
 [CP-X5 checkpoint](CP_X5_MAIN_CHECKPOINT_20261129.md)。
