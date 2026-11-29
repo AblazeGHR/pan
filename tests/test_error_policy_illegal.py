@@ -203,3 +203,132 @@ def test_unconfirmed_stop_and_reused_worker_id_retain_ownership(monkeypatch):
         await worker._stop_policy_worker(w)
         assert stop.await_count == 1 and worker.workers[w.worker_id] is replacement
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["cancel_publish", "report_failure"])
+def test_persisted_policy_stop_survives_post_commit_cancel_and_report_failure(monkeypatch, failure):
+    async def run():
+        configure()
+        s = session.create("post-commit-failure", adapter="codex")
+        w = worker.Worker(worker_id="post-commit-worker", session_id=s.id,
+                          adapter=CodexAdapter(), status="running", pending_signal=asyncio.Queue())
+        w._execution_seq = 1
+        worker.workers[w.worker_id] = w
+        offline.begin(s, offline.owner(w))
+        calls = []
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        async def publish(*args, **kwargs):
+            entered.set()
+            if failure == "cancel_publish":
+                await release.wait()
+        async def report(*args, **kwargs):
+            calls.append("report")
+            if failure == "report_failure":
+                raise RuntimeError("synthetic report delivery failure")
+        async def stop(worker_id, **kwargs):
+            calls.append("stop")
+            return None
+        monkeypatch.setattr(worker, "_publish_terminal_events", publish)
+        monkeypatch.setattr(worker, "_enqueue_report", report)
+        monkeypatch.setattr(worker, "kill_worker", stop)
+        task = asyncio.create_task(worker._finish_task_error(w, s, "synthetic quota",
+            error_context={"cli_raw": copy.deepcopy(RAW)}))
+        await entered.wait()
+        assert s.illegal_batches and w._policy_stop_pending
+        if failure == "cancel_publish":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(RuntimeError, match="report delivery"):
+                await task
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert calls[-1] == "stop"
+        assert offline.is_illegal(s)
+        assert s.offline_owner["token"] == w.offline_token
+    asyncio.run(run())
+
+
+def test_persisted_policy_stop_waits_until_report_after_normal_publish(monkeypatch):
+    async def run():
+        configure()
+        s = session.create("post-commit-order", adapter="codex")
+        w = worker.Worker(worker_id="order-worker", session_id=s.id,
+                          adapter=CodexAdapter(), status="running", pending_signal=asyncio.Queue())
+        w._execution_seq = 1
+        worker.workers[w.worker_id] = w
+        offline.begin(s, offline.owner(w))
+        calls = []
+        async def publish(*args, **kwargs): calls.append("publish")
+        async def report(*args, **kwargs): calls.append("report")
+        async def stop(worker_id, **kwargs): calls.append("stop")
+        monkeypatch.setattr(worker, "_publish_terminal_events", publish)
+        monkeypatch.setattr(worker, "_enqueue_report", report)
+        monkeypatch.setattr(worker, "kill_worker", stop)
+        await worker._finish_task_error(w, s, "synthetic quota",
+            error_context={"cli_raw": copy.deepcopy(RAW)})
+        await asyncio.sleep(0); await asyncio.sleep(0)
+        assert calls[:2] == ["publish", "report"] and calls[-1] == "stop"
+    asyncio.run(run())
+
+
+
+def test_same_incident_wake_during_old_worker_stop_is_consumed_once(monkeypatch):
+    async def run():
+        configure()
+        s = session.create("wake-during-stop", adapter="codex")
+        w = worker.Worker(worker_id="wake-stop-worker", session_id=s.id,
+                          adapter=CodexAdapter(), status="running", pending_signal=asyncio.Queue())
+        w._execution_seq = 1
+        worker.workers[w.worker_id] = w
+        offline.begin(s, offline.owner(w))
+        await worker._persist_task_item(s, "old", "user", None, None, "old", auto_force=False)
+        terminal = await worker._persist_terminal_state(w, s, "error", "synthetic quota",
+            expected_owner=offline.owner(w), error_context={"cli_raw": copy.deepcopy(RAW)})
+        expected = offline.current_incident(s)
+        calls = []
+        async def stop(worker_id, **kwargs):
+            calls.append("stop-start")
+            wake = await worker.wake_session(s.id, client_message_id="during-stop", expected_incident=expected)
+            assert wake["status"] == "queued"
+            calls.append("wake-queued")
+            return None
+        monkeypatch.setattr(worker, "kill_worker", stop)
+        await worker._stop_policy_worker(w)
+        assert calls == ["stop-start", "wake-queued"]
+        wake_rows = [row for row in s.queue_pending if row.get("clientMessageId") == "during-stop"]
+        assert len(wake_rows) == 1 and wake_rows[0].get("wakeMessage") is True
+        worker.workers.clear(); worker._workers_by_session.clear()
+        offline.activate(s, {"token": "successor", "generation": 2}, remember=lambda row: None)
+        assert len([row for row in s.queue_pending if row.get("clientMessageId") == "during-stop"]) == 1
+    asyncio.run(run())
+
+
+def test_committed_save_waiter_cancellation_still_stops_once(monkeypatch):
+    async def run():
+        configure()
+        s = session.create("cancel-save-waiter", adapter="codex")
+        w = worker.Worker(worker_id="cancel-save-worker", session_id=s.id,
+                          adapter=CodexAdapter(), status="running", pending_signal=asyncio.Queue())
+        w._execution_seq = 1
+        worker.workers[w.worker_id] = w
+        offline.begin(s, offline.owner(w))
+        original = worker._flush_history_now
+        async def committed_then_cancel(*args, **kwargs):
+            await original(*args, **kwargs)
+            assert kwargs["outcome"].succeeded
+            raise asyncio.CancelledError()
+        stop = AsyncMock(return_value="stop unknown")
+        monkeypatch.setattr(worker, "_flush_history_now", committed_then_cancel)
+        monkeypatch.setattr(worker, "kill_worker", stop)
+        with pytest.raises(asyncio.CancelledError):
+            await worker._finish_task_error(w, s, "synthetic quota", error_context={"cli_raw": copy.deepcopy(RAW)})
+        assert w._policy_stop_pending and w._terminal_handled
+        await w._policy_stop_task
+        worker._schedule_policy_stop(w)
+        assert stop.await_count == 1
+        assert offline.is_illegal(s) and s.last_result["status"] == "error"
+        assert s.offline_owner["token"] == w.offline_token
+    asyncio.run(run())

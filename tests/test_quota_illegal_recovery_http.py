@@ -17,13 +17,16 @@ from tests import test_real_queue_http_e2e as h
 
 
 @pytest.mark.skipif(os.name != "nt", reason="restricted owner-only script IPC is Windows-only")
-def test_quota_illegal_to_same_incident_wake_consumed_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fault", [None, "save-cancel", "publish", "report"])
+def test_quota_illegal_to_same_incident_wake_consumed_once(tmp_path, monkeypatch, fault):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]
     assert port not in {8767, 8768}
     monkeypatch.setattr(h, "PORT", port)
     monkeypatch.setattr(h, "SERVER_LAUNCHER", h.ROOT / "tests/support/automation_http_server.py")
     monkeypatch.setenv("PAN_E2E_ROTATION_CODEX", "1")
+    if fault:
+        monkeypatch.setenv("PAN_E2E_POLICY_FAULT", fault)
     root = tmp_path / "owned-service"; root.mkdir()
     wake_text = "Resume configured quota incident"
     (root / "config.json").write_text(json.dumps({"qq": {"enabled": False}, "wechat": {"enabled": False},
@@ -68,13 +71,19 @@ def test_quota_illegal_to_same_incident_wake_consumed_once(tmp_path, monkeypatch
         state = h._wait_for(lambda: (d if (d := api.session(sid)).get("currentIncident") else None), timeout=30,
                             label="quota terminal and Illegal committed")
         assert state["illegalOffline"] and state["lastResult"]["status"] == "error"
-        h._wait_for(lambda: not any(w["sessionId"] == sid for w in request("GET", "/api/list")["workers"]),
-                    timeout=15, label="original Worker safely offline")
+        if fault:
+            h._wait_for(lambda: (root / "policy-faults.jsonl").exists() and 'stop-enter' in (root / "policy-faults.jsonl").read_text(),
+                        timeout=15, label="durable decision schedules stop despite terminal fault")
+        else:
+            h._wait_for(lambda: not any(w["sessionId"] == sid for w in request("GET", "/api/list")["workers"]),
+                        timeout=15, label="original Worker safely offline")
         request("POST", f"/api/sessions/{sid}/queue", {"text": "Later command", "clientMessageId": "later"})
         metadata = json.loads((root / "sessions" / (sid + ".json")).read_text(encoding="utf-8"))
         assert [row["text"] for row in metadata["queue_pending"]] == ["Old backlog", "Later command"]
         assert all(row.get("queueLockSource") == "illegal" for row in metadata["queue_pending"])
         state = scan()
+        if fault:
+            (root / "release-policy-stop").touch()
         batch, = state["batches"]; target, = batch["targets"]
         assert not batch["workers"]  # The incident path does not restart unrelated Sessions.
         assert target["continuation"]["status"] == "queued"
@@ -89,6 +98,10 @@ def test_quota_illegal_to_same_incident_wake_consumed_once(tmp_path, monkeypatch
         again = scan()
         assert again["batches"][0]["targets"][0]["continuation"] == target["continuation"]
         assert native() == received
+        if fault:
+            stages = [json.loads(line)["stage"] for line in (root / "policy-faults.jsonl").read_text().splitlines()]
+            assert stages.count("stop-enter") == stages.count("stop-return") == 1
+            assert {"save-cancel": "committed-save-cancel", "publish": "publish-failure", "report": "report-failure"}[fault] in stages
         assert len((root / "synthetic-provider" / "switches.jsonl").read_text().splitlines()) == 1
         history = [json.loads(line) for line in (root / "sessions" / (sid + ".history.jsonl")).read_text(encoding="utf-8").splitlines()]
         delivered = [row for row in history if target["continuation"]["queueItemId"] in row.get("queueItemIds", [])]

@@ -1365,3 +1365,23 @@ def test_direct_http_issue_requires_trusted_target():
     assert rotate.valid_issue(event) is None
     event['system']['sessionId'] = 'foreign'
     assert rotate.valid_issue(event) is None
+
+
+def test_policy_rotation_keeps_other_live_workers_outside_restart_batch(service, tmp_path):
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / "policy-other-workers.json", True)
+    rotate.observe(api, ledger)
+    event = issue()
+    state["events"].append({"seq": 1, "event": event})
+    # The failed target is offline, while an unrelated Codex Worker stays live.
+    state["workers"] = [w for w in state["workers"] if w["sessionId"] != "s1"]
+    before = copy.deepcopy(state["workers"])
+    state["details"]["s1"] = policy_detail(event)
+    rotate.observe(api, ledger)
+    bridge = RecoveryBridge()
+    rotate.inspect_quota(ledger, bridge, now=lambda: 1000)
+    run_reconcile(api, bridge, ledger)
+    assert bridge.current == "b" and bridge.switches == [("a", "b")]
+    assert ledger.data["batches"][0]["workers"] == {}
+    assert state["workers"] == before
+    assert [path for path, _ in state["posts"]] == ["/api/sessions/wake"]

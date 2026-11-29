@@ -26,6 +26,7 @@ import inspect
 import json
 import logging
 import os
+import sys
 import tempfile
 import time
 import uuid
@@ -328,6 +329,7 @@ class Worker:
     _stream_raw_line_count: int = 0
     _host_exit_illegal: bool = False
     _policy_stop_pending: bool = False
+    _policy_stop_task: asyncio.Task | None = None
     _terminal_handled: bool = False
     # 已完成的协议序列化快照（仅兼容旧测试/嵌入方，队列真源仍在 Session）。
     _current_serialized: bytes | None = None
@@ -410,6 +412,8 @@ def _bump_worker_generation(w: Worker) -> None:
     w.generation += 1
     w._provider_launch_binding = None
     w.offline_token = uuid.uuid4().hex
+    w._policy_stop_pending = False
+    w._policy_stop_task = None
     _worker_generations[w.session_id] = max(
         _worker_generations.get(w.session_id, -1), w.generation,
     )
@@ -2286,12 +2290,15 @@ async def _persist_terminal_state_locked(
             # committed. Keep its dedup/outbox fact and runtime terminal latch.
             w.status = status
             w._terminal_handled = True
+            if policy_terminal:
+                w._policy_stop_pending = True
+                _schedule_policy_stop(w)
         else:
             rollback_terminal()
         raise
     w.status = status
-    w._terminal_handled = True
     w._policy_stop_pending = bool(policy_terminal)
+    w._terminal_handled = True
     return {
         "autoReportAdmission": copy.deepcopy(w._auto_report_admission or {"version": 1, "inputs": [], "enabled": False}),
         "taskSeq": task_seq,
@@ -2373,12 +2380,19 @@ def _finish_terminal_bookkeeping(w: Worker, terminal: dict) -> None:
     w._prompt_ref = None
     w.last_activity = time.monotonic()
     if w._policy_stop_pending:
-        asyncio.create_task(_stop_policy_worker(w), name="terminal-policy-stop:" + w.worker_id)
+        _schedule_policy_stop(w)
     else:
         _signal_task_done(w)
         _maybe_restart_pending(w)
     if terminal.get("enrichmentKey"):
         _schedule_usage_enrichment(w.session_id)
+
+
+def _schedule_policy_stop(w):
+    """One stop attempt per durable policy decision; unknown is not replayed."""
+    if w._policy_stop_pending and w._policy_stop_task is None:
+        w._policy_stop_task = asyncio.create_task(
+            _stop_policy_worker(w), name="terminal-policy-stop:" + w.worker_id)
 
 
 async def _stop_policy_worker(w):
@@ -2798,13 +2812,16 @@ async def _finish_task_error(w: Worker, s, result: str, *,
     )
     if terminal is None:
         return
-    await _publish_terminal_events(w, terminal, s)
-    await _enqueue_report(
-        w.session_id, terminal["status"], terminal["result"],
-        terminal["taskId"], w.worker_id,
-        diagnostic=terminal.get("reportDiagnostic"),
-    )
-    _finish_terminal_bookkeeping(w, terminal)
+    try:
+        await _publish_terminal_events(w, terminal, s)
+        await _enqueue_report(
+            w.session_id, terminal["status"], terminal["result"],
+            terminal["taskId"], w.worker_id,
+            diagnostic=terminal.get("reportDiagnostic"),
+        )
+    finally:
+        if w._policy_stop_pending or sys.exc_info()[0] is None:
+            _finish_terminal_bookkeeping(w, terminal)
 
 
 # ── 流式块防抖落盘（A1）──
@@ -3509,22 +3526,19 @@ async def _read_stdout(w: Worker):
                 continue
             # Base state is durable before this point.  Usage enrichment is only
             # scheduled after the result/idle pair and never delays either.
-            await _publish_terminal_events(w, terminal, s)
-            # Snapshot the input metadata before any cleanup.  Reports must be
-            # paired with this turn's queue item, never with a global/previous
-            # task id.
-            # 订阅制报告：完成 → 若被订阅则 append 到 manager 的落盘队列（立项 4.3）
-            # error 报告从本 run 的已知捕获附最后一条有用消息（result 空时
-            # 保住 429 原因/重置时间，result 已有错误时保留上下文）。
-            await _enqueue_report(w.session_id, terminal["status"], terminal["result"],
-                                  terminal["taskId"], w.worker_id,
-                                  admission=terminal.get("autoReportAdmission"),
-                                  diagnostic=terminal.get("reportDiagnostic"),
-                                  prompt=terminal)
-            was_native = w._native_external_turn_active
-            w._native_external_turn_active = False
-            w._native_reservation_busy = False
-            _finish_terminal_bookkeeping(w, terminal)
+            try:
+                await _publish_terminal_events(w, terminal, s)
+                await _enqueue_report(w.session_id, terminal["status"], terminal["result"],
+                                      terminal["taskId"], w.worker_id,
+                                      admission=terminal.get("autoReportAdmission"),
+                                      diagnostic=terminal.get("reportDiagnostic"),
+                                      prompt=terminal)
+            finally:
+                was_native = w._native_external_turn_active
+                w._native_external_turn_active = False
+                w._native_reservation_busy = False
+                if w._policy_stop_pending or sys.exc_info()[0] is None:
+                    _finish_terminal_bookkeeping(w, terminal)
             if was_native and w.native_control_mode == "pan" and w.pending_signal is not None:
                 w.pending_signal.put_nowait({"type": "queue_signal"})
             continue
