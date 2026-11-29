@@ -35,7 +35,10 @@ def test_http_prompt_selection_and_persistence(monkeypatch, copy_settings, optio
     retarget = Mock(return_value={"updated": 0})
     monkeypatch.setattr(server.background_jobs, "retarget_session_jobs", retarget)
     # Real HTTP routing/JSON boundary, without starting application workers.
-    response = TestClient(server.app).post(f"/api/sessions/{a.id}/handoff", json={
+    from tests.support.auth_credentials import authenticated_headers
+    from pathlib import Path
+    headers = authenticated_headers(server.app, Path(sess.SESSION_DIR).parent, monkeypatch)
+    response = TestClient(server.app, headers=headers).post(f"/api/sessions/{a.id}/handoff", json={
         "handoffPrompt": " new brief ", "copySettings": copy_settings,
         "adapter": "codex", **options,
     })

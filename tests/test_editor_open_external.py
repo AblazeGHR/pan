@@ -384,6 +384,8 @@ def test_route_maps_success_and_rejection_to_http_status(monkeypatch, tmp_path):
     )
 
     with TestClient(server.app) as client:
+        from tests.support.auth_credentials import authenticated_headers
+        client.headers.update(authenticated_headers(server.app, tmp_path, monkeypatch))
         success = client.post(
             "/api/editor/open-external",
             json={"session_id": session.id, "path": "file.txt"},

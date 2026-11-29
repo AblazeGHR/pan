@@ -651,16 +651,21 @@ def test_worker_path_saves_incrementally_and_reloads(tmp_path, monkeypatch):
     ])
     asyncio.run(worker._read_stdout(w))
     sid = s.id
-    assert _no_ts(s.history) == [{"role": "assistant", "content": "hello"}]
+    rows = _no_ts(s.history)
+    assert len(rows) == 2
+    assert rows[0] == {"role": "assistant", "content": "hello"}
+    assert rows[1]["role"] == rows[1]["kind"] == "terminal"
+    assert rows[1]["terminal"]["status"] == "done"
+    assert rows[1]["terminal"]["eventId"]
     assert s.last_result["status"] == "done"
-    assert len(_jsonl_lines(sid)) == 1
-    assert _no_ts(_jsonl_lines(sid)) == [{"role": "assistant", "content": "hello"}]
+    assert len(_jsonl_lines(sid)) == 2
+    assert _no_ts(_jsonl_lines(sid)) == rows
 
     # 冷启动重载：完整
     _cleanup()
     monkeypatch.setattr(_sess, "SESSION_DIR", tmp_path / "sessions")
     s2 = _sess.get(sid)
-    assert _no_ts(s2.history) == [{"role": "assistant", "content": "hello"}]
+    assert _no_ts(s2.history) == rows
     assert s2.cli_session_id == "cbc-e2e"
     assert s2.last_result["status"] == "done"
     _cleanup()

@@ -2,8 +2,8 @@
 
 两个层面：
 
-1. 真实平台：``/api/platform`` 只返回平台名 + 能力布尔值，无需 user key /
-   实例身份，也不泄露路径、账号或版本。
+1. 真实平台：匿名访问遭拒，已认证的 ``/api/platform`` 只返回平台名与
+   能力布尔值，不泄露路径、账号或版本。
 2. 模拟不支持平台（monkeypatch 平台层）：Terminal / Rewind / main lifecycle
    返回稳定的 ``501 unsupported_platform``，不是 500、不是半启动。
 
@@ -21,35 +21,63 @@ import packages.web.server as srv
 from packages.core import platform as platform_layer
 
 CAPABILITY_KEYS = {
+    "auth.persistence",
     "terminal.native",
     "terminal.detach",
     "rewind",
     "service.lifecycle",
     "processOwner",
     "secretStore",
+    "script.localIpc",
     "fileManager.reveal",
     "fileDialog.native",
 }
 
 
+_TEST_TOKEN = None
+
+
+@pytest.fixture(autouse=True)
+def _isolated_admin(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from packages.automation.auth import UserAuth
+    from tests.support.auth_credentials import provision
+    import sys
+    auth = UserAuth(tmp_path / "auth")
+    token = auth.login(provision(auth))
+    monkeypatch.setattr(srv.app.state, "automation", SimpleNamespace(auth=auth), raising=False)
+    monkeypatch.setattr(sys.modules[__name__], "_TEST_TOKEN", token)
+
+
 def _client():
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=srv.app), base_url="http://isolated",
+        headers={"Authorization": "Bearer " + _TEST_TOKEN},
     )
+
+
+def test_platform_endpoint_rejects_anonymous():
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=srv.app),
+                                     base_url="http://isolated") as client:
+            return await client.get("/api/platform")
+    assert asyncio.run(run()).status_code == 401
 
 
 def _unsupported(monkeypatch):
     """把平台层钉在“只支持 Windows 能力集之外的平台”。"""
     monkeypatch.setattr(platform_layer, "is_windows", lambda value=None: False)
+    original_supports = platform_layer.supports
     monkeypatch.setattr(
-        platform_layer, "supports", lambda name, platform=None: False,
+        platform_layer, "supports",
+        lambda name, platform=None: original_supports(name, platform) if name == "auth.persistence" else False,
     )
 
 
 def test_platform_endpoint_is_read_only_and_minimal():
     async def run():
         async with _client() as client:
-            # 不带任何 key / cookie / 实例身份头：与其它只读 summary 同级。
+            # 只读能力摘要仍须通过管理员身份验证。
             response = await client.get("/api/platform")
         assert response.status_code == 200, response.text
         return response.json()

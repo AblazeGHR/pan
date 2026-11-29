@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import PASSWORD
 from tests.support.authorization import authenticate_user_requests
 """Owned Node -> Event -> bounded parallel command retries and actual HTTP recovery."""
 from dataclasses import asdict
@@ -30,7 +31,7 @@ def test_node_parallel_finite_retries_and_uncertain_confirmation_http(tmp_path,m
         return all(not psutil.pid_exists(p['pid']) or psutil.Process(p['pid']).create_time()!=p['created'] for p in evidence['processes'])
     def view():return rt.request('GET','/api/automation')
     def login():
-        key=(rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key=PASSWORD
         return {'Authorization':'Bearer '+rt.request('POST','/api/automation/login',json={'key':key})['token']}
     def trace():
         path=cli/'trace'

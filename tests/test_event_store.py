@@ -1,4 +1,5 @@
 """Durable acceptance, bounded recovery/replay and attempt foundation contracts."""
+from tests.support.auth_credentials import provision
 import asyncio
 import copy
 from datetime import datetime, timezone, timedelta
@@ -197,7 +198,7 @@ async def test_api_bounded_pages_replay_authorization_and_dedup(tmp_path):
         await terminal(svc)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as client, httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as anonymous:
             assert (await client.post('/api/automation/events/replay',json={'eventIds':['api']})).status_code==401
-            token=(await client.post('/api/automation/login',json={'key':svc.auth.key()})).json()['token']
+            token=(await client.post('/api/automation/login',json={'key':provision(svc.auth)})).json()['token']
             auth={'Authorization':'Bearer '+token}
             assert (await client.get('/api/automation/events?limit=101')).status_code==400
             page=(await client.get('/api/automation/events?limit=1')).json()

@@ -23,7 +23,7 @@ try {
   const page = await context.newPage();
   page.on('pageerror', (error) => evidence.errors.push(error.message));
   await page.goto(base + '/react/');
-  const fixture = { 'x-notification-fixture': process.env.PAN_TEST_NOTIFICATION_NONCE };
+  const fixture = { 'x-notification-fixture': process.env.PAN_TEST_NOTIFICATION_NONCE, Origin: base };
   const emit = async (id, errorKind, code) => {
     const response = await context.request.post(base + '/__test/notification/emit', { headers: fixture,
       data: { owner, kind: 'error', id, errorKind, ...(code ? { code } : {}) } });
@@ -75,7 +75,6 @@ try {
   await expect(globalTool).toBeChecked();
   await expect(shared.getByRole('checkbox', { name: 'codex_error_payload · serverOverloaded', exact: true })).toBeChecked();
   await panel.getByRole('checkbox', { name: 'Enabled', exact: true }).check();
-  await panel.getByRole('button', { name: 'Save New errors', exact: true }).click();
   await expect(panel.getByRole('status').filter({ hasText: 'Saved.' })).toBeVisible();
   await expect(panel.getByRole('checkbox', { name: /Subscribe/ })).toHaveCount(0);
   const sharedSwitch = shared.getByRole('checkbox', { name: 'Enable error notification exclusions' });

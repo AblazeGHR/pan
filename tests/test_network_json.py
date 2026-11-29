@@ -39,6 +39,13 @@ def test_history_encoding_converts_only_non_json_leaves(monkeypatch):
 from packages.web import server
 
 
+def _inner_http_policy():
+    """Exercise the real routes and HTTP policy inside the outer auth layer."""
+    app = FastAPI()
+    app.include_router(server.app.router)
+    return server.HTTPPolicyMiddleware(app)
+
+
 @pytest.mark.parametrize("accepted,compressed", [
     ("gzip, br", True), ("gzip;q=0.5", True), ("*", True),
     ("gzip;q=0, *;q=1", False), ("identity", False),
@@ -111,26 +118,37 @@ def test_small_response_stays_plain_and_other_routes_are_not_compressed():
     assert issubclass(NetworkJSONResponse, JSONResponse)
 
 
-def test_real_summary_revalidates_current_preview_status_and_membership(monkeypatch):
+def test_real_summary_revalidates_current_preview_status_and_membership(monkeypatch, tmp_path):
     from packages.core import session as sess
     from types import SimpleNamespace
     target = sess.create("conditional-summary", adapter="codex")
     active = {}
     monkeypatch.setattr(server.worker, "find_alive_workers_by_session", lambda: active)
+    from tests.support.auth_credentials import authenticated_headers
+    headers = authenticated_headers(server.app, tmp_path, monkeypatch)
 
     async def run():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(server.app), base_url="http://test") as client:
+        inner = _inner_http_policy()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(server.app), base_url="http://test", headers=headers) as client, \
+                httpx.AsyncClient(transport=httpx.ASGITransport(inner), base_url="http://test") as policy:
             first = await client.get("/api/sessions?summary=1")
             assert first.status_code == 200
-            assert first.headers["cache-control"] == "private, no-cache"
+            assert first.headers["cache-control"] == "no-store"
+            inner_first = await policy.get("/api/sessions?summary=1")
+            assert inner_first.headers["cache-control"] == "private, no-cache"
             full = await client.get("/api/sessions")
-            assert full.headers["cache-control"] == "no-cache, no-store, must-revalidate"
+            assert full.headers["cache-control"] == "no-store"
+            assert (await policy.get("/api/sessions")).headers["cache-control"] == "no-cache, no-store, must-revalidate"
             assert "etag" not in full.headers
             etag = first.headers["etag"]
             same = await client.get("/api/sessions?summary=1", headers={"If-None-Match": etag})
             assert same.status_code == 304
+            assert same.headers["cache-control"] == "no-store"
             assert same.content == b""
             assert "content-length" not in same.headers
+            inner_same = await policy.get("/api/sessions?summary=1", headers={"If-None-Match": inner_first.headers["etag"]})
+            assert inner_same.status_code == 304
+            assert inner_same.headers["cache-control"] == "private, no-cache"
             # Weak tags also match the identity representation.
             identity = await client.get("/api/sessions?summary=1", headers={
                 "If-None-Match": f'"unrelated", {etag[2:]}', "Accept-Encoding": "identity"})
@@ -159,19 +177,24 @@ def test_real_summary_revalidates_current_preview_status_and_membership(monkeypa
             assert deleted.status_code == 200
             assert deleted.json() == {"sessions": []}
             detail = await client.get(f"/api/sessions/{target.id}?view=metadata")
-            assert detail.headers["cache-control"] == "no-cache, no-store, must-revalidate"
+            assert detail.headers["cache-control"] == "no-store"
+            assert (await policy.get(f"/api/sessions/{target.id}?view=metadata")).headers["cache-control"] == "no-cache, no-store, must-revalidate"
     asyncio.run(run())
 
 
-def test_real_history_compression_preserves_window_and_never_revalidates_summary():
+def test_real_history_compression_preserves_window_and_never_revalidates_summary(tmp_path, monkeypatch):
     from packages.core import session as sess
     target = sess.create("compressed-history", adapter="codex", history=[
         {"role": "assistant", "content": f"row {i}: " + "正文和代码片段\n" * 300}
         for i in range(60)
     ])
+    from tests.support.auth_credentials import authenticated_headers
+    headers = authenticated_headers(server.app, tmp_path, monkeypatch)
 
     async def run():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(server.app), base_url="http://test") as client:
+        inner = _inner_http_policy()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(server.app), base_url="http://test", headers=headers) as client, \
+                httpx.AsyncClient(transport=httpx.ASGITransport(inner), base_url="http://test") as policy:
             url = f"/api/sessions/{target.id}/history?before=40&limit=20&summary=1"
             plain = await client.get(url, headers={"Accept-Encoding": "identity"})
             compressed = await client.get(url, headers={"Accept-Encoding": "gzip", "If-None-Match": "*"})
@@ -182,7 +205,11 @@ def test_real_history_compression_preserves_window_and_never_revalidates_summary
             assert len(page["history"]) == 20
             assert compressed.headers["content-encoding"] == "gzip"
             assert int(compressed.headers["content-length"]) < len(plain.content) / 10
-            assert compressed.headers["cache-control"] == "no-cache, no-store, must-revalidate"
+            assert compressed.headers["cache-control"] == "no-store"
+            inner_compressed = await policy.get(url, headers={"Accept-Encoding": "gzip", "If-None-Match": "*"})
+            assert inner_compressed.status_code == 200
+            assert inner_compressed.json() == plain.json()
+            assert inner_compressed.headers["cache-control"] == "no-cache, no-store, must-revalidate"
             assert "etag" not in compressed.headers
             sess.append_history(target, {"role": "assistant", "content": "new tail"})
             sess.save(target)
@@ -249,4 +276,18 @@ def test_http_history_encoding_yields_to_other_requests_and_freezes_metadata(mon
                 assert item['lastResult']['nested']['value'] == 'before'
             elif view == 'history':
                 assert response.json()['history'][0]['parts'][0]['text'] == 'before'
+    asyncio.run(run())
+
+
+def test_authenticated_summary_uses_global_auth_cache_policy(tmp_path, monkeypatch):
+    """Exercise the actual outer auth policy with test-local data and identity."""
+    from tests.support.auth_credentials import authenticated_headers
+    headers = authenticated_headers(server.app, tmp_path, monkeypatch)
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(server.app),
+                                     base_url='http://test', headers=headers) as client:
+            response = await client.get('/api/sessions?summary=1')
+        assert response.status_code == 200
+        assert response.headers['cache-control'] == 'no-store'
+        assert response.headers['etag']
     asyncio.run(run())

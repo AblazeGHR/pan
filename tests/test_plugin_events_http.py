@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import PASSWORD
 from tests.support.authorization import authenticate_user_requests
 """Real owned FastAPI + Node peers + fake CLI; isolated ports and data only."""
 from dataclasses import asdict
@@ -44,7 +45,7 @@ def test_real_http_plugin_lifecycle_and_restart(tmp_path, monkeypatch):
         owner = create('event-owner')
         observer = create('event-observer')
         runtime.request('POST', '/api/actions/actions', json={'item': action([target['id']])})
-        key = (runtime.data_root / 'automation/user.key').read_text()
+        key = PASSWORD
         token = runtime.request('POST', '/api/automation/login', json={'key': key})['token']
         runtime.request('POST', '/api/automation/triggers', json={'item': {**trigger(), 'eventTypes': ['producer.ping']}, 'expectedRevision': 0}, headers={'Authorization': 'Bearer ' + token})
         # Independent subscribers are live before producer admission.

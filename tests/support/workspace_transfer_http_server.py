@@ -85,7 +85,6 @@ if (root / 'enable-transfer-barriers').exists():
     CodexAdapter.default_model = property(lambda _self: 'isolated-test-model')
 CodexAdapter.model_efforts = property(prohibited)
 import subprocess
-subprocess.Popen = prohibited
 from packages.core import inbox_service
 async def no_inbox_recovery(*args, **kwargs):
     return None
@@ -98,4 +97,7 @@ Runtime.bind_events = no_plugin_events
 from packages.qq import gateway_plugins
 gateway_plugins.auto_start = lambda *_: None
 from tests.support.isolated_http_server import main
+# MCP on Python 3.12 evaluates Popen[bytes] while importing its Windows
+# implementation. Install the no-spawn fence after imports, before lifespan.
+subprocess.Popen = prohibited
 main()

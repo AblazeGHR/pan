@@ -13,8 +13,15 @@ from packages.core.adapters import CbcAdapter
 from packages.web import server
 
 
+_AUTH_HEADERS = None
+
+
 @pytest.fixture
-def target(monkeypatch):
+def target(monkeypatch, tmp_path):
+    import sys
+    from tests.support.auth_credentials import authenticated_headers
+    monkeypatch.setattr(sys.modules[__name__], '_AUTH_HEADERS',
+                        authenticated_headers(server.app, tmp_path, monkeypatch))
     monkeypatch.setattr(worker, "_unread_done_locks", {})
     monkeypatch.setattr(worker, "_queue_usage_enrichment", lambda *a, **kw: None)
 
@@ -67,7 +74,7 @@ def test_http_health_and_readers_respond_while_ack_waits_for_disk(target, monkey
 
     async def scenario():
         transport = httpx.ASGITransport(app=server.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://diagnostic") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://diagnostic", headers=_AUTH_HEADERS) as client:
             ack = asyncio.create_task(client.post(
                 f"/api/sessions/{target.id}/unread-done/ack", json={"observed": 2}))
             assert await asyncio.to_thread(entered.wait, 2)
@@ -244,7 +251,7 @@ def test_warm_ack_finishes_while_unrelated_store_read_is_blocked(target, monkeyp
         assert await asyncio.to_thread(entered.wait, 2)
         try:
             transport = httpx.ASGITransport(app=server.app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://diagnostic") as client:
+            async with httpx.AsyncClient(transport=transport, base_url="http://diagnostic", headers=_AUTH_HEADERS) as client:
                 response = await asyncio.wait_for(client.post(
                     f"/api/sessions/{target.id}/unread-done/ack", json={"observed": 2}), 1)
                 assert response.json()["unreadDoneCount"] == 0
@@ -301,7 +308,7 @@ def test_channel_subscription_does_not_block_health_during_save(target, monkeypa
         assert await asyncio.to_thread(entered.wait, 2)
         try:
             transport = httpx.ASGITransport(app=server.app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://diagnostic") as client:
+            async with httpx.AsyncClient(transport=transport, base_url="http://diagnostic", headers=_AUTH_HEADERS) as client:
                 health = await asyncio.wait_for(client.get("/api/health"), 1)
                 assert health.status_code == 200
         finally:

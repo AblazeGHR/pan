@@ -2,16 +2,24 @@
 from fastapi.testclient import TestClient
 from packages.automation.auth import UserAuth
 
-def test_production_composition_does_not_bind_locker_identity(tmp_path):
+def test_production_composition_does_not_bind_locker_identity(tmp_path, monkeypatch):
+    from fastapi import FastAPI
     from packages.web import server
-    # Real existing auth validates an owned temporary key/session. Never run
-    # lifespan or open the production profile. ASGI read fails before storage.
+    monkeypatch.setattr(server.app.state, 'automation', None, raising=False)
+    # With no automation service the outer boundary rejects access. The inner
+    # locker route's unavailable result remains independently observable.
     auth=UserAuth(tmp_path/'auth')
-    token=auth.login(auth.key())
+    from tests.support.auth_credentials import provision
+    token=auth.login(provision(auth))
     assert auth.authorized('Bearer '+token)
     assert getattr(server.app.state,'user_inbox_principal',None) is None
     assert getattr(server.app.state,'interaction_trigger_adapter',None) is None
     response=TestClient(server.app).get('/api/user-lockers',headers={'Authorization':'Bearer '+token})
+    assert response.status_code==401
+    assert TestClient(server.app).get('/api/user-lockers').status_code==401
+    inner=FastAPI()
+    inner.include_router(server.app.router)
+    response=TestClient(inner).get('/api/user-lockers',headers={'Authorization':'Bearer '+token})
     assert response.status_code==503
     assert response.json()['detail']['code']=='user_auth_unavailable'
 

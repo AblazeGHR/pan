@@ -1,4 +1,5 @@
 """Complete templates, atomic reference admission and ephemeral snapshot recovery."""
+from tests.support.auth_credentials import provision
 import asyncio
 import copy
 from concurrent.futures import ThreadPoolExecutor
@@ -336,7 +337,7 @@ async def test_api_permissions_unknown_fields_legacy_aliases_and_repair(tmp_path
     from packages.automation.api import install as install_auth
     from packages.actions.api import install as install_actions
     from packages.jobs import action_api,api as legacy
-    rt,_=await setup(tmp_path);app=FastAPI();auth=UserAuth(tmp_path/'auth');auth.key()
+    rt,_=await setup(tmp_path);app=FastAPI();auth=UserAuth(tmp_path/'auth');provision(auth)
     # The existing login router uses engine.io; reuse the production settle helper.
     from packages.plugins.lifecycle import io
     app.state.automation=SimpleNamespace(job_runtime=rt,auth=auth,engine=SimpleNamespace(io=io))
@@ -348,14 +349,14 @@ async def test_api_permissions_unknown_fields_legacy_aliases_and_repair(tmp_path
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://owned') as client:
             assert (await client.post('/api/jobs/action-jobs',json={'config':config()})).status_code==401
-            token=auth.login(auth.key());headers={'Authorization':'Bearer '+token}
+            token=auth.login(provision(auth));headers={'Authorization':'Bearer '+token}
             assert (await client.post('/api/jobs/action-jobs',json={'config':{**config(),'text':'inject'}},headers=headers)).status_code==400
             draft=(await client.post('/api/jobs/action-jobs',json={'config':{**config(),'enabled':False}},headers=headers)).json()['job']
             assert not draft['enabled']
             base='/api/jobs/action-jobs/'+draft['jobId']
             assert (await client.put(base,json={'config':config(),'expectedRevision':1})).status_code==401
             assert (await client.post('/api/jobs/job-templates',json={'item':{'name':'x','config':config()},'expectedRevision':0})).status_code==401
-            token=(await client.post('/api/automation/login',json={'key':auth.key()})).json()['token'];headers={'Authorization':'Bearer '+token}
+            token=(await client.post('/api/automation/login',json={'key':provision(auth)})).json()['token'];headers={'Authorization':'Bearer '+token}
             client.cookies.clear()  # This test exercises anonymous versus explicit Bearer calls.
             t=(await client.post('/api/jobs/job-templates',json={'item':{'name':'fixed','config':config()},'expectedRevision':0},headers=headers)).json()['item']
             endpoint='/api/jobs/job-templates/'+t['id']+'/instantiate'
