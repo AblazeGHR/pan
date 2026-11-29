@@ -132,7 +132,10 @@ def service():
             state["posts"].append((parsed.path, body))
             if parsed.path == "/api/sessions/wake":
                 sid, = body["sessionIds"]
-                assert sid in state["receipts"]
+                if "expectedIncident" in body:
+                    assert body["expectedIncident"] == state["details"][sid]["currentIncident"]
+                else:
+                    assert sid in state["receipts"]
                 value = {"ok": True, "results": [
                     {"status": "queued", "sessionId": sid, "queueItemId": "fixture-q-" + sid},
                 ]}
@@ -490,6 +493,53 @@ def test_new_history_invalidates_late_failure():
     value = detail(event)
     value["historyRevision"] += 1
     assert rotate.correlate(rotate.valid_issue(event), value) == "stale"
+
+
+def policy_detail(event):
+    value = detail(event)
+    value["illegalOffline"] = True
+    value["historyRevision"] += 4
+    value["currentIncident"] = {"id": "incident-1", "operationRevision": 3, "queueRevision": 10,
+        "terminalKey": "term1", "historyEpoch": "history1", "types": ["cli.error/quota_exhausted"],
+        "policy": ["cli.error/quota_exhausted"], "runtimeIssue": copy.deepcopy(event["payload"])}
+    return value
+
+
+def test_selected_incident_offline_target_wakes_once_without_restart(service, tmp_path):
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / "ledger.json", True)
+    rotate.observe(api, ledger)
+    event = issue()
+    state["events"].append({"seq": 1, "event": event})
+    state["workers"] = []
+    state["details"]["s1"] = policy_detail(event)
+    rotate.observe(api, ledger)
+    bridge = RecoveryBridge()
+    rotate.inspect_quota(ledger, bridge, now=lambda: 1000)
+    run_reconcile(api, bridge, ledger)
+    batch, = ledger.data["batches"]; target, = batch["targets"]
+    assert batch["workers"] == {}
+    assert target["continuation"]["status"] == "queued"
+    assert [path for path, body in state["posts"]] == ["/api/sessions/wake"]
+    assert state["posts"][0][1]["expectedIncident"] == target["incident"]
+    rotate.observe(api, ledger)
+    run_reconcile(api, bridge, rotate.Ledger(ledger.path, True))
+    assert len(state["posts"]) == 1 and bridge.switches == [("a", "b")]
+
+
+@pytest.mark.parametrize("field,value", [("historyEpoch", "new"), ("illegalOffline", False),
+    ("currentIncident", None), ("historyRevision", True), ("historyRevision", 6)])
+def test_incident_identity_and_revision_types_fail_closed(field, value):
+    event = issue(); state = policy_detail(event)
+    state[field] = value
+    # A non-Illegal projection is also stale because its unrelated revision differs.
+    assert rotate.correlate(rotate.valid_issue(event), state) == "stale"
+
+
+@pytest.mark.parametrize("generation,valid", [(0, True), (-1, False), (True, False)])
+def test_generation_zero_is_a_real_initial_worker(generation, valid):
+    event = issue(); event["payload"]["correlation"]["generation"] = generation
+    assert (rotate.valid_issue(event) is not None) is valid
 
 
 def row(pid, five, week, freset=1200, wreset=1400):

@@ -1,0 +1,203 @@
+"""Selected terminal errors persist Illegal with the original owner and queue."""
+import asyncio
+import copy
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from packages.core import config, legal_offline as offline, queue_locks, session, worker
+from packages.core.adapters import CodexAdapter
+from packages.core import terminal_behavior
+
+RAW = {"type": "result", "is_error": True, "error": {"code": "quota_exhausted", "message": "Synthetic quota"}}
+SELECTED = ["cli.error/quota_exhausted"]
+
+
+@pytest.fixture(autouse=True)
+def isolated_registry(monkeypatch):
+    for name in ("workers", "_workers_by_session", "_queue_locks", "_spawn_locks", "_task_status"):
+        monkeypatch.setattr(worker, name, {})
+    monkeypatch.setattr(worker, "_broadcast", None)
+    monkeypatch.setattr(worker, "_schedule_session_recovery", lambda *a, **kw: None)
+    monkeypatch.setattr(worker, "_record_terminal_error_sample", AsyncMock())
+
+
+def configure(types=SELECTED):
+    config.CONFIG_FILE.write_text(json.dumps({"ui": {"behavior": {"autoLockIllegalQueue": False},
+        "terminalBehavior": {"illegalByErrorType": types}}, "session_lifecycle": {"wakeMessage": "Resume configured"}}), encoding="utf-8")
+
+
+async def terminal(types=SELECTED, manual=False):
+    configure(types)
+    s = session.create("policy", adapter="codex")
+    w = worker.Worker(worker_id="policy-worker", session_id=s.id, adapter=CodexAdapter(),
+                      status="running", pending_signal=asyncio.Queue())
+    w._execution_seq = 3
+    w._current_seq = 2
+    worker.workers[w.worker_id] = w
+    worker._register_worker(w)
+    offline.begin(s, offline.owner(w))
+    await worker._persist_task_item(s, "old", "user", None, None, "old", auto_force=False)
+    if manual:
+        await worker._persist_task_item(s, "manual", "user", None, None, "manual", auto_force=False, locked=True)
+    result = await worker._persist_terminal_state(w, s, "error", "original terminal", expected_owner=offline.owner(w),
+        error_context={"cli_raw": copy.deepcopy(RAW)})
+    return s, w, result
+
+
+def test_catalog_matching_and_invalid_config():
+    assert terminal_behavior.matched_illegal_types(RAW, {"illegalByErrorType": SELECTED}) == SELECTED
+    assert terminal_behavior.matched_illegal_types(RAW, {"illegalByErrorType": ["kind/terminal_error"]}) == ["kind/terminal_error"]
+    assert terminal_behavior.matched_illegal_types(RAW, {"illegalByErrorType": ["cli.error/unavailable"]}) == []
+    assert terminal_behavior.matched_illegal_types({"result": "quota_exhausted"}, {"illegalByErrorType": SELECTED}) == []
+    with pytest.raises(ValueError):
+        terminal_behavior.normalize({"illegalByErrorType": ["invented/type"]}, strict=True)
+
+
+def test_policy_terminal_forces_old_and_new_locks_and_same_incident_wake():
+    async def run():
+        s, w, result = await terminal()
+        assert offline.is_illegal(s)
+        assert result["status"] == "error" and w._policy_stop_pending
+        assert s.last_result["result"] == "original terminal"
+        assert all(queue_locks.source(row) == "illegal" for row in s.queue_pending)
+        # Even auto-lock disabled cannot release later arrivals for this policy.
+        await worker.enqueue_user_message(s.id, "later", "later")
+        assert all(queue_locks.source(row) == "illegal" for row in s.queue_pending)
+        saved = json.loads(session._path(s.id).read_text(encoding="utf-8"))
+        assert saved["last_result"]["terminalKey"] == result["terminalKey"]
+        assert all(row["queueLockSource"] == "illegal" for row in saved["queue_pending"])
+        snapshot = offline.current_incident(s)
+        assert snapshot["runtimeIssue"]["classification"] == "codex_quota_exhausted"
+        assert "observation" not in snapshot["runtimeIssue"]
+        # Old owner can neither dispatch an unlocked wake nor clear the incident.
+        wake = await worker.wake_session(s.id, client_message_id="same-incident", expected_incident=snapshot)
+        assert wake["status"] == "queued"
+        assert s.queue_pending[0]["text"] == "Resume configured"
+        assert not worker.queue_item_eligible(s, s.queue_pending[0])
+        assert offline.is_illegal(s)
+        worker.workers.clear(); worker._workers_by_session.clear()
+        offline.activate(s, {"token": "successor", "generation": 2}, remember=lambda row: None)
+        assert not offline.is_illegal(s)
+        assert [row["text"] for row in s.queue_pending] == ["Resume configured", "old", "later"]
+        assert all(queue_locks.source(row) is None for row in s.queue_pending)
+        repeat = await worker.wake_session(s.id, client_message_id="same-incident", expected_incident=snapshot)
+        assert repeat["queueItemId"] == wake["queueItemId"] and len(s.queue_pending) == 3
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["unlock", "recover", "policy", "replacement", "epoch", "terminal", "edit", "delete", "wake-message", "during-write"])
+def test_stale_wake_has_no_partial_queue_or_receipt(monkeypatch, change):
+    async def run():
+        s, w, _ = await terminal()
+        expected = offline.current_incident(s)
+        if change == "unlock":
+            queue_locks.set_lock(s.queue_pending[0], None); s.queue_revision += 1
+            assert offline.current_incident(s) is None
+        elif change == "recover":
+            offline.clear_illegal(s, remember=lambda row: None)
+        elif change == "policy":
+            configure(["kind/terminal_error"])
+        elif change == "replacement":
+            s.operation_revision += 1
+        elif change == "epoch":
+            s.history_epoch = "new-epoch"
+        elif change == "terminal":
+            s.last_result["terminalKey"] = "later-terminal"
+        elif change == "edit":
+            s.queue_pending[0]["revision"] += 1
+        elif change == "delete":
+            s.queue_pending.clear()
+        elif change == "wake-message":
+            value = json.loads(config.CONFIG_FILE.read_text(encoding="utf-8"))
+            value["session_lifecycle"]["wakeMessage"] = "edited Wake"
+            config.CONFIG_FILE.write_text(json.dumps(value), encoding="utf-8")
+        else:
+            original = session._persist_async_outcome
+            async def race(sid, commit, *args, **kwargs):
+                s.operation_revision += 1
+                return await original(sid, commit, *args, **kwargs)
+            monkeypatch.setattr(session, "_persist_async_outcome", race)
+        before = copy.deepcopy(s.queue_pending)
+        result = await worker.wake_session(s.id, client_message_id="stale", expected_incident=expected)
+        assert result["status"] == "error"
+        assert s.queue_pending == before
+        assert "stale" not in s.accepted_input_ids
+    asyncio.run(run())
+
+
+def test_locked_arrival_does_not_invalidate_same_incident_wake():
+    async def run():
+        s, w, _ = await terminal()
+        expected = offline.current_incident(s)
+        await worker.enqueue_user_message(s.id, "arrival during quota sample", "arrival")
+        assert offline.current_incident(s) == expected
+        result = await worker.wake_session(s.id, client_message_id="wake", expected_incident=expected)
+        assert result["status"] == "queued"
+    asyncio.run(run())
+
+
+def test_ordinary_restart_does_not_clear_selected_incident():
+    async def run():
+        s, w, _ = await terminal()
+        offline.activate(s, {"token": "ordinary-restart", "generation": 2}, remember=lambda row: None)
+        assert offline.is_illegal(s)
+        assert all(queue_locks.source(row) == "illegal" for row in s.queue_pending)
+    asyncio.run(run())
+
+
+def test_unconfigured_error_preserves_legacy_safe_terminal():
+    async def run():
+        s, w, _ = await terminal([])
+        assert not offline.is_illegal(s) and not w._policy_stop_pending
+        assert not s.illegal_batches
+        assert queue_locks.source(s.queue_pending[0]) is None
+    asyncio.run(run())
+
+
+def test_manual_lock_survives_policy_and_wake():
+    async def run():
+        s, w, _ = await terminal(manual=True)
+        assert queue_locks.source(s.queue_pending[1]) == "manual"
+        result = await worker.wake_session(s.id, client_message_id="wake", expected_incident=offline.current_incident(s))
+        assert result["status"] == "queued"
+        offline.activate(s, {"token": "successor", "generation": 2}, remember=lambda row: None)
+        assert queue_locks.source(s.queue_pending[-1]) == "manual"
+    asyncio.run(run())
+
+
+def test_failed_terminal_replace_preserves_original_owner(monkeypatch):
+    async def run():
+        configure()
+        s = session.create("failed-terminal", adapter="codex")
+        w = worker.Worker(worker_id="failed-worker", session_id=s.id, adapter=CodexAdapter(),
+            status="running", pending_signal=asyncio.Queue())
+        w._execution_seq = 1
+        worker.workers[w.worker_id] = w
+        offline.begin(s, offline.owner(w))
+        original = copy.deepcopy(s.offline_run)
+        def fail(*args, **kwargs):
+            raise OSError("synthetic replace failure")
+        monkeypatch.setattr(session, "_replace_session_metadata", fail)
+        with pytest.raises(OSError, match="replace failure"):
+            await worker._persist_terminal_state(w, s, "error", "failure", error_context={"cli_raw": RAW})
+        assert s.offline_run == original and not s.illegal_batches
+        assert s.last_result is None and not w._terminal_handled
+        assert not s.legal_offline
+    asyncio.run(run())
+
+
+def test_unconfirmed_stop_and_reused_worker_id_retain_ownership(monkeypatch):
+    async def run():
+        s, w, _ = await terminal()
+        owner = copy.deepcopy(s.offline_owner)
+        stop = AsyncMock(return_value="stop unknown")
+        monkeypatch.setattr(worker, "kill_worker", stop)
+        await worker._stop_policy_worker(w)
+        assert s.offline_owner == owner and offline.is_illegal(s)
+        replacement = worker.Worker(worker_id=w.worker_id, session_id=s.id, adapter=CodexAdapter())
+        worker.workers[w.worker_id] = replacement
+        await worker._stop_policy_worker(w)
+        assert stop.await_count == 1 and worker.workers[w.worker_id] is replacement
+    asyncio.run(run())

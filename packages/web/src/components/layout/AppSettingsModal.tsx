@@ -1,3 +1,4 @@
+import { ErrorNotificationExclusions } from './ErrorNotificationExclusions';
 import { UserCardReminderSettings } from './UserCardReminderSettings';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -784,6 +785,8 @@ export function AppSettingsModal({ open, onClose }: AppSettingsModalProps) {
     if (!panel) return;
     const heading = findSettingsGroupHeading(panel, settingsJump.group);
     const target = heading ?? panel;
+    const disclosure = heading?.closest('details') ?? heading?.parentElement?.querySelector('details');
+    if (disclosure instanceof HTMLDetailsElement) disclosure.open = true;
     if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'center' });
     panel.focus({ preventScroll: true });
     if (!heading) return;
@@ -1886,6 +1889,7 @@ export function AppSettingsModal({ open, onClose }: AppSettingsModalProps) {
               <UserCardReminderSettings />
               <AutoReportSettingsGroup />
               <TerminalBehaviorSettingsGroup />
+              <ErrorNotificationExclusions illegal />
               <section
                 ref={behaviorSessionRef}
                 data-testid="behavior-session-section"

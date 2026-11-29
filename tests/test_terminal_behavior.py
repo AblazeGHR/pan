@@ -2,7 +2,7 @@ from packages.core.terminal_behavior import auto_report_enabled, normalize
 
 
 def test_terminal_behavior_defaults_preserve_existing_reports():
-    assert normalize(None) == {"autoReportByErrorType": {}}
+    assert normalize(None) == {"autoReportByErrorType": {}, "illegalByErrorType": []}
     assert auto_report_enabled("provider_rate_limited", None) is True
 
 

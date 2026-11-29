@@ -245,7 +245,7 @@ DEFAULT_CONFIG: dict = {
         # opt out of automatic manager reports. Missing entries preserve the
         # legacy report decision; history and terminal diagnostics are never
         # affected by this policy.
-        "terminalBehavior": {"autoReportByErrorType": {}},
+        "terminalBehavior": {"autoReportByErrorType": {}, "illegalByErrorType": []},
         # 是否通过 Toast 显示 Codex CLI 原生 warning
         "notifications": {
             "codexWarningToast": True,

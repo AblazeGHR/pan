@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import copy
 
-DEFAULT = {"autoReportByErrorType": {}}
+DEFAULT = {"autoReportByErrorType": {}, "illegalByErrorType": []}
 
 
 def normalize(value, *, strict=False):
@@ -27,7 +27,13 @@ def normalize(value, *, strict=False):
                 raise ValueError("autoReportByErrorType entries must be boolean")
             continue
         result[key] = enabled
-    return {"autoReportByErrorType": dict(sorted(result.items()))}
+    from .source_notifications import _ERROR_TYPE_IDS
+    selected = value.get("illegalByErrorType", [])
+    if not isinstance(selected, list) or any(not isinstance(key, str) or key not in _ERROR_TYPE_IDS for key in selected):
+        if strict:
+            raise ValueError("illegalByErrorType requires server-known error types")
+        selected = []
+    return {"autoReportByErrorType": dict(sorted(result.items())), "illegalByErrorType": sorted(set(selected))}
 
 
 def auto_report_enabled(classification, policy, default=True):
@@ -35,3 +41,14 @@ def auto_report_enabled(classification, policy, default=True):
     if not isinstance(classification, str):
         return default
     return normalize(policy).get("autoReportByErrorType", {}).get(classification, default)
+
+
+def matched_illegal_types(raw, policy):
+    """Use the existing error catalog and producer facts, never prose matching."""
+    from . import session_error_log as log
+    from .source_notifications import error_types
+    error, _, _ = log.cli_error_fields(raw, text_only=True)
+    fields = log.terminal_report_fields(raw)
+    record = {"kind": "terminal_error", "cli": {"error": error,
+        "errorSource": fields["errorSource"], "errorCode": fields["errorCode"], "raw": raw}}
+    return sorted(error_types(record) & set(normalize(policy)["illegalByErrorType"]))

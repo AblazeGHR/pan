@@ -2341,6 +2341,7 @@ def _session_to_api(
             s.id, s.history, start=0, history_epoch=getattr(s, "history_epoch", None),
         )} if include_history else {}),
         **({"lastResult": last_result} if include_last_result else {}),
+        "currentIncident": worker._offline.current_incident(s),
         "activeTaskId": s.active_task_id,
         "lastLegalWorkerState": s.last_legal_worker_state,  # read-only legacy
 
@@ -10967,6 +10968,8 @@ async def api_sessions_wake(data: dict):
     """Explicit recovery operation, separate from ordinary broadcast."""
     ids = data.get("sessionIds")
     key = data.get("clientMessageId")
+    if "expectedIncident" in data and (not isinstance(data["expectedIncident"], dict) or not data["expectedIncident"]):
+        raise HTTPException(status_code=422, detail="invalid expectedIncident")
     if (not isinstance(ids, list) or not ids or
             any(not isinstance(sid, str) or not sid for sid in ids)):
         raise HTTPException(status_code=422, detail="sessionIds must contain Session IDs")
@@ -10983,7 +10986,8 @@ async def api_sessions_wake(data: dict):
             results.append({"sessionId": sid, "status": "error", "error": denied["error"]})
             continue
         result = await worker.wake_session(sid, client_message_id=key,
-                                          source=source, source_session_id=source_sid)
+                                          source=source, source_session_id=source_sid,
+                                          expected_incident=data.get("expectedIncident"))
         results.append({"sessionId": sid, **result})
     return {"ok": all(row.get("status") == "queued" for row in results), "results": results}
 

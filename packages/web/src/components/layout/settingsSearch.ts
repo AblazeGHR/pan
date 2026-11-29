@@ -68,6 +68,14 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   },
 
   // Behavior
+  { id: 'offline-error-policy', tab: 'behavior', group: 'Offline on selected errors',
+    detail: 'Choose terminal errors that stop the Worker and hold the queue in Illegal',
+    keywords: ['quota', 'error', 'offline', 'illegal', '限额', '错误下线'] },
+  { id: 'error-notification-filters', tab: 'behavior', group: 'Error notification filters',
+    detail: 'Choose notification error exclusions', keywords: ['error', 'filter', '排除', '错误筛选'] },
+  { id: 'terminal-behavior', tab: 'behavior', group: 'Terminal behavior',
+    detail: 'Automatic report error filters', keywords: ['error', 'report', 'classification', '错误汇报'] },
+
   {
     id: 'session-error-bridge',
     tab: 'behavior',
