@@ -39,7 +39,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     env:
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pan-playwright
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
     steps:
@@ -73,6 +72,8 @@ jobs:
 
       - name: Install Chromium and Linux runtime dependencies
         shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pan-playwright
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             python scripts/install_ci_playwright.py --evidence-dir evidence/cp-x5-posix/${RUNNER_OS}/dependencies
@@ -81,6 +82,10 @@ jobs:
           fi
 
       - name: Run actual POSIX PTY, owner, authenticated HTTP/WS and Chromium contracts
+        env:
+          # runner.temp is valid at step scope; keep Python and Node Playwright
+          # on the same exact browser installation.
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pan-playwright
         run: >-
           python scripts/run_tests_isolated.py -- python -m pytest
           tests/test_x5_pty_backend.py
