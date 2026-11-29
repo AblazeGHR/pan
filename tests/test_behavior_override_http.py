@@ -83,6 +83,8 @@ def test_production_chromium_behavior_settings(runtime, tmp_path):
         browser = pw.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 960})
+            page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            page.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             page.goto(runtime.base_url + "/react/", wait_until="networkidle")
             from tests.support.auth_credentials import PASSWORD
             page.get_by_label("管理员密码", exact=True).fill(PASSWORD)
@@ -112,6 +114,8 @@ def test_production_chromium_behavior_settings(runtime, tmp_path):
             expect(sync).to_be_checked()
             expect(lock).not_to_be_checked()
             other = browser.new_page(viewport={"width": 1440, "height": 960})
+            other.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            other.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             other.goto(runtime.base_url + "/react/", wait_until="networkidle")
             from tests.support.auth_credentials import PASSWORD
             other.get_by_label("管理员密码", exact=True).fill(PASSWORD)
