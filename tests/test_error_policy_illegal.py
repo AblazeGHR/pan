@@ -87,7 +87,7 @@ def test_policy_terminal_forces_old_and_new_locks_and_same_incident_wake():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("change", ["unlock", "recover", "policy", "replacement", "epoch", "terminal", "edit", "delete", "wake-message", "during-write"])
+@pytest.mark.parametrize("change", ["unlock", "recover", "policy", "replacement", "epoch", "terminal", "status", "edit", "delete", "wake-message", "during-write"])
 def test_stale_wake_has_no_partial_queue_or_receipt(monkeypatch, change):
     async def run():
         s, w, _ = await terminal()
@@ -105,6 +105,8 @@ def test_stale_wake_has_no_partial_queue_or_receipt(monkeypatch, change):
             s.history_epoch = "new-epoch"
         elif change == "terminal":
             s.last_result["terminalKey"] = "later-terminal"
+        elif change == "status":
+            s.last_result["status"] = "done"
         elif change == "edit":
             s.queue_pending[0]["revision"] += 1
         elif change == "delete":

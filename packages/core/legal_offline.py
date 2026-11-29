@@ -405,7 +405,8 @@ def current_incident(s):
     diagnostic = last.get("reportDiagnostic") or {}
     issue = diagnostic.get("runtimeIssue") or {}
     expected_issue = terminal.get("runtimeIssue") or {}
-    if (last.get("terminalKey") != terminal.get("terminalKey")
+    if (last.get("status") != "error"
+            or last.get("terminalKey") != terminal.get("terminalKey")
             or s.history_epoch != terminal.get("historyEpoch")
             or issue.get("issueId") != expected_issue.get("issueId")
             or issue.get("correlation") != expected_issue.get("correlation")):
