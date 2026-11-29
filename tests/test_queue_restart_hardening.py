@@ -233,7 +233,11 @@ def test_websocket_offline_user_input_is_acknowledged_once(monkeypatch):
     monkeypatch.setattr(worker, "create_worker", fake_create)
 
     with TestClient(server.app) as client:
-        with client.websocket_connect("/ws") as ws:
+        from tests.support.auth_credentials import provision
+        auth = server.app.state.automation.auth
+        token = auth.login(provision(auth))
+        client.cookies.set('pan_automation_session', token + '.0')
+        with client.websocket_connect("/ws", headers={'Origin': 'http://testserver'}) as ws:
             payload = {
                 "type": "user_inject", "sessionId": s.id,
                 "text": "offline dashboard input", "clientMessageId": "browser-ws-1",
