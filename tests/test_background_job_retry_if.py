@@ -271,8 +271,15 @@ def test_unavailable_independent_policy_fails_before_remote_start(env, monkeypat
     remote.assert_not_called()  # No old independent Job create/retry protocol.
 
 
-def test_recovery_notifies_final_outcome_once(env):
+@pytest.mark.parametrize('miss_intermediate_poll', [False, True])
+def test_recovery_notifies_final_outcome_once(env, monkeypatch, miss_intermediate_poll):
     from tests.test_job_automatic_recovery import create, job_definition, policy, drive_until, state
+    from decimal import Decimal
+    # Freeze only recovery eligibility, not process/receipt clocks. A scheduler
+    # may observe the first exit after real backoff has already elapsed.
+    clock = [Decimal('1000')]
+    monkeypatch.setattr(env.service, '_recovery_time',
+                        lambda timestamp=None: Decimal('1000') if timestamp else clock[0])
     count = env.tmp / 'notice-count.txt'
     code = (f"from pathlib import Path; p=Path({str(count)!r}); n=int(p.read_text()) if p.exists() else 0; "
             "p.write_text(str(n+1)); raise SystemExit(7 if n == 0 else 0)")
@@ -287,8 +294,22 @@ def test_recovery_notifies_final_outcome_once(env):
     env.service.outbox_sender = sender
     async def run():
         await drive_until(env, jid, rid, 'retry_wait')
-        await env.service.deliver_outbox()
+        waiting = state(env, jid)
+        assert len(waiting['attempts']) == 1 and count.read_text() == '1'
+        assert next(iter(waiting['attempts'].values()))['state'] == 'failed'
+        marker = env.service.final.store.get(jid)['finalRuntime']['plans'][rid]['autoRecovery']
+        deadline = Decimal(marker['eligibleAt'])
+        assert deadline == Decimal('1000.3')
+        # Several dispatches immediately before eligibility must neither spawn
+        # nor publish a terminal notification.
+        clock[0] = deadline - Decimal('0.001')
+        for _ in range(3):
+            await env.service.dispatch_once()
+            await env.service.deliver_outbox()
+        assert state(env, jid)['runs'][rid]['state'] == 'retry_wait'
+        assert count.read_text() == '1' and len(state(env, jid)['attempts']) == 1
         assert not notices and not state(env, jid)['outbox']
+        clock[0] = deadline + (Decimal('1') if miss_intermediate_poll else Decimal('0'))
         await drive_until(env, jid, rid, 'completed')
         await env.service.deliver_outbox()
         await env.service.deliver_outbox()
