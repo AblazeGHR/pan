@@ -26,7 +26,7 @@ def test_settings_override_survives_cold_restart(runtime):
 
 def test_terminal_behavior_error_type_policy_survives_reload(runtime):
     initial = runtime.request("GET", "/api/settings/ui")
-    assert initial["terminalBehavior"] == {"autoReportByErrorType": {}}
+    assert initial["terminalBehavior"] == {"autoReportByErrorType": {}, "illegalByErrorType": []}
     saved = runtime.request("PUT", "/api/settings/ui", json={
         "terminalBehavior": {"autoReportByErrorType": {"provider_rate_limited": False}},
     })
@@ -83,7 +83,12 @@ def test_production_chromium_behavior_settings(runtime, tmp_path):
         browser = pw.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 960})
+            page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            page.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             page.goto(runtime.base_url + "/react/", wait_until="networkidle")
+            from tests.support.auth_credentials import PASSWORD
+            page.get_by_label("管理员密码", exact=True).fill(PASSWORD)
+            page.get_by_role("button", name="登录", exact=True).click()
             page.get_by_title("App settings", exact=True).click()
             page.get_by_role("tab", name="Behavior", exact=True).click()
             toggle = page.get_by_test_id("illegal-queue-behavior-section").get_by_role("switch")
@@ -91,13 +96,15 @@ def test_production_chromium_behavior_settings(runtime, tmp_path):
             toggle.click()
             _wait_for(lambda: runtime.request("GET", "/api/settings/ui").get("behavior", {}).get("autoLockIllegalQueue") is False)
             terminal = page.get_by_test_id("terminal-behavior-settings")
-            terminal.get_by_role("textbox", name="Runtime error classification").fill("provider_rate_limited")
+            terminal.locator("summary").click()
+            terminal.get_by_role("combobox", name="Runtime error classification").fill("provider_rate_limited")
             terminal.get_by_role("button", name="Disable report").click()
             _wait_for(lambda: runtime.request("GET", "/api/settings/ui")["terminalBehavior"]["autoReportByErrorType"].get("provider_rate_limited") is False)
             page.reload(wait_until="networkidle")
             page.get_by_title("App settings", exact=True).click()
             page.get_by_role("tab", name="Behavior", exact=True).click()
             expect(page.get_by_test_id("illegal-queue-behavior-section").get_by_role("switch")).to_have_attribute("aria-checked", "false")
+            page.get_by_test_id("terminal-behavior-settings").locator("summary").click()
             expect(page.get_by_test_id("terminal-behavior-settings").get_by_text("provider_rate_limited")).to_be_visible()
             page.keyboard.press("Escape")
             card = page.locator(f'[data-session-card-id="{sid}"]')
@@ -109,14 +116,21 @@ def test_production_chromium_behavior_settings(runtime, tmp_path):
             expect(sync).to_be_checked()
             expect(lock).not_to_be_checked()
             other = browser.new_page(viewport={"width": 1440, "height": 960})
+            other.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            other.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             other.goto(runtime.base_url + "/react/", wait_until="networkidle")
+            from tests.support.auth_credentials import PASSWORD
+            other.get_by_label("管理员密码", exact=True).fill(PASSWORD)
+            other.get_by_role("button", name="登录", exact=True).click()
             other.get_by_title("App settings", exact=True).click()
             other.get_by_role("tab", name="Behavior", exact=True).click()
             other_toggle = other.get_by_test_id("illegal-queue-behavior-section").get_by_role("switch")
             expect(other_toggle).to_have_attribute("aria-checked", "false")
             other.bring_to_front()
             _wait_for(lambda: not other_toggle.is_disabled())
-            other_toggle.click()
+            with other.expect_response(lambda response: response.url.endswith('/api/settings/ui') and response.request.method == 'PUT') as saved:
+                other_toggle.click()
+            assert saved.value.status == 200, saved.value.text()
             expect(other_toggle).to_have_attribute("aria-checked", "true")
             page.bring_to_front()
             expect(lock).to_be_checked()

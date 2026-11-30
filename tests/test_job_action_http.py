@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import PASSWORD
 from tests.support.authorization import authenticate_user_requests
 """Actual owned HTTP/Worker/fakeCLI/template capability/command/restart proof."""
 from datetime import datetime,timedelta
@@ -51,7 +52,7 @@ def test_complete_template_reference_snapshot_and_recovery_http(tmp_path,monkeyp
         h._wait_for(lambda:not remaining(),label='all owned Job command/Worker descendants stopped')
     def request(method,path,**kwargs):return rt.request(method,path,**kwargs)
     def login():
-        key=(rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key=PASSWORD
         return {'Authorization':'Bearer '+request('POST','/api/automation/login',json={'key':key})['token']}
     def call(method,path,body=None,auth=None):
         return httpx.request(method,rt.base_url+path,json=body,headers=auth,trust_env=False,timeout=15)
@@ -80,7 +81,7 @@ def test_complete_template_reference_snapshot_and_recovery_http(tmp_path,monkeyp
         job=request('POST',path,json=body,headers=auth)['job']
         assert request('POST',path,json=body,headers=auth)['job']['jobId']==job['jobId']
         jobpath='/api/jobs/action-jobs/'+job['jobId']
-        assert not call('POST','/api/jobs/'+job['jobId']+'/run-now').json()['ok']
+        assert not call('POST','/api/jobs/'+job['jobId']+'/run-now',auth=auth).json()['ok']
         request('POST',jobpath+'/run-now',json={'expectedRevision':1},headers=auth)
         paused=done(job['jobId'])
         assert not registry().get('jobExecutions') and 'definition' not in paused['lastExecution']

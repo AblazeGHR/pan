@@ -234,8 +234,10 @@ def _store_serialized(func):
     """Run a low-frequency cross-Session/index operation under _STORE_LOCK."""
     @wraps(func)
     def locked(*args, **kwargs):
-        with _STORE_LOCK:
-            return func(*args, **kwargs)
+        from .workspace_transfer import migration_read
+        with migration_read():
+            with _STORE_LOCK:
+                return func(*args, **kwargs)
     return locked
 
 
@@ -246,13 +248,16 @@ def _reserve_save_ticket(session_id: str) -> tuple[_SessionSaveState, int, float
     an idle state without a stale caller reserving on the old state after it has
     been removed from the registry.
     """
+    from . import workspace_transfer
     with _STORE_LOCK:
-        state = _SAVE_STATES.get(session_id)
-        if state is None:
-            state = _SessionSaveState()
-            _SAVE_STATES[session_id] = state
-        ticket, enqueued_at = state.reserve()
-        return state, ticket, enqueued_at
+        with workspace_transfer._GATE_CONDITION:
+            workspace_transfer.assert_session_write_allowed(session_id)
+            state = _SAVE_STATES.get(session_id)
+            if state is None:
+                state = _SessionSaveState()
+                _SAVE_STATES[session_id] = state
+            ticket, enqueued_at = state.reserve()
+            return state, ticket, enqueued_at
 
 
 def save_diagnostics(session_id: str | None = None, *, limit: int = 32) -> dict:
@@ -1260,7 +1265,10 @@ def history_page(session_id: str, *, before: int = 0,
     except (TypeError, ValueError):
         requested_before = 0
 
-    cached = _cache.get(session_id)
+    from .workspace_transfer import current_read_view
+    view = current_read_view()
+    cached = (view['sessions'].get(session_id) if view is not None else _cache.get(session_id))
+    cached = getattr(cached, '_transfer_history_source', cached)
     if cached is not None and getattr(cached, "_history_loaded", True):
         total = len(cached.history)
         effective_before = total if requested_before <= 0 else min(requested_before, total)
@@ -1399,6 +1407,15 @@ _UNREAD_OVERRIDE_UNSET = object()
 @dataclass(init=False)
 class Session:
     def __setattr__(self, name, value):
+        if name in {
+            'name', 'model', 'permission_mode', 'pan_access', 'adapter_config',
+            'migration_overrides', 'original_prompt', 'handoff_prompt',
+            'frozen_system_prompt', 'workspace_ids', 'managed', 'managed_by',
+            'report_subscriptions', 'qq_report_outbox', 'queue_pending',
+            'queue_paused', 'usage_enrichment_pending', 'notification_settings',
+        } and 'id' in self.__dict__ and _cache.get(self.__dict__['id']) is self:
+            from .workspace_transfer import assert_session_write_allowed
+            assert_session_write_allowed(self.__dict__['id'])
         if name == "workdir":
             with reference_transaction([value]):
                 object.__setattr__(self, name, value)
@@ -1414,6 +1431,7 @@ class Session:
     adapter_config: dict = field(default_factory=dict)  # adapter-specific settings
     character_id: str | None = None   # bound character ID (for memory + assets)
     session_template: str | None = None  # session_template name this session was configured with (None = built-in default)
+    migration_overrides: dict = field(default_factory=dict)  # explicit transfer dependency state
     original_prompt: str | None = None  # stable instructions, never a generated handoff
     handoff_prompt: str | None = None  # only the latest handoff brief
     # Existing-target handoffs update metadata without changing CLI instructions.
@@ -1536,6 +1554,7 @@ class Session:
                  adapter_config: dict | None = None,
                  character_id: str | None = None,
                  session_template: str | None = None,
+                 migration_overrides: dict | None = None,
                  system_prompt: str | None = None,
                  game_id: str | None = None,
                  raw_usage: dict | None = None,
@@ -1598,6 +1617,8 @@ class Session:
         for backward compatibility and win over a pre-built ``pan_access``.
         """
         self.id = id
+        from .workspace_transfer import session_generation
+        self._migration_generation = session_generation(id)
         self.name = name
         self.adapter = adapter
         self.model = model
@@ -1613,6 +1634,7 @@ class Session:
         self.adapter_config = adapter_config if adapter_config is not None else {}
         self.character_id = character_id
         self.session_template = session_template
+        self.migration_overrides = dict(migration_overrides or {})
         # Legacy prompts are opaque: even text resembling our handoff headings
         # may be user-authored. Preserve it verbatim; never guess a split.
         # Explicit canonical values (including None/"") beat the legacy alias.
@@ -2017,6 +2039,7 @@ class Session:
             "adapter_config": self.adapter_config,
             "character_id": self.character_id,
             "session_template": self.session_template,
+            "migration_overrides": dict(self.migration_overrides),
             "system_prompt": self.system_prompt,
             "original_prompt": self.original_prompt,
             "handoff_prompt": self.handoff_prompt,
@@ -2401,7 +2424,7 @@ def _hydrate_cached_session(session_id: str, cached: Session) -> Session | None:
     return cached
 
 
-def get_cached(session_id: str) -> Session | None:
+def _get_cached_impl(session_id: str) -> Session | None:
     """Return the current in-memory object without disk I/O or hydration.
 
     A miss is not proof of absence. Like any lookup, the returned object can
@@ -2411,7 +2434,16 @@ def get_cached(session_id: str) -> Session | None:
     return _cache.get(session_id)
 
 
-def get(session_id: str, *, load_history: bool = True) -> Session | None:
+def get_cached(session_id: str) -> Session | None:
+    from .workspace_transfer import session_access, current_read_view
+    view = current_read_view()
+    if view is not None:
+        return view['sessions'].get(session_id)
+    with session_access(session_id):
+        return _get_cached_impl(session_id)
+
+
+def _get_impl(session_id: str, *, load_history: bool = True) -> Session | None:
     if session_id in _cache:
         cached = _cache[session_id]
         if load_history and not getattr(cached, "_history_loaded", True):
@@ -2429,6 +2461,30 @@ def get(session_id: str, *, load_history: bool = True) -> Session | None:
         return s
     except (json.JSONDecodeError, OSError):
         return None
+
+
+def get(session_id: str, *, load_history: bool = True) -> Session | None:
+    from .workspace_transfer import session_access, current_read_view
+    view = current_read_view()
+    if view is not None:
+        value = view['sessions'].get(session_id)
+        if value is None:
+            return None
+        source = getattr(value, '_transfer_history_source', None)
+        if load_history and source is not None:
+            result = copy.copy(value)
+            if getattr(source, '_history_loaded', True):
+                result.history = source.history
+            else:
+                history_path = _history_path(session_id)
+                if history_path.exists():
+                    result.history = _strip_delivery_marks(_read_jsonl(history_path))
+                else:
+                    result.history = list(getattr(source, '_history_tail', []))
+            return result
+        return value
+    with session_access(session_id):
+        return _get_impl(session_id, load_history=load_history)
 
 
 def agent_level(session_id: str, *, load_history: bool = True) -> int:
@@ -2575,7 +2631,7 @@ def _replace_session_metadata(source: Path, target: Path) -> None:
 
 
 @reference_commit
-def _save_body(s: Session, force_full: bool = False, *,
+def _save_body_impl(s: Session, force_full: bool = False, *,
                unread_done_read_generation: int | None = None,
                unread_done_generation: int | None = None,
                unread_recording_override: object = _UNREAD_OVERRIDE_UNSET,
@@ -2704,6 +2760,34 @@ def _save_body(s: Session, force_full: bool = False, *,
         # may have advanced while the metadata filesystem write was in flight.
         _ensure_summary_metadata(s)
     _cache[s.id] = s
+
+
+def _save_body(s: Session, force_full: bool = False, *,
+               unread_done_read_generation: int | None = None,
+               unread_done_generation: int | None = None,
+               unread_recording_override: object = _UNREAD_OVERRIDE_UNSET,
+               adapter_config_override: dict | None = None,
+               adapter_config_publish_keys: frozenset[str] | None = None,
+               offline_override: dict | None = None,
+               behavior_state: tuple[dict | None, int] | None = None):
+    """Persist through the migration reader gate.
+
+    Direct Worker/self-queue callers and ticketed callers share this wrapper;
+    a commit therefore cannot race an already-admitted metadata write.
+    """
+    from .workspace_transfer import session_access, assert_fresh_session
+    with session_access(s.id):
+        assert_fresh_session(s)
+        return _save_body_impl(
+            s, force_full=force_full,
+            unread_done_read_generation=unread_done_read_generation,
+            unread_done_generation=unread_done_generation,
+            unread_recording_override=unread_recording_override,
+            adapter_config_override=adapter_config_override,
+            adapter_config_publish_keys=adapter_config_publish_keys,
+            offline_override=offline_override,
+            behavior_state=behavior_state,
+        )
 
 
 def _save_sync_reserved(s: Session, force_full: bool,
@@ -4076,7 +4160,7 @@ _all_loaded: bool = False
 
 
 @_store_serialized
-def list_all(*, load_history: bool = True, limit: int | None = None) -> list[Session]:
+def _list_all_impl(*, load_history: bool = True, limit: int | None = None) -> list[Session]:
     global _all_loaded
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError('Session candidate limit must be a positive integer')
@@ -4123,6 +4207,20 @@ def list_all(*, load_history: bool = True, limit: int | None = None) -> list[Ses
                   key=lambda s: (s.order is None,
                                  s.order if s.order is not None else 0,
                                  s.created_at))
+
+
+def list_all(*, load_history: bool = True, limit: int | None = None) -> list[Session]:
+    from .workspace_transfer import migration_read, current_read_view
+    view = current_read_view()
+    if view is not None:
+        values = list(view['sessions'].values())
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError('Session candidate limit must be a positive integer')
+        if limit is not None and len(values) > limit:
+            raise ValueError('Session query candidate limit exceeded')
+        return sorted(values, key=lambda s: (s.order is None, s.order if s.order is not None else 0, s.created_at))
+    with migration_read():
+        return _list_all_impl(load_history=load_history, limit=limit)
 
 
 @_store_serialized
@@ -4198,6 +4296,8 @@ def _read_pin_state_locked() -> tuple[Path, int, tuple[str, ...]]:
 
 
 def _write_pin_state_locked(path: Path, revision: int, session_ids: list[str]) -> None:
+    from .workspace_transfer import assert_pins_write_allowed
+    assert_pins_write_allowed()
     global _PIN_STATE_CACHE, _PIN_STATE_CACHE_STAMP
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.tmp")
@@ -4219,34 +4319,56 @@ def _write_pin_state_locked(path: Path, revision: int, session_ids: list[str]) -
 
 def session_pin_state() -> dict:
     """Return a detached authoritative pin ordering snapshot."""
-    with _PIN_LOCK:
-        _, revision, session_ids = _read_pin_state_locked()
-        return {"pinRevision": revision, "sessionIds": list(session_ids)}
+    from .workspace_transfer import migration_read, published_pins
+    frozen = published_pins()
+    if frozen is not None:
+        return frozen
+    with migration_read():
+        with _PIN_LOCK:
+            _, revision, session_ids = _read_pin_state_locked()
+            return {"pinRevision": revision, "sessionIds": list(session_ids)}
 
 
 def session_pin_order(session_id: str) -> int | None:
     """Return this Session's rank in the shared pinned order, if pinned."""
-    with _PIN_LOCK:
-        _, _, session_ids = _read_pin_state_locked()
+    from .workspace_transfer import migration_read, published_pins
+    frozen = published_pins()
+    if frozen is not None:
         try:
-            return session_ids.index(session_id)
+            return frozen['sessionIds'].index(session_id)
         except ValueError:
             return None
+    with migration_read():
+        with _PIN_LOCK:
+            _, _, session_ids = _read_pin_state_locked()
+            try:
+                return session_ids.index(session_id)
+            except ValueError:
+                return None
 
 
 def session_pin_projection(session_id: str) -> dict:
     """Return the list-safe pin fields for one Session."""
-    with _PIN_LOCK:
-        _, revision, session_ids = _read_pin_state_locked()
+    from .workspace_transfer import migration_read, published_pins
+    frozen = published_pins()
+    if frozen is not None:
         try:
-            order = session_ids.index(session_id)
+            order = frozen['sessionIds'].index(session_id)
         except ValueError:
             order = None
-        return {
-            "pinned": order is not None,
-            "pinOrder": order,
-            "pinRevision": revision,
-        }
+        return {'pinned': order is not None, 'pinOrder': order, 'pinRevision': frozen['pinRevision']}
+    with migration_read():
+        with _PIN_LOCK:
+            _, revision, session_ids = _read_pin_state_locked()
+            try:
+                order = session_ids.index(session_id)
+            except ValueError:
+                order = None
+            return {
+                "pinned": order is not None,
+                "pinOrder": order,
+                "pinRevision": revision,
+            }
 
 
 @_store_serialized
@@ -4738,4 +4860,6 @@ def _migrate_session_usage(s: Session):
 
 
 def clear_cache():
+    global _all_loaded
     _cache.clear()
+    _all_loaded = False

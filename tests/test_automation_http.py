@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import PASSWORD
 from tests.support.authorization import authenticate_user_requests
 """Real loopback HTTP + deterministic fake stream CLI; never a paid provider."""
 import json
@@ -65,7 +66,7 @@ def run_automation_http(tmp_path, monkeypatch, selector_mode='explicit', output=
         assert runtime.request('GET', '/api/automation')['runs'] == {}
         assert not runtime.request('GET', f"/api/sessions/{target['id']}/queue")['queuePaused']
         item = runtime.request('POST', f"/api/sessions/{target['id']}/queue", json={'text': 'must-stay-queued', 'clientMessageId': 'blocked', 'locked': True})['item']
-        key = (runtime.data_root / 'automation' / 'user.key').read_text(encoding='utf-8')
+        key = PASSWORD
         token = runtime.request('POST', '/api/automation/login', json={'key': key})['token']
         headers = {'Authorization': 'Bearer ' + token}
         runtime.request('POST', '/api/automation/triggers', json={'item': trigger(), 'expectedRevision': 1}, headers=headers)

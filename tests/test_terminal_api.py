@@ -1079,7 +1079,7 @@ def test_import_has_no_side_effects_and_disabled_constructs_nothing(tmp_path):
 # ══════════════════════════════════════════════════════════════════════════
 
 
-def test_real_pan_app_registers_terminal_routes_without_full_lifespan(monkeypatch):
+def test_real_pan_app_registers_terminal_routes_without_full_lifespan(monkeypatch, tmp_path):
     """真实 ``packages.web.server.app`` 已注册路由（未启动 lifespan → 503，而非 404）。"""
 
     async def scenario() -> None:
@@ -1089,12 +1089,14 @@ def test_real_pan_app_registers_terminal_routes_without_full_lifespan(monkeypatc
         # app's lifespan. This test explicitly exercises the no-runtime state,
         # while monkeypatch restores the previous owner rather than discarding it.
         monkeypatch.setattr(server.app.state, "terminal_runtime", None, raising=False)
+        from tests.support.auth_credentials import authenticated_headers
+        headers = authenticated_headers(server.app, tmp_path, monkeypatch)
 
         # 路由注册走 include_router（本 FastAPI 版本为惰性包含），以真实请求验证可达。
         assert getattr(server, "terminal_api", None) is terminal_api
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=server.app), base_url=f"http://{AUTHORITY}",
-            headers={"origin": ORIGIN}, timeout=httpx.Timeout(30.0),
+            headers={**headers, "origin": ORIGIN}, timeout=httpx.Timeout(30.0),
         ) as client:
             response = await client.get("/api/terminals")
             assert response.status_code != 404, "终端路由未注册到 Pan app"

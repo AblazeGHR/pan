@@ -1,4 +1,5 @@
 """Bounded scheduler and attempt transitions, with owned deterministic barriers."""
+from tests.support.auth_credentials import provision
 import asyncio
 import copy
 from datetime import datetime, timezone
@@ -470,7 +471,7 @@ async def test_schema_and_confirmation_api_require_user_and_exact_revision(tmp_p
             body={'expectedRevision':r['revision'],'confirm':True}
             url='/api/automation/runs/r/confirm-recovery'
             assert (await client.post(url,json=body)).status_code==401
-            token=(await client.post('/api/automation/login',json={'key':svc.auth.key()})).json()['token']
+            token=(await client.post('/api/automation/login',json={'key':provision(svc.auth)})).json()['token']
             headers={'Authorization':'Bearer '+token}
             assert (await client.post(url,json={**body,'confirm':False},headers=headers)).status_code==400
             assert (await client.post(url,json={**body,'source':'core'},headers=headers)).status_code==400

@@ -411,7 +411,7 @@ def test_cancelled_written_direct_steer_late_unknown_keeps_resend_block(monkeypa
     asyncio.run(run())
 
 
-def test_cancelled_http_steer_waiting_for_queue_lock_has_no_late_write(monkeypatch):
+def test_cancelled_http_steer_waiting_for_queue_lock_has_no_late_write(monkeypatch, tmp_path):
     import httpx
     from packages.web import server
 
@@ -431,8 +431,10 @@ def test_cancelled_http_steer_waiting_for_queue_lock_has_no_late_write(monkeypat
         lock = worker.queue_lock(s.id)
         await lock.acquire()
         spawn_lock = await worker._session_spawn_lock(s.id)
+        from tests.support.auth_credentials import authenticated_headers
+        headers = authenticated_headers(server.app, tmp_path, monkeypatch)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(server.app),
-                                     base_url="http://isolated.test", trust_env=False) as client:
+                                     base_url="http://isolated.test", headers=headers, trust_env=False) as client:
             url = f"/api/sessions/{s.id}/worker/steer"
             request = asyncio.create_task(client.post(url, json={"text": "no late HTTP write"}))
             try:

@@ -68,8 +68,9 @@ class _EventRecorder:
         "worker.result",
     ]
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, *, headers=None):
         self.url = url
+        self.headers = headers
         self.events: list[dict] = []
         self.ready = threading.Event()
         self.stop_requested = threading.Event()
@@ -82,7 +83,7 @@ class _EventRecorder:
 
     def _run(self):
         try:
-            with ws_connect(self.url, open_timeout=10, close_timeout=2) as ws:
+            with ws_connect(self.url, open_timeout=10, close_timeout=2, additional_headers=self.headers) as ws:
                 ws.send(json.dumps({
                     "type": "subscribe",
                     "eventTypes": self.EVENT_TYPES,
@@ -291,7 +292,7 @@ class _PanRuntime:
     def get_delayed_queue(self, session_id: str, delay: float) -> dict:
         return self.request(
             "GET", f"/api/sessions/{session_id}/queue",
-            headers={"X-Pan-E2E-Delay": str(delay)},
+            headers={**self.user_headers(), "X-Pan-E2E-Delay": str(delay)},
         )
 
     def fake_records(self) -> list[dict]:
@@ -309,8 +310,11 @@ class _PanRuntime:
 @pytest.fixture
 def isolated_runtime(tmp_path):
     runtime = _PanRuntime(tmp_path / "persistent-data-root")
+    from tests.support.authorization import authenticate_user_requests
+    authenticate_user_requests(runtime)
     runtime.start()
-    recorder = _EventRecorder(runtime.base_url.replace("http", "ws", 1) + "/ws/agent")
+    recorder = _EventRecorder(runtime.base_url.replace("http", "ws", 1) + "/ws/agent",
+                              headers=runtime.user_headers())
     recorder.start()
     try:
         yield runtime, recorder
@@ -665,6 +669,8 @@ def test_real_self_queue_original_item_restart_and_receipt(isolated_runtime, mon
     hidden = _enqueue(runtime, sid, "hidden original", "own-hidden")["item"]["queueItemId"]
     runtime.request("PATCH", f"/api/sessions/{sid}/queue/{hidden}/lock", json={"locked": True})
     monkeypatch.setenv("PAN_AGENT_SESSION_ID", sid)
+    monkeypatch.setenv("PAN_PLUGIN_IPC", json.loads(
+        (runtime.data_root / "core-ipc.json").read_text(encoding="utf-8"))["address"])
     monkeypatch.setattr(mcp_server, "_pan_api_url", runtime.base_url)
     monkeypatch.setattr(mcp_server, "_terminal_transport", "stdio")
     visible = mcp_server.self_queue_read()
@@ -672,7 +678,18 @@ def test_real_self_queue_original_item_restart_and_receipt(isolated_runtime, mon
     assert hidden not in json.dumps(visible) and "hidden original" not in json.dumps(visible)
     assert mcp_server.self_queue_consume(hidden) == mcp_server.self_queue_consume("guessed")
     before_path = runtime.data_root / "sessions" / f"{sid}.json"
-    before = json.loads(before_path.read_text(encoding="utf-8"))
+    def read_metadata():
+        # Windows can briefly deny open while the owned server replaces this
+        # file. Retry only sharing contention; malformed/missing data must fail.
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                return json.loads(before_path.read_text(encoding="utf-8"))
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.005)
+    before = read_metadata()
     original = next(it for it in before["queue_pending"] if it["id"] == chosen)
     response = mcp_server.self_queue_consume(chosen)
     assert response.get("status") in {"consumed", "pending"}
@@ -681,12 +698,12 @@ def test_real_self_queue_original_item_restart_and_receipt(isolated_runtime, mon
     records = _received(runtime, cwd=session["workdir"])
     assert records[1]["text"] == "chosen original"
     assert records[1]["pid"] != original_pid
-    _wait_for(lambda: chosen in json.loads(before_path.read_text(encoding="utf-8"))["queue_delivery_ledger"]
-              and json.loads(before_path.read_text(encoding="utf-8"))["queue_delivery_ledger"][chosen]["deliveryState"] == "sent_to_cli",
+    _wait_for(lambda: (ledger := read_metadata()["queue_delivery_ledger"])
+              and chosen in ledger and ledger[chosen]["deliveryState"] == "sent_to_cli",
               label="chosen durable handoff receipt")
     assert mcp_server.self_queue_consume(chosen)["alreadyConsumed"]
     assert len(_received(runtime, cwd=session["workdir"], text="chosen original")) == 1
-    after = json.loads(before_path.read_text(encoding="utf-8"))
+    after = read_metadata()
     receipt = after["queue_delivery_ledger"][chosen]
     for field in ["id", "queueItemId", "source", "taskId", "clientMessageId", "text", "parts"]:
         assert receipt.get(field) == original.get(field)
@@ -757,6 +774,8 @@ def test_real_http_locked_enqueue_is_not_handed_off_before_unlock(isolated_runti
 def test_real_http_report_and_bell_toggles_persist_across_restart(tmp_path):
     """Selected-Session shortcut toggles reuse the card APIs and survive a restart."""
     runtime = _PanRuntime(tmp_path / "shortcut-toggle-data")
+    from tests.support.authorization import authenticate_user_requests
+    authenticate_user_requests(runtime)
     runtime.start()
     try:
         manager = _create(runtime, "shortcut-manager")

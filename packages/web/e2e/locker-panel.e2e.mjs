@@ -5,9 +5,9 @@ if (!base || new URL(base).hostname !== '127.0.0.1' || ['8767', '8768'].includes
 await mkdir(evidence, { recursive: true });
 const browser = await chromium.launch({ headless: true });
 try {
-  const context = await browser.newContext({ extraHTTPHeaders: { Authorization: `Bearer ${token}` }, viewport: { width: 1360, height: 900 } });
+  const context = await browser.newContext({ viewport: { width: 1360, height: 900 } });
   const create = async (key, card) => {
-    const response = await context.request.post(`${base}/api/interaction-cards`, { data: { ownerSessionId: owner,
+    const response = await context.request.post(`${base}/api/interaction-cards`, { headers: { Authorization: `Bearer ${token}` }, data: { ownerSessionId: owner,
       recipientId: 'test-user', requestKey: key, card } });
     expect(response.ok()).toBeTruthy(); return (await response.json()).card;
   };
@@ -17,8 +17,8 @@ try {
   const page = await context.newPage(); const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   await page.goto(`${base}/react/locker`);
-  await page.getByLabel('Local user key', { exact: true }).fill(process.env.PAN_TEST_JOB_KEY);
-  await page.getByRole('button', { name: 'Log in', exact: true }).click();
+  await page.getByLabel('管理员密码', { exact: true }).fill(process.env.PAN_TEST_JOB_KEY);
+  await page.getByRole('button', { name: '登录', exact: true }).click();
   await expect(page.getByRole('main', { name: 'Locker' })).toBeVisible();
   const row = page.locator(`[data-card-id="${question.id}"]`);
   await expect(row.getByText('Full Markdown', { exact: true })).toBeVisible();
@@ -39,8 +39,6 @@ try {
   await expect(rejectRow.getByText('Retain original Card')).toBeVisible();
   await page.screenshot({ path: `${evidence}/locker-desktop.png`, fullPage: true });
   await page.reload();
-  await page.getByLabel('Local user key', { exact: true }).fill(process.env.PAN_TEST_JOB_KEY);
-  await page.getByRole('button', { name: 'Log in', exact: true }).click();
   await expect(page.locator(`[data-card-id="${rejected.id}"]`).getByRole('region', { name: 'Completed interaction' })).toContainText('Rejected');
   await page.locator(`[data-card-id="${rejected.id}"]`).getByRole('button', { name: 'Delete record', exact: true }).click();
   await expect(page.locator(`[data-card-id="${rejected.id}"]`)).toHaveCount(0);

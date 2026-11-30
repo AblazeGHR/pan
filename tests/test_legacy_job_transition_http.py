@@ -23,9 +23,11 @@ def test_dual_job_tabs_and_old_lifecycle_over_real_http(tmp_path, monkeypatch):
     monkeypatch.setattr(h, 'PORT', port)
     monkeypatch.setattr(h, 'SERVER_LAUNCHER', Path(__file__).parent / 'support/legacy_job_http_server.py')
     rt = h._PanRuntime(tmp_path / 'data')
+    from tests.support.authorization import authenticate_user_requests
+    authenticate_user_requests(rt)
     rt.data_root.mkdir()
     (rt.data_root / 'config.json').write_text(json.dumps({'plugin_manifests': [], 'scheduler': {'enabled': True}}))
-    out = Path('audit/legacy-job-latest').resolve()
+    out = tmp_path / 'legacy-job-evidence'
     out.mkdir(parents=True, exist_ok=True)
     owned = {}
     try:
@@ -59,13 +61,15 @@ def test_dual_job_tabs_and_old_lifecycle_over_real_http(tmp_path, monkeypatch):
         assert rt.request('GET', '/api/background-jobs/job_unknown_fixture')['status'] == 'cleanup_pending'
         assert rt.request('POST', '/api/background-jobs/job_unknown_fixture/cancel')['error']['code'] == 'cancel_unsafe'
         assert unknown_path.exists()
-        key = (rt.data_root / 'automation/user.key').read_text().strip()
+        from tests.support.auth_credentials import PASSWORD
+        key = PASSWORD
         auth = {'Authorization': 'Bearer ' + rt.request('POST', '/api/automation/login', json={'key': key})['token']}
         rt.request('POST', '/api/actions/actions', json={'item': action([sid])}, headers=auth)
         fresh = rt.request('POST', '/api/jobs/action-jobs', json={'config': {'name': 'New Action boundary', 'actionId': 'pause',
                            'arguments': {}, 'schedule': [], 'trigger': {'kind': 'immediate'}, 'enabled': False}}, headers=auth)['job']
         assert fresh.get('jobId'), fresh
-        assert not any(j['jobId'] == fresh['jobId'] for j in rt.request('GET', '/api/jobs')['jobs'])
+        with httpx.Client(base_url=rt.base_url, trust_env=False) as anonymous:
+            assert anonymous.get('/api/jobs').status_code == 401
         assert any(j['jobId'] == fresh['jobId'] for j in rt.request('GET', '/api/jobs', headers=auth)['jobs'])
         with httpx.Client(base_url=rt.base_url, trust_env=False) as client:
             assert client.get('/api/jobs/' + fresh['jobId']).status_code == 401

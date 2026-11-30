@@ -7,8 +7,8 @@ try {
   const page=await browser.newPage({viewport:{width:1280,height:1000}});const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   await page.goto(base+'/react/locker');
-  await page.getByLabel('Local user key',{exact:true}).fill(process.env.PAN_TEST_JOB_KEY);
-  await page.getByRole('button',{name:'Log in',exact:true}).click();
+  await page.getByLabel('管理员密码',{exact:true}).fill(process.env.PAN_TEST_JOB_KEY);
+  await page.getByRole('button',{name:'登录',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Production wiring',exact:true})).toBeVisible();
   await page.getByRole('radio',{name:'Pause',exact:true}).check();
   await page.getByRole('button',{name:'Submit',exact:true}).click();

@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import PASSWORD
 from tests.support.authorization import authenticate_user_requests
 """Cross-line Node -> query -> real Pause -> production Chromium plus restart fencing."""
 from dataclasses import asdict
@@ -30,7 +31,7 @@ def test_node_query_pause_production_ui_restart_and_delay_mcp(tmp_path, monkeypa
     m = manifest()
     mf = tmp_path / 'plugins.json'
     mf.write_text(json.dumps({'mcp_servers': [{k:v for k,v in asdict(s).items() if v is not None} for s in m.mcp_servers], 'plugins':m.plugins}),encoding='utf-8')
-    (rt.data_root / 'config.json').write_text(json.dumps({'plugin_manifests':[str(mf)],'scheduler':{'enabled':False}}),encoding='utf-8')
+    (rt.data_root / 'config.json').write_text(json.dumps({'plugin_manifests':[str(mf), str(h.ROOT/'packages/mcp/manifest.json')],'scheduler':{'enabled':False}}),encoding='utf-8')
     evidence = {'port':h.PORT,'root':str(rt.data_root),'processes':[],
                 'testedSha':subprocess.check_output(['git','rev-parse','HEAD'],text=True,encoding='utf-8').strip(),
                 'buildIndexSha256':__import__('hashlib').sha256((h.ROOT/'packages/web/dist/index.html').read_bytes()).hexdigest()}
@@ -47,7 +48,8 @@ def test_node_query_pause_production_ui_restart_and_delay_mcp(tmp_path, monkeypa
     def ready():
         return any(d['type']=='producer.ping' and d['available'] for d in view()['definitions'])
     def create(name):
-        return rt.request('POST','/api/sessions',json={'name':name,'adapter':'cbc','model':'deepseek-v4-flash','mcpServers':[]})
+        return rt.request('POST','/api/sessions',json={'name':name,'adapter':'cbc','model':'deepseek-v4-flash',
+            'mcpServers':['pan'] if name == 'combined-control' else []})
     try:
         rt.start()
         target, control, owner = [create(n) for n in ('combined-target','combined-control','combined-owner')]
@@ -57,7 +59,7 @@ def test_node_query_pause_production_ui_restart_and_delay_mcp(tmp_path, monkeypa
         a = query_action(leaf('name','eq','combined-target'))
         a['name'] = 'Combined query pause'
         rt.request('POST','/api/actions/actions',json={'item':a})
-        token = rt.request('POST','/api/automation/login',json={'key':(rt.data_root/'automation/user.key').read_text(encoding='utf-8')})['token']
+        token = rt.request('POST','/api/automation/login',json={'key':PASSWORD})['token']
         t = {**trigger(),'eventTypes':['producer.ping']}
         rt.request('POST','/api/automation/triggers',json={'item':t,'expectedRevision':0},headers={'Authorization':'Bearer '+token})
         rt.request('PATCH',f"/api/sessions/{owner['id']}",json=binding(True))
@@ -78,7 +80,7 @@ def test_node_query_pause_production_ui_restart_and_delay_mcp(tmp_path, monkeypa
         OUT.mkdir(parents=True,exist_ok=True)
         browser_input=OUT/'browser-input.json'
         browser_input.write_text(json.dumps({'runId':run['id'],'targetId':target['id']}),encoding='utf-8')
-        browser=subprocess.run(['node','packages/web/e2e/eta-final-combined.mjs',rt.base_url,str(browser_input.resolve()),str(OUT.resolve())],capture_output=True,text=True,encoding='utf-8',env={**os.environ,'PAN_TEST_JOB_KEY':(rt.data_root/'automation/user.key').read_text(encoding='utf-8')},timeout=70,**command_window_options())
+        browser=subprocess.run(['node','packages/web/e2e/eta-final-combined.mjs',rt.base_url,str(browser_input.resolve()),str(OUT.resolve())],capture_output=True,text=True,encoding='utf-8',env={**os.environ,'PAN_TEST_JOB_KEY':PASSWORD},timeout=70,**command_window_options())
         (OUT/'browser.log').write_text(browser.stdout+'\n'+browser.stderr,encoding='utf-8')
         assert browser.returncode==0, browser.stderr
         assert 'UTF-8 \U0001f9ea' in browser.stdout
@@ -93,7 +95,8 @@ def test_node_query_pause_production_ui_restart_and_delay_mcp(tmp_path, monkeypa
         from mcp.client.stdio import stdio_client
         async def delay_stdio():
             params=StdioServerParameters(command=sys.executable,args=['-m','packages.mcp.server'],
-                env={**os.environ,'PAN_API_URL':rt.base_url,'PAN_AGENT_SESSION_ID':control['id']},cwd=str(h.ROOT))
+                env={**os.environ,'PAN_API_URL':rt.base_url,'PAN_AGENT_SESSION_ID':control['id'],
+                     'PAN_PLUGIN_IPC':json.loads((rt.data_root/'core-ipc.json').read_text(encoding='utf-8'))['address']},cwd=str(h.ROOT))
             async with stdio_client(params) as (read,write):
                 async with ClientSession(read,write) as client:
                     await client.initialize()
@@ -142,7 +145,7 @@ def test_node_query_pause_production_ui_restart_and_delay_mcp(tmp_path, monkeypa
         recovery_out=OUT/'recovery'
         recovery_out.mkdir(exist_ok=True)
         browser_input.write_text(json.dumps({'runId':run['id'],'targetId':target['id'],'uncertainId':'restart-running','queuedId':'restart-queued'}),encoding='utf-8')
-        browser=subprocess.run(['node','packages/web/e2e/eta-final-combined.mjs',rt.base_url,str(browser_input.resolve()),str(recovery_out.resolve())],capture_output=True,text=True,encoding='utf-8',env={**os.environ,'PAN_TEST_JOB_KEY':(rt.data_root/'automation/user.key').read_text(encoding='utf-8')},timeout=70,**command_window_options())
+        browser=subprocess.run(['node','packages/web/e2e/eta-final-combined.mjs',rt.base_url,str(browser_input.resolve()),str(recovery_out.resolve())],capture_output=True,text=True,encoding='utf-8',env={**os.environ,'PAN_TEST_JOB_KEY':PASSWORD},timeout=70,**command_window_options())
         (OUT/'browser-recovery.log').write_text(browser.stdout+'\n'+browser.stderr,encoding='utf-8')
         assert browser.returncode==0,browser.stderr
         assert 'UTF-8 \U0001f9ea' in browser.stdout

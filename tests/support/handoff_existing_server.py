@@ -30,6 +30,9 @@ from packages.web import server
 server.DATA_DIR = runtime / 'data'
 server.WORKDIRS_DIR = runtime / 'workdirs'
 server.ATTACHMENTS_DIR = runtime / 'attachments'
+from types import SimpleNamespace
+from packages.automation.auth import UserAuth
+server.app.state.automation = SimpleNamespace(auth=UserAuth(server.DATA_DIR / 'automation'))
 a = session.create('source-A', adapter='cbc', original_prompt='A metadata only', workdir=str(runtime))
 b = session.create('existing-B', adapter='cbc', original_prompt='B original', handoff_prompt='B prior brief',
     cli_session_id='fake-existing-B', workdir=str(runtime),

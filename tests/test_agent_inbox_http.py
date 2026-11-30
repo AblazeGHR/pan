@@ -24,6 +24,10 @@ def test_real_http_mcp_fake_cli(tmp_path):
     assert port not in {8767, 8768}
     data = tmp_path / "profile" / "data"
     data.mkdir(parents=True)
+    from packages.automation.auth import UserAuth
+    from tests.support.auth_credentials import provision
+    auth = UserAuth(data / 'automation')
+    token = auth.login(provision(auth))
     (data / "workdirs/fake").mkdir(parents=True)
     (data / "config.json").write_text(json.dumps({
         "port": port, "scheduler": {"enabled": False}, "memory": {"enabled": False},
@@ -36,7 +40,7 @@ def test_real_http_mcp_fake_cli(tmp_path):
     base = f"http://127.0.0.1:{port}"
     def request(method, path, body=None):
         req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None,
-                                     method=method, headers={"Content-Type": "application/json"})
+                                     method=method, headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
         with urllib.request.urlopen(req, timeout=15) as response:
             return json.load(response)
     def eventually(fn, timeout=15):
@@ -66,7 +70,7 @@ def test_real_http_mcp_fake_cli(tmp_path):
             assert Path(path).resolve().is_relative_to(data)
         assert Path(ident["fakeCLI"]) == ROOT / "tests/support/fake_stream_cli.py"
         (tmp_path / "identity.json").write_text(json.dumps(ident, indent=2), encoding="utf-8")
-        created = request("POST", "/api/sessions", {"name": "inbox-fake", "adapter": "cbc", "workdir": str(data / "workdirs/fake"), "mcpEnabled": False})
+        created = request("POST", "/api/sessions", {"name": "inbox-fake", "adapter": "cbc", "workdir": str(data / "workdirs/fake"), "mcpServers": ["pan"]})
         assert "id" in created, created
         sid = created["id"]
         request("PATCH", f"/api/sessions/{sid}/queue/paused", {"paused": True})
@@ -82,7 +86,8 @@ def test_real_http_mcp_fake_cli(tmp_path):
         async def mcp_flow():
             from mcp import ClientSession, StdioServerParameters
             from mcp.client.stdio import stdio_client
-            menv = {**env, "PAN_API_URL": base, "PAN_AGENT_SESSION_ID": sid}
+            menv = {**env, "PAN_API_URL": base, "PAN_AGENT_SESSION_ID": sid,
+                    "PAN_PLUGIN_IPC": json.loads((data / 'core-ipc.json').read_text(encoding='utf-8'))['address']}
             params = StdioServerParameters(command=sys.executable, args=["-m", "packages.mcp.server"], cwd=str(ROOT), env=menv)
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as client:

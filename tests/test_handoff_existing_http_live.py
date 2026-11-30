@@ -12,6 +12,10 @@ from urllib.request import Request, urlopen
 def test_live_existing_running_cli_receives_brief_once(tmp_path):
     runtime = tmp_path / 'owned-handoff-http'
     runtime.mkdir()
+    from packages.automation.auth import UserAuth
+    from tests.support.auth_credentials import provision
+    owned_auth = UserAuth(runtime / 'data' / 'automation')
+    bearer = owned_auth.login(provision(owned_auth))
     launcher = Path(__file__).parent / 'support' / 'handoff_existing_server.py'
     env = {k: v for k, v in os.environ.items() if not k.startswith('PAN_')}
     log = (runtime / 'server.log').open('w', encoding='utf-8')
@@ -37,7 +41,7 @@ def test_live_existing_running_cli_receives_brief_once(tmp_path):
     def call(method, path, data=None):
         request = Request(f"http://127.0.0.1:{identity['port']}" + path,
             method=method, data=json.dumps(data).encode() if data is not None else None,
-            headers={'Content-Type': 'application/json'})
+            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + bearer})
         with urlopen(request, timeout=5) as response:
             return json.load(response)
     try:

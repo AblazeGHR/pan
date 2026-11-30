@@ -57,7 +57,10 @@ async function backendSettings(page) {
 let page;
 try {
   page = await context.newPage();
+  await page.route(/^https?:\/\/fonts\./, route => route.abort());
   await page.goto(`${baseURL}/react/`);
+  await page.getByLabel('管理员密码', { exact: true }).fill(process.env.PAN_E2E_USER_PASSWORD);
+  await page.getByRole('button', { name: '登录', exact: true }).click();
   await page.locator('[data-session-card-id]').first().waitFor({ state: 'visible' });
   await openBehavior(page);
   let switches = await readSwitches(page);

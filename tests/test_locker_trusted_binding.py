@@ -1,4 +1,5 @@
 """Creation/approval/effect barriers and producer scope, isolated stores only."""
+from tests.support.auth_credentials import provision
 import asyncio
 import json
 import shutil
@@ -90,7 +91,7 @@ def test_fixed_meaning_barriers(tmp_path,monkeypatch,stage):
             if stage=='approval':
                 svc.engine.actions.put('actions',action([owner.id]))
                 app=FastAPI();app.state.automation=svc;register(app)
-                auth={'Authorization':'Bearer '+svc.auth.login(svc.auth.key())}
+                auth={'Authorization':'Bearer '+svc.auth.login(provision(svc.auth))}
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
                     response=await client.post('/api/user-inbox/'+card['id']+'/submit',headers=auth,
                         json={'requestId':'once','expectedRevision':0,'choiceId':'go'})

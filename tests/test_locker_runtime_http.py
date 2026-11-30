@@ -1,4 +1,5 @@
 """Real product auth and Event/Trigger wiring, owned HTTP/fakeCLI only."""
+from tests.support.auth_credentials import PASSWORD
 import asyncio
 import json
 import os
@@ -48,9 +49,9 @@ def test_product_locker_login_choice_pause_restart(tmp_path,monkeypatch):
         rt.start()
         evidence['identity']=rt.request('GET','/__test/job-inbox-identity')
         assert Path(evidence['identity']['sessions']).parent==rt.data_root
-        key=(rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key=PASSWORD
         auth={'Authorization':'Bearer '+rt.request('POST','/api/automation/login',json={'key':key})['token']}
-        owner=rt.request('POST','/api/sessions',json={'name':'source','adapter':'cbc','mcpServers':[]})
+        owner=rt.request('POST','/api/sessions',json={'name':'source','adapter':'cbc','mcpServers':['pan']})
         rt.request('PATCH',f"/api/sessions/{owner['id']}/queue/paused",json={'paused':True})
         target=rt.request('POST','/api/sessions',json={'name':'pause-target','adapter':'cbc','mcpServers':[]})
         assert 'error' not in h._spawn(rt,target['id'])
@@ -62,7 +63,8 @@ def test_product_locker_login_choice_pause_restart(tmp_path,monkeypatch):
             from mcp import ClientSession,StdioServerParameters
             from mcp.client.stdio import stdio_client
             params=StdioServerParameters(command=os.sys.executable,args=['-m','packages.mcp.server'],cwd=str(root),
-                env={**os.environ,'PAN_API_URL':rt.base_url,'PAN_AGENT_SESSION_ID':owner['id']})
+                env={**os.environ,'PAN_API_URL':rt.base_url,'PAN_AGENT_SESSION_ID':owner['id'],
+                     'PAN_PLUGIN_IPC':json.loads((rt.data_root/'core-ipc.json').read_text(encoding='utf-8'))['address']})
             async with stdio_client(params) as (read,write):
                 async with ClientSession(read,write) as client:
                     await client.initialize()

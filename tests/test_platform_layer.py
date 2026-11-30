@@ -38,12 +38,14 @@ def test_default_uses_current_interpreter_platform():
 
 
 EXPECTED_CAPABILITIES = (
+    "auth.persistence",
     "terminal.native",
     "terminal.detach",
     "rewind",
     "service.lifecycle",
     "processOwner",
     "secretStore",
+    "script.localIpc",
     "fileManager.reveal",
     "fileDialog.native",
 )
@@ -60,6 +62,10 @@ def test_capabilities_are_declared_windows_only_today():
     # fileManager.reveal 是运行时探测能力，由下面的专门测试覆盖。
     for name in EXPECTED_CAPABILITIES:
         if name == "fileManager.reveal":
+            continue
+        if name == "auth.persistence":
+            for platform in ("win32", "darwin", "linux"):
+                assert plat.supports(name, platform) is True
             continue
         assert plat.supports(name, "win32") is True, name
         assert plat.supports(name, "darwin") is False, name

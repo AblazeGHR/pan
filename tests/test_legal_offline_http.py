@@ -19,6 +19,8 @@ def runtime(tmp_path, monkeypatch):
     assert port not in {8767, 8768}
     monkeypatch.setattr(real, "PORT", port)
     instance = _PanRuntime(tmp_path / "runtime")
+    from tests.support.authorization import authenticate_user_requests
+    authenticate_user_requests(instance)
     instance.start()
     try:
         yield instance
@@ -191,6 +193,8 @@ def test_owned_host_signal_vs_exit_api_handshake(tmp_path, monkeypatch, method):
     assert port not in {8767, 8768}
     monkeypatch.setattr(real, "PORT", port)
     instance = _PanRuntime(tmp_path / "host-exit")
+    from tests.support.authorization import authenticate_user_requests
+    authenticate_user_requests(instance)
     if method in {"q-config", "q-triple"}:
         instance.data_root.mkdir(parents=True)
         (instance.data_root / "config.json").write_text(

@@ -1,22 +1,31 @@
 // Production frontend against an owned real service. No API interception.
-import { chromium, expect } from '@playwright/test';
+import { chromium, expect, request } from '@playwright/test';
 import fs from 'node:fs/promises';
 const [base, out, fixturePath, phase] = process.argv.slice(2);
 if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base) || /:(8767|8768)$/.test(base)) throw Error('Owned random-port runtime required');
 const f = JSON.parse(await fs.readFile(fixturePath, 'utf8'));
 const browser = await chromium.launch({headless: true});
 const page = await browser.newPage({viewport: {width:1440,height:960}});
+const gateClient = await request.newContext();
 const errors = [], api = [], checks = [];
+const responses = [];
+const sockets = new Set();
+page.on('websocket', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
+await page.route('https://fonts.googleapis.com/**', route => route.abort());
+await page.route('https://fonts.gstatic.com/**', route => route.abort());
 page.on('pageerror', error => errors.push(error.message));
 page.on('request', req => {const u = new URL(req.url()); if (u.pathname.startsWith('/api/')) api.push({method:req.method(),path:u.pathname});});
+page.on('response', res => {const u = new URL(res.url()); if (u.pathname.startsWith('/api/')) responses.push({method:res.request().method(),path:u.pathname,status:res.status()});});
 const card = id => page.locator(`[data-card-id="${id}"]`);
 const msg = id => page.locator(`[data-locker-message-id="${id}"]`);
 const fixtureHeaders = {'x-locker-fixture': f.nonce};
 const login = async () => {
   const response = page.waitForResponse(response => response.url() === base+'/api/automation/login' && response.request().method() === 'POST');
-  await page.getByLabel('Local user key',{exact:true}).fill(process.env.PAN_TEST_JOB_KEY);
-  await page.getByRole('button',{name:'Log in',exact:true}).click();
-  const token = (await (await response).json()).token;
+  await page.getByLabel('管理员密码',{exact:true}).fill(process.env.PAN_TEST_JOB_KEY);
+  await page.getByRole('button',{name:'登录',exact:true}).click();
+  const loginResponse = await response;
+  expect(loginResponse.ok()).toBe(true);
+  const token = (await loginResponse.json()).token;
   await expect(msg(f.ordinary)).toBeVisible();
   return {Authorization:`Bearer ${token}`};
 };
@@ -30,6 +39,11 @@ try {
   await page.goto(base+'/react/locker');
   await expect(msg(f.ordinary)).toHaveCount(0);
   let auth = await login();
+  // The test gate remains accessible after the UI logs out so it can release
+  // the captured response. Use a separate real authenticated session.
+  const gateLogin = await gateClient.post(base+'/api/automation/login', {headers:{Origin:base}, data:{key:process.env.PAN_TEST_JOB_KEY}});
+  expect(gateLogin.ok()).toBe(true);
+  const gateHeaders = {...fixtureHeaders, Authorization:`Bearer ${(await gateLogin.json()).token}`};
   await page.evaluate(() => {
     window.scrollTo(0, 0);
     document.querySelector('.locker-timeline')?.scrollTo(0, 0);
@@ -128,21 +142,30 @@ try {
     await page.setViewportSize({width:1440,height:960});
     // The fixture holds the actual GET response after production serialization.
     // Logout aborts that generation; releasing it must not restore any rows.
-    await page.request.post(base+'/__test/locker/gate/arm',{headers:fixtureHeaders});
+    expect((await gateClient.post(base+'/__test/locker/gate/arm',{headers:gateHeaders})).ok()).toBe(true);
     await page.getByRole('button',{name:'Refresh Locker'}).click();
-    await expect.poll(async()=> (await (await page.request.post(base+'/__test/locker/gate/status',{headers:fixtureHeaders})).json()).captured).toBe(true);
+    await expect.poll(async()=> (await (await gateClient.post(base+'/__test/locker/gate/status',{headers:gateHeaders})).json()).captured).toBe(true);
     await page.locator('.locker-auth > summary').click();
+    // Complete the previous session's WebSocket close before its successor
+    // logs in; a late close belongs to the old session, not the new one.
+    const oldSockets = [...sockets];
+    const logoutResponse = page.waitForResponse(response => response.url() === base+'/api/automation/logout' && response.request().method() === 'POST');
     await page.getByRole('button',{name:'Log out',exact:true}).click();
+    expect((await logoutResponse).ok()).toBe(true);
+    await expect(page.getByRole('button',{name:'登录',exact:true})).toBeEnabled();
+    await expect.poll(() => oldSockets.every(socket => !sockets.has(socket))).toBe(true);
     await expect(page.locator('.locker-timeline article')).toHaveCount(0);
     await expect(page.locator('[data-testid^="locker-source-"]')).toHaveCount(0);
-    await page.request.post(base+'/__test/locker/gate/release',{headers:fixtureHeaders});
+    expect((await gateClient.post(base+'/__test/locker/gate/release',{headers:gateHeaders})).ok()).toBe(true);
     await expect(msg(f.ordinary)).toHaveCount(0);
     auth = await login();
     // Expire the server token without modifying frontend memory. The next
     // real protected GET must return 401 and clear all old-user display data.
-    expect((await page.request.post(base+'/api/automation/logout',{headers:auth})).ok()).toBe(true);
+    // Revoke the UI token from a separate client, leaving the browser's
+    // stale Cookie in place so the next protected request exercises 401.
+    expect((await gateClient.post(base+'/api/automation/logout',{headers:auth})).ok()).toBe(true);
     await page.getByRole('button',{name:'Refresh Locker'}).click();
-    await expect(page.getByRole('button',{name:'Log in',exact:true})).toBeVisible();
+    await expect(page.getByRole('button',{name:'登录',exact:true})).toBeVisible();
     await expect(page.locator('.locker-timeline article')).toHaveCount(0);
     await expect(page.locator('[data-testid^="locker-source-"]')).toHaveCount(0);
     auth = await login();
@@ -167,6 +190,7 @@ try {
 } catch (error) {
   await page.screenshot({path:`${out}/failure-${phase}.png`}); throw error;
 } finally {
-  await fs.writeFile(`${out}/browser-${phase}.json`,JSON.stringify({phase,checks,errors,api,coreApiInterception:false},null,2));
+  await fs.writeFile(`${out}/browser-${phase}.json`,JSON.stringify({phase,checks,errors,api,responses,coreApiInterception:false},null,2));
+  await gateClient.dispose();
   await browser.close();
 }

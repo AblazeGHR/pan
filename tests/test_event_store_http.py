@@ -1,3 +1,4 @@
+from tests.support.auth_credentials import PASSWORD
 from tests.support.authorization import authenticate_user_requests
 """Owned Node -> durable Event Store -> query -> Pause, replay and restart HTTP."""
 from dataclasses import asdict
@@ -36,7 +37,7 @@ def test_node_durable_event_http_replay_restart_and_uncertain(tmp_path,monkeypat
     def view():return rt.request('GET','/api/automation')
     def events():return rt.request('GET','/api/automation/events')
     def login():
-        token=rt.request('POST','/api/automation/login',json={'key':(rt.data_root/'automation/user.key').read_text(encoding='utf-8')})['token']
+        token=rt.request('POST','/api/automation/login',json={'key':PASSWORD})['token']
         return {'Authorization':'Bearer '+token}
     def published_count():return len([r for r in records(rt.data_root,'producer') if r['kind']=='publication'])
     try:

@@ -1,4 +1,5 @@
 """Owned random-port HTTP/MCP + actual fakeCLI notification handoff."""
+from tests.support.auth_credentials import PASSWORD
 import asyncio
 import json
 import os
@@ -52,12 +53,12 @@ def test_owned_notification_consumption_and_restart(tmp_path, monkeypatch):
         assert Path(identity['gatewayManifest']).is_relative_to(rt.data_root)
         assert Path(identity['fakeCLI']) == h.FAKE_CLI
         evidence['identity'] = identity
-        owner = rt.request('POST', '/api/sessions', json={'name': 'review-source', 'adapter': 'cbc', 'mcpServers': [],
+        owner = rt.request('POST', '/api/sessions', json={'name': 'review-source', 'adapter': 'cbc', 'mcpServers': ['pan'],
             'panAccess': {'restrictToManaged': True, 'canClaimUnmanaged': False}})
         target = rt.request('POST', '/api/sessions', json={'name': 'review-target', 'adapter': 'cbc', 'mcpServers': []})
         rt.request('PATCH', f"/api/sessions/{owner['id']}/queue/paused", json={'paused': True})
         assert 'error' not in h._spawn(rt, owner['id'])
-        key = (rt.data_root/'automation/user.key').read_text(encoding='utf-8')
+        key = PASSWORD
         auth = {'Authorization': 'Bearer '+rt.request('POST', '/api/automation/login', json={'key': key})['token']}
         rt.request('POST', '/api/actions/actions', json={'item': action([target['id']])})
         for tid in ('selected', 'unselected'):
@@ -67,7 +68,8 @@ def test_owned_notification_consumption_and_restart(tmp_path, monkeypatch):
             from mcp import ClientSession, StdioServerParameters
             from mcp.client.stdio import stdio_client
             params = StdioServerParameters(command=os.sys.executable, args=['-m', 'packages.mcp.server'], cwd=str(root),
-                env={**os.environ, 'PAN_API_URL': rt.base_url, 'PAN_AGENT_SESSION_ID': owner['id']})
+                env={**os.environ, 'PAN_API_URL': rt.base_url, 'PAN_AGENT_SESSION_ID': owner['id'],
+                     'PAN_PLUGIN_IPC': json.loads((rt.data_root/'core-ipc.json').read_text(encoding='utf-8'))['address']})
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
@@ -78,7 +80,8 @@ def test_owned_notification_consumption_and_restart(tmp_path, monkeypatch):
                     forbidden = await client.call_tool('interaction_card', {'operation':'create','request_key':'forbidden',
                         'recipient_id':'user','card':{'title':'Denied','body':'body','choices':[{'id':'go','label':'Go',
                         'triggerRef':{'id':'selected'}}]}})
-                    assert 'forbidden' in forbidden.content[0].text, forbidden
+                    # Core IPC exposes HTTP status while hiding internal error details.
+                    assert json.loads(forbidden.content[0].text)['error']['code'] == 403, forbidden
                     evidence['outOfScopeChoiceDenied'] = True
                     rt.request('POST','/api/claim',json={'managerId':owner['id'],'sessionId':target['id']})
                     cards = []

@@ -195,6 +195,8 @@ def main() -> None:
         server._main_restart_registry_root = lambda: data_root / "background_jobs"
         server._launch_main_exit_supervisor = lambda request_id: setattr(host, "should_exit", True)
     host.run()
+    if not host.started:
+        raise SystemExit(1)
 
 
 

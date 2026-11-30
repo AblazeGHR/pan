@@ -60,8 +60,9 @@ class _Events:
         "worker.spawned", "worker.restarted", "worker.status",
     ]
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, *, headers):
         self.url = url
+        self.headers = headers
         self.events: list[dict] = []
         self.ready = threading.Event()
         self.stop_requested = threading.Event()
@@ -74,7 +75,7 @@ class _Events:
 
     def _run(self):
         try:
-            with ws_connect(self.url, open_timeout=10, close_timeout=2) as ws:
+            with ws_connect(self.url, additional_headers=self.headers, open_timeout=10, close_timeout=2) as ws:
                 ws.send(json.dumps({"type": "subscribe", "eventTypes": self.EVENT_TYPES}))
                 while not self.stop_requested.is_set():
                     try:
@@ -273,6 +274,8 @@ def make_runtime(tmp_path):
 
     def build(*, steer: bool):
         runtime = _Runtime(tmp_path / ("steer" if steer else "restart"), steer=steer)
+        from tests.support.authorization import authenticate_user_requests
+        authenticate_user_requests(runtime)
         # Register gates before the CLI/server start so the env map is complete.
         runtime.gates = {
             "hold-auto": runtime.data_root / "release-hold-auto",
@@ -290,7 +293,8 @@ def make_runtime(tmp_path):
 
 
 def _events(runtime: _Runtime) -> _Events:
-    recorder = _Events(runtime.base_url.replace("http", "ws", 1) + "/ws/agent")
+    recorder = _Events(runtime.base_url.replace("http", "ws", 1) + "/ws/agent",
+                       headers=runtime.user_headers())
     recorder.start()
     return recorder
 

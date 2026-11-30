@@ -13,10 +13,10 @@ try {
   await page.route(/^https?:\/\/fonts\./, route => route.abort());
   await page.goto(base + '/react/actions');
   if (!process.env.PAN_TEST_JOB_KEY) throw new Error('Owned user key required');
+  await page.getByLabel('管理员密码',{exact:true}).fill(process.env.PAN_TEST_JOB_KEY);
+  await page.getByRole('button',{name:'登录',exact:true}).click();
   await page.getByRole('button',{name:'App settings',exact:true}).click();
   await page.getByRole('tab',{name:'Authorization',exact:true}).click();
-  await page.getByLabel('Current local password',{exact:true}).fill(process.env.PAN_TEST_JOB_KEY);
-  await page.getByRole('button',{name:'Log in',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Profile-wide Agent permissions',exact:true})).toBeVisible();
   await expect(page.getByRole('checkbox')).toHaveCount(22);
   await expect(page.getByLabel('action.manageSystemActions',{exact:true})).not.toBeChecked();

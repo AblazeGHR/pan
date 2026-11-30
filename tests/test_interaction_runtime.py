@@ -1,4 +1,5 @@
 """Product UserAuth -> directed EventStore/Engine -> safe local Pause."""
+from tests.support.auth_credentials import provision
 import asyncio
 import json
 import hashlib
@@ -35,7 +36,7 @@ def test_real_auth_and_directed_engine(tmp_path, monkeypatch):
         svc.engine.actions.put('actions',action([target.id]))
         for tid in ('selected','not-selected'):
             svc.ledger.put({**trigger(tid),'eventTypes':['pan.interaction.responded']},0,True)
-        auth={'Authorization':'Bearer '+svc.auth.login(svc.auth.key())}
+        auth={'Authorization':'Bearer '+svc.auth.login(provision(svc.auth))}
         card=create_bound(svc,get_store(),{'ownerSessionId':owner.id,'recipientId':'user','requestKey':'one',
             'card':{'title':'choose','body':'private body','summaryBody':'S'*250,
                     'choices':[{'id':'go','label':'Go','triggerRef':{'id':'selected','revision':1}}]}})

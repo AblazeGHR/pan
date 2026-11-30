@@ -150,7 +150,7 @@ def test_hook_failure_safe_downgrade_and_no_secret_text(client, monkeypatch):
     assert 'SECRET' not in json.dumps(result)
 
 
-def test_real_http_mcp_protocol_is_credential_free(monkeypatch, record_property):
+def test_real_http_mcp_protocol_is_credential_free(monkeypatch, record_property, tmp_path):
     import os
     import socket
     import threading
@@ -177,15 +177,17 @@ def test_real_http_mcp_protocol_is_credential_free(monkeypatch, record_property)
             thread.join(.01)
         assert http.started
         async def exercise():
-            async with create_connected_server_and_client_session(mcp.mcp) as protocol:
-                tools = {t.name:t for t in (await protocol.list_tools()).tools}
-                assert {'adapter','session_id'} <= set(tools['model_catalog'].inputSchema['properties'])
-                result = await protocol.call_tool('model_catalog',{'adapter':'cached'})
-                assert not result.isError
-                value = json.loads(next(c.text for c in result.content if c.type=='text'))
-                assert value['adapters'][0]['models'][0]['effort']['value'] == ['low']
-                assert value['adapters'][0]['capabilities']['nativeSteer']['value'] is None
-                assert value['availability'] == 'metadata_only_not_provider_verified'
+            from tests.support.core_ipc import connected_core_bridge
+            async with connected_core_bridge(app, tmp_path, monkeypatch, caller=None):
+                async with create_connected_server_and_client_session(mcp.mcp) as protocol:
+                    tools = {t.name:t for t in (await protocol.list_tools()).tools}
+                    assert {'adapter','session_id'} <= set(tools['model_catalog'].inputSchema['properties'])
+                    result = await protocol.call_tool('model_catalog',{'adapter':'cached'})
+                    assert not result.isError
+                    value = json.loads(next(c.text for c in result.content if c.type=='text'))
+                    assert value['adapters'][0]['models'][0]['effort']['value'] == ['low']
+                    assert value['adapters'][0]['capabilities']['nativeSteer']['value'] is None
+                    assert value['availability'] == 'metadata_only_not_provider_verified'
         asyncio.run(exercise())
     finally:
         http.should_exit=True

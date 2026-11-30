@@ -490,6 +490,8 @@ def test_route_returns_501_when_the_capability_probe_has_no_opener(monkeypatch, 
     monkeypatch.setattr(server.file_manager, "_explorer_path", lambda: None)
 
     with TestClient(server.app) as client:
+        from tests.support.auth_credentials import authenticated_headers
+        client.headers.update(authenticated_headers(server.app, tmp_path, monkeypatch))
         response = client.post(
             "/api/editor/reveal-external",
             json={"session_id": session.id, "path": "file.txt"},
@@ -520,6 +522,8 @@ def test_route_maps_success_and_rejection_to_http_status(monkeypatch, tmp_path):
     )
 
     with TestClient(server.app) as client:
+        from tests.support.auth_credentials import authenticated_headers
+        client.headers.update(authenticated_headers(server.app, tmp_path, monkeypatch))
         success = client.post(
             "/api/editor/reveal-external",
             json={"session_id": session.id, "path": "file.txt"},

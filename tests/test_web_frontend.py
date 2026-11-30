@@ -20,12 +20,15 @@ def test_root_redirects_to_react_when_dist_exists(monkeypatch):
     assert response.headers["location"] == "/react/"
 
 
-def test_missing_react_dist_is_actionable_and_never_falls_back(monkeypatch):
+def test_missing_react_dist_is_actionable_and_never_falls_back(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "REACT_DIST_EXISTS", False)
     with TestClient(server.app) as client:
         root = client.get("/")
         react = client.get("/react/")
-        vanilla = client.get("/vanilla")
+        assert client.get("/vanilla").status_code == 401
+        from tests.support.auth_credentials import authenticated_headers
+        headers = authenticated_headers(server.app, tmp_path, monkeypatch)
+        vanilla = client.get("/vanilla", headers=headers)
     assert root.status_code == 503
     assert "packages/web/dist" in root.text
     assert react.status_code == 503
