@@ -732,3 +732,28 @@ fixture's override; retain the Job's terminal result rather than inferring a
 port from the module default. The allocated socket is released before the test
 binds, so another process could claim that ephemeral port; the fixture checks
 availability and fails rather than intentionally using a protected port.
+
+### Practical CI closeout evidence: frozen 60e72973
+
+Candidate `60e72973d0b4790ffa0d8b1e35ed5564a2774f85` combines the five
+authorized migration commits on `c1cabc169129f3fc74f91144d5279d4d26d944c0`,
+the owned Windows fixture repairs, the narrow history IPC fixes and the
+authorized `16798564` Gateway/Core adaptation. Local combination JUnit reports
+334 passing tests; Gateway/history/auth JUnit reports 89 passing tests, both
+without failures, errors or skips. Earlier 163-test diagnostics included a
+subsequently withdrawn remote fixture experiment and are not acceptance.
+
+Remote run `46351523905` finished with Windows 3.12, Ubuntu and macOS successful.
+The Windows 3.12 artifact has 6677 tests, zero failures/errors and 90 skips
+(6587 passed). Windows 3.14 Job `141625938049` lost hosted-runner communication
+while its test step was active. GitHub did not retain a downloadable job log
+(`BlobNotFound`/404) or a 3.14 JUnit artifact. The test outcome is unknown;
+there is no assertion traceback to justify a product fix, and resource or
+test-related runner loss has not been excluded. This is not four-job success.
+
+Raw available JUnit, job metadata, artifact manifest and terminal diagnostic
+are retained locally under `.validation/run-46351523905/`. The structured
+observer checked this exact SHA and original terminal run; its exit 1 correctly
+represented run failure. Do not replay the ended run. Continue with a newly
+frozen candidate and a fresh normal push, preserving the missing evidence and
+all existing assertions, authentication gates and protected-service boundaries.
