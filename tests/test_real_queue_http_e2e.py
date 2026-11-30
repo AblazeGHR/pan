@@ -678,7 +678,18 @@ def test_real_self_queue_original_item_restart_and_receipt(isolated_runtime, mon
     assert hidden not in json.dumps(visible) and "hidden original" not in json.dumps(visible)
     assert mcp_server.self_queue_consume(hidden) == mcp_server.self_queue_consume("guessed")
     before_path = runtime.data_root / "sessions" / f"{sid}.json"
-    before = json.loads(before_path.read_text(encoding="utf-8"))
+    def read_metadata():
+        # Windows can briefly deny open while the owned server replaces this
+        # file. Retry only sharing contention; malformed/missing data must fail.
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                return json.loads(before_path.read_text(encoding="utf-8"))
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.005)
+    before = read_metadata()
     original = next(it for it in before["queue_pending"] if it["id"] == chosen)
     response = mcp_server.self_queue_consume(chosen)
     assert response.get("status") in {"consumed", "pending"}
@@ -687,12 +698,12 @@ def test_real_self_queue_original_item_restart_and_receipt(isolated_runtime, mon
     records = _received(runtime, cwd=session["workdir"])
     assert records[1]["text"] == "chosen original"
     assert records[1]["pid"] != original_pid
-    _wait_for(lambda: chosen in json.loads(before_path.read_text(encoding="utf-8"))["queue_delivery_ledger"]
-              and json.loads(before_path.read_text(encoding="utf-8"))["queue_delivery_ledger"][chosen]["deliveryState"] == "sent_to_cli",
+    _wait_for(lambda: (ledger := read_metadata()["queue_delivery_ledger"])
+              and chosen in ledger and ledger[chosen]["deliveryState"] == "sent_to_cli",
               label="chosen durable handoff receipt")
     assert mcp_server.self_queue_consume(chosen)["alreadyConsumed"]
     assert len(_received(runtime, cwd=session["workdir"], text="chosen original")) == 1
-    after = json.loads(before_path.read_text(encoding="utf-8"))
+    after = read_metadata()
     receipt = after["queue_delivery_ledger"][chosen]
     for field in ["id", "queueItemId", "source", "taskId", "clientMessageId", "text", "parts"]:
         assert receipt.get(field) == original.get(field)

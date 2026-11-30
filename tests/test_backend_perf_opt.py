@@ -238,18 +238,29 @@ def test_terminal_result_and_idle_do_not_wait_for_slow_or_failed_notification(mo
     """终态广播只走非阻塞 sender，result/idle 各出现一次。"""
     _cleanup()
     s, w = _make_worker()
+    # Worker readiness performs its own durable legality commit. Establish it
+    # before timing notification dispatch, as in the stream-flush regression.
+    asyncio.run(worker._activate_offline_worker(w, ready_proof=True))
     s.notification_settings = {"browser": True, "system": True}
     calls = []
+    from threading import Event
+    sender_finished = Event()
+    published_at = []
 
     def slow_sender(title, body):
         time.sleep(0.15)
         calls.append((title, body))
+        sender_finished.set()
         raise RuntimeError("desktop sender failed")
 
     broadcasts = []
 
     async def fake_bcast(data):
         broadcasts.append(data)
+        if data.get('type') == 'worker.result' or (
+                data.get('type') == 'worker.status' and data.get('status') == 'idle'):
+            assert not sender_finished.is_set(), 'terminal broadcast waited for slow sender'
+            published_at.append(time.monotonic())
 
     async def fake_save(sess):
         pass
@@ -263,7 +274,10 @@ def test_terminal_result_and_idle_do_not_wait_for_slow_or_failed_notification(mo
         async def scenario():
             started = time.monotonic()
             await worker._read_stdout(w)
-            elapsed = time.monotonic() - started
+            # Measure the result/idle publication contract. The reader also
+            # awaits post-publication reports, which are a separate path.
+            assert len(published_at) == 2
+            elapsed = max(published_at) - started
             # Let the background sender finish so failure handling is observed.
             await asyncio.sleep(0.25)
             return elapsed
