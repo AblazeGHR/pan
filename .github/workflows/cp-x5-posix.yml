@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feat/cp-x5-main-checkpoint
+      - integrate/main-oneshot-rotation
     paths:
       - 'packages/core/platform/**'
       - 'packages/core/terminal/**'
