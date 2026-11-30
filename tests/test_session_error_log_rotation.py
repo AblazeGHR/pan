@@ -115,11 +115,13 @@ def test_rotation_failure_keeps_appending_without_dropping_samples(tmp_path):
 def test_two_processes_rotate_without_losing_or_duplicating_samples(tmp_path):
     path = tmp_path / "logs" / "session-errors.jsonl"
     path.parent.mkdir(parents=True)
+    # Keep all 80 UTF-8 samples even if the OS runs one writer before the other.
+    # Six 8-KiB backups retain only about 38 of these samples.
     processes = []
     for index, tag in enumerate(("pa", "pb")):
         processes.append(subprocess.Popen(
             [sys.executable, str(WRITER), str(path), "write", tag, "40", "300",
-             "", "8192", "6"],
+             "", "8192", "32"],
             cwd=str(ROOT),
             env={**os.environ, "PYTHONPATH": str(ROOT)},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -133,7 +135,7 @@ def test_two_processes_rotate_without_losing_or_duplicating_samples(tmp_path):
     rows = _records(path)
     ids = [row["eventId"] for row in rows]
     assert len(ids) == len(set(ids)), "a sample was duplicated across files"
-    assert len(ids) <= 80
+    assert len(ids) == 80
     newest = {tag: max((row["taskSeq"] for row in rows if row["sessionId"] == f"ses_{tag}"),
                        default=-1) for tag in ("pa", "pb")}
     assert newest == {"pa": 39, "pb": 39}, newest
