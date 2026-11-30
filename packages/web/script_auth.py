@@ -167,18 +167,78 @@ def validate_profile(profile):
     return {'enabled': profile['enabled'], 'sessions': frozenset(sessions), 'rules': frozenset(result), 'targetMode': mode}
 
 
-def _correlation(value, sid):
+def _visible_identity(key, value, allowed):
+    from packages.core.system_fields import SYSTEM_FIELDS, ALIASES
+    canonical = ALIASES.get(key, key)
+    return (not SYSTEM_FIELDS.get(canonical, {}).get('sensitive', False)
+            and (canonical != 'sourceSessionId' or value in allowed))
+
+
+def _mask_identity_fields(value, allowed):
+    if isinstance(value, dict):
+        return {key: _mask_identity_fields(val, allowed) for key, val in value.items()
+                if _visible_identity(key, val, allowed)}
+    if isinstance(value, list):
+        return [_mask_identity_fields(val, allowed) for val in value]
+    return value
+
+
+def _identity_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=True).encode()).hexdigest()
+
+
+def _correlation(value, sid, allowed=()):
     # Reject unexpected fields rather than dropping identity differences.  The
     # terminal and event correlations must remain exactly comparable.
     from packages.core.system_fields import SYSTEM_FIELD_NAMES
     keys = set(SYSTEM_FIELD_NAMES) | {'generation', 'accountId', 'taskSeq', 'executionSeq', 'runtimeEpoch'}
-    if (not isinstance(value, dict) or set(value) - keys or value.get('sessionId') != sid
-            or value.get('sourceSessionId') not in (None, sid)):
+    if not isinstance(value, dict) or set(value) - keys or value.get('sessionId') != sid:
         return None
     if any(not ((isinstance(v, str) and 0 < len(v) <= 256) or type(v) is int)
            for v in value.values()):
         return None
-    return dict(value)
+    result = {key: val for key, val in value.items() if _visible_identity(key, val, allowed)}
+    if result != value:
+        # Keep full identity equality without disclosing a redacted native/source ID.
+        result['_scriptIdentity'] = _identity_digest(value)
+    return result
+
+
+def _incident(value, sid, allowed):
+    """Scoped view plus an opaque fence for the original, unmodified identity."""
+    if not isinstance(value, dict):
+        return None
+    result = _mask_identity_fields(value, allowed)
+    issue = result.get('runtimeIssue')
+    if isinstance(issue, dict):
+        issue['correlation'] = _correlation(value['runtimeIssue'].get('correlation'), sid, allowed)
+    result['_scriptIdentity'] = _identity_digest(value)
+    return result
+
+
+def _event(event, sid, allowed):
+    # Metadata-only view for every authorized event type. Arbitrary producer
+    # payload/body and unrelated source identities never cross this boundary.
+    result = {k: event[k] for k in ('id', 'type', 'schemaVersion', 'occurredAt') if k in event}
+    system = event['system']
+    from packages.core.system_fields import SYSTEM_FIELD_NAMES
+    result['system'] = {k: v for k, v in system.items() if k in SYSTEM_FIELD_NAMES
+                        and _visible_identity(k, v, allowed)}
+    payload = event.get('payload')
+    projected = {}
+    if isinstance(payload, dict):
+        for key in ('issueId', 'adapter', 'classification', 'confidence'):
+            value = payload.get(key)
+            if isinstance(value, str) and 0 < len(value) <= 256:
+                projected[key] = value
+        raw = payload.get('correlation')
+        corr = _correlation(raw, sid, allowed)
+        if (corr is not None and raw.get('sourceSessionId') == system.get('sourceSessionId')
+                and all(k not in system or system[k] == raw.get(k) for k in ('workerId', 'taskId'))):
+            projected['correlation'] = corr
+    result['payload'] = projected
+    return result
 
 
 def permit(profile, method, path, body):
@@ -259,25 +319,9 @@ def project_collection(profile, path, response):
             sid = row.get('sessionId') if key == 'workers' else row.get('id')
         if isinstance(sid, str) and sid in allowed:
             if key == 'events':
-                payload = event.get('payload')
-                if (event.get('type') != 'runtime.issue.v1' or not isinstance(payload, dict)
-                        or (payload.get('adapter'), payload.get('classification'), payload.get('confidence'))
-                        != ('codex', 'codex_quota_exhausted', 'structured')):
-                    continue
-                correlation = _correlation(payload.get('correlation'), sid)
-                issue_id = payload.get('issueId')
-                if correlation is None or not isinstance(issue_id, str) or not 0 < len(issue_id) <= 256 or event.get('id') != issue_id:
-                    continue
-                if isinstance(system, dict) and system.get('sourceSessionId') not in (None, sid):
-                    continue
-                if (type(row.get('seq')) is not int or row['seq'] < 0
-                        or any(k in system and system[k] != correlation.get(k) for k in ('workerId', 'taskId'))):
-                    continue
-                projected = {'id': issue_id, 'type': 'runtime.issue.v1',
-                    'payload': {'issueId': issue_id, 'adapter': 'codex', 'classification': 'codex_quota_exhausted',
-                                'confidence': 'structured', 'correlation': correlation},
-                    'system': {k: system[k] for k in ('sessionId', 'sourceSessionId', 'workerId', 'taskId') if k in system}}
-                rows.append({'seq': row.get('seq'), 'event': projected})
+                if type(row.get('seq')) is not int or row['seq'] < 0:
+                    raise ValueError('invalid event sequence')
+                rows.append({'seq': row['seq'], 'event': _event(event, sid, allowed)})
             else:
                 rows.append(row)
     # Return only deliberately supported fields. Global storage/count metadata
@@ -328,6 +372,15 @@ def bind(runtime, root):
                         rows.append({'id': session.id, 'adapter': session.adapter})
                 return {'sessions': rows}
             if route == '/api/sessions/wake':
+                if 'expectedIncident' in body:
+                    sid = body['sessionIds'][0]
+                    detail = await server.api_get_session(sid, historyLimit=1)
+                    original = detail.get('currentIncident') if isinstance(detail, dict) else None
+                    if original is None or body['expectedIncident'] != _incident(original, sid, profile['sessions']):
+                        return {'ok': False, 'error': {'code': 409, 'message': 'Incident changed'}}
+                    # This read is not atomic with Wake. The original identity
+                    # is rechecked by Wake at its existing real write boundary.
+                    body = dict(body, expectedIncident=original)
                 return await server.api_sessions_wake(body)
             sid = route.split('/')[3]
             if route.endswith('/worker/delayed-restart'):
@@ -342,7 +395,7 @@ def bind(runtime, root):
             keys = ('id', 'adapter', 'workerId', 'workerStatus', 'historyEpoch',
                     'historyRevision', 'queuePaused', 'illegalOffline')
             result = {key: detail[key] for key in keys if key in detail}
-            result['currentIncident'] = detail.get('currentIncident')
+            result['currentIncident'] = _incident(detail.get('currentIncident'), sid, profile['sessions'])
             last = detail.get('lastResult')
             if isinstance(last, dict):
                 keys = ('status', 'terminalKey', 'workerId', 'generation', 'taskSeq',
@@ -351,9 +404,10 @@ def bind(runtime, root):
                 diagnostic = last.get('reportDiagnostic')
                 if isinstance(diagnostic, dict) and isinstance(diagnostic.get('runtimeIssue'), dict):
                     issue = diagnostic['runtimeIssue']
-                    corr = _correlation(issue.get('correlation'), sid)
+                    corr = _correlation(issue.get('correlation'), sid, profile['sessions'])
                     issue_id = issue.get('issueId')
-                    if corr is not None and isinstance(issue_id, str) and 0 < len(issue_id) <= 256:
+                    if (corr is not None and issue['correlation'].get('sourceSessionId') == last.get('sourceSessionId')
+                            and isinstance(issue_id, str) and 0 < len(issue_id) <= 256):
                         result['lastResult']['reportDiagnostic'] = {'runtimeIssue': {'issueId': issue_id, 'correlation': corr}}
             else:
                 result['lastResult'] = None

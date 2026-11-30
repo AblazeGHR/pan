@@ -132,11 +132,56 @@ python scripts/codex_limit_rotate.py --script-profile codex-watcher --script-dat
 ```
 
 It defaults to observation; `--execute` enables effects. An IPC denial never
-falls back to the existing Bearer HTTP mode. Event reads are bounded and filter
-out unbound/other-Session and non-structured-quota events while retaining the upstream cursor.
-Only bounded identity and structured quota fields are returned; raw observation
-and arbitrary event payload fields are excluded. Inventory
+falls back to the existing Bearer HTTP mode. Event reads are bounded and authorize exclusively by trusted `event.system.sessionId`.
+Every authorized event is delivered, regardless of type, adapter, classification,
+confidence or a different legitimate source Session. Payload Session IDs cannot
+confer permission. Events without a trusted target Session are global: ordinary
+UserAuth/full-api reads can see them; a Session-scoped profile cannot.
+The upstream `seq`, event ID/type and `nextAfter` are preserved, including pages
+with no authorized rows. The watcher owns business selection (`valid_issue`)
+and advances over other events without creating continuation effects.
+
+Scoped event payloads expose bounded `issueId`, `adapter`, `classification`,
+`confidence` metadata and validated correlation, across all types. Arbitrary
+payload/body/observation and delivery/storage metadata remain excluded. Unknown
+or conflicting correlation is omitted without dropping the event. Source Session
+IDs are returned only when independently authorized by the profile, in both the
+event system and correlation. Terminal diagnostic correlation uses the same
+projection. The system-field registry's `sensitive` flag is authoritative:
+`threadId`, `turnId` and any later sensitive field (including registered aliases)
+are masked in event system/correlation and terminal/incident identity projections.
+When correlation fields are masked, an opaque `_scriptIdentity` digest preserves
+full identity equality without disclosing those fields. Native identity changes
+therefore still invalidate continuation admission. Invalid identity still fails watcher admission.
+
+Scoped `currentIncident` includes an opaque `_scriptIdentity` digest of the
+original incident plus its metadata projection; unauthorized source IDs are
+excluded. Send this whole scoped object back as `expectedIncident`. The IPC
+adapter checks it against the current projection and passes the original identity
+to the existing Wake write boundary. The read and Wake are not atomic: the write
+boundary still rejects a replaced/recovered incident. Ordinary Wake requests
+without `expectedIncident` retain their original behavior. Inventory
 and details are restricted to the configured Sessions and projected to the
 watcher's required fields. The IPC profile does not change cc-switch permissions
 or prove Worker binding or Wake consumption. Review the retained ledger and
 unknown effects before operating an existing watcher.
+
+
+## Event delivery entry audit (Practical)
+
+| Entry | Default delivery and authority | Evidence |
+| --- | --- | --- |
+| `packages/automation/event_store.py:EventStore.page` | All stored types in increasing seq; bounded 1..100, cursor from last raw row | Existing event-store tests; mixed-stream IPC pagination |
+| `packages/automation/api.py:events` | UserAuth HTTP returns raw page plus storage; no quota/type/adapter policy | Owned service HTTP/global page check |
+| `packages/web/script_full_api.py:dispatch` | Existing user session and normal ASGI endpoint gates; full API reads inherit HTTP behavior | Existing full-api tests |
+| `packages/web/script_auth.py:bind/project_collection` | Explicit profile rules/Session authorization, metadata-only projection, unchanged raw cursor; no business event selection | Mixed stream, forged identity, cross-source IPC, pagination, revocation tests |
+| `packages/automation/events.py:Bus._fanout` and `packages/automation/service.py` | Independent subscriber copies; all admitted events stored; Trigger/Job matching selects deliveries as configured | Existing Event/Trigger and plugin tests |
+| `packages/plugins/event_adapter.py:EventConnection.deliver` | Explicit plugin manifest subscriptions and eligibility; bounded acknowledged delivery; no quota policy | Existing plugin event tests |
+| `packages/web/server.py:broadcast` and `/ws/agent` | Dashboard stream; Agent defaults to `worker.result`, explicit `eventTypes`/`sessionIds` and replay cursors retained | Existing subscription contract; no default automation-event business filter found |
+| `packages/mcp/monitor_workers.py` and MCP tools/gateway | Monitor explicitly subscribes result/zombie; API transport retains its auth gates; no independent quota-filtered automation page | Read-only entry audit; existing event/IPC tests |
+| `scripts/codex_limit_rotate.py:observe/valid_issue` | Watcher selects structured quota for the trusted failed target; nonmatching events advance cursor, stable receipts prevent replay | Watcher tests plus actual local pipe with synthetic switching and Illegal/ordinary cases |
+
+This audit changes only the scoped read projection and its direct client contract.
+Explicit subscriptions, Trigger conditions, dynamic Codex target authorization,
+ordinary HTTP visibility and write permission are retained. No event replay or
+production watcher restart is part of verification.

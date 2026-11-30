@@ -176,7 +176,10 @@ def valid_issue(event):
             or "taskId" in c and (not isinstance(c["taskId"], str) or not c["taskId"])):
         return None
     system = event.get("system", {})
-    if not isinstance(system, dict) or any(k in system and system[k] != c.get(k) for k in ("sessionId", "workerId", "taskId")):
+    if (not isinstance(system, dict) or system.get("sessionId") != c["sessionId"]
+            or any(k in system and system[k] != c.get(k) for k in ("workerId", "taskId"))
+            or system.get("sourceSessionId") != c.get("sourceSessionId")
+            or ("sourceSessionId" in c and (not isinstance(c["sourceSessionId"], str) or not c["sourceSessionId"]))):
         return None
     return {"issueId": p["issueId"], "correlation": c}
 

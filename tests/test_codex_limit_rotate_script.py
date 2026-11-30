@@ -420,7 +420,7 @@ def test_ordinary_no_task_sequence_batches_only_new_matching_terminal(service, t
 
 
 def test_ordinary_projected_event_and_duplicate_terminal(service, tmp_path):
-    from packages.web.script_auth import project_collection
+    from packages.web.script_auth import project_collection, _correlation
     api, state = service
     ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
     rotate.observe(api, ledger)
@@ -432,9 +432,15 @@ def test_ordinary_projected_event_and_duplicate_terminal(service, tmp_path):
     rows = project_collection(profile, '/api/automation/events?after=0&limit=100', {
         'events':[{'seq':1, 'event':first}, {'seq':2, 'event':second}], 'nextAfter':2})['events']
     assert len(rows) == 2 and all(rotate.valid_issue(row['event']) for row in rows)
-    state['events'], state['details']['s1'] = rows[:1], ordinary_detail(first)
+    def projected_detail(event):
+        # Model the same scoped IPC contract for both event and terminal reads.
+        result = ordinary_detail(event)
+        result['lastResult']['reportDiagnostic']['runtimeIssue']['correlation'] = _correlation(
+            event['payload']['correlation'], 's1', profile['sessions'])
+        return result
+    state['events'], state['details']['s1'] = rows[:1], projected_detail(first)
     rotate.observe(api, ledger)
-    state['events'], state['details']['s1'] = rows, ordinary_detail(second)
+    state['events'], state['details']['s1'] = rows, projected_detail(second)
     rotate.observe(api, ledger)
     assert len(ledger.data['batches']) == 1
     assert len(ledger.data['batches'][0]['targets']) == 1
@@ -876,3 +882,25 @@ def test_policy_rotation_keeps_other_live_workers_outside_restart_batch(service,
     assert ledger.data["batches"][0]["workers"] == {}
     assert state["workers"] == before
     assert [path for path, _ in state["posts"]] == ["/api/sessions/wake"]
+
+
+@pytest.mark.parametrize('mutation', ['missing-target', 'forged-target', 'source-conflict', 'invalid-source'])
+def test_watcher_rejects_untrusted_event_identity(mutation):
+    event = issue()
+    if mutation == 'missing-target':
+        event['system'].pop('sessionId')
+    elif mutation == 'forged-target':
+        event['system']['sessionId'] = 'other'
+    elif mutation == 'source-conflict':
+        event['system']['sourceSessionId'] = 'other'
+    else:
+        event['system']['sourceSessionId'] = event['payload']['correlation']['sourceSessionId'] = 42
+    assert rotate.valid_issue(event) is None
+
+
+def test_watcher_accepts_consistent_delegated_target_identity():
+    event = issue()
+    event['system']['sourceSessionId'] = event['payload']['correlation']['sourceSessionId'] = 'delegated-ta'
+    selected = rotate.valid_issue(event)
+    assert selected['correlation']['sessionId'] == 's1'
+    assert rotate.correlate(selected, detail(event)) == 'matched'
