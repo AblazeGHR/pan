@@ -92,13 +92,20 @@ def test_collection_projection_preserves_cursor_without_global_counts():
     poisoned = issue()
     poisoned['system']['sessionId'] = poisoned['payload']['correlation']['sessionId'] = 'ses_allowed'
     poisoned['payload']['correlation']['extra'] = {'value': 'private-correlation-canary'}
-    assert script_auth.project_collection(profile(), '/api/automation/events',
-        {'events': [{'seq': 4, 'event': poisoned}], 'nextAfter': 4}) == {'events': [], 'nextAfter': 4}
+    projected = script_auth.project_collection(profile(), '/api/automation/events',
+        {'events': [{'seq': 4, 'event': poisoned}], 'nextAfter': 4})
+    assert [r['seq'] for r in projected['events']] == [4]
+    assert 'correlation' not in projected['events'][0]['event']['payload']
+    assert 'private-correlation-canary' not in json.dumps(projected)
     conflict = issue()
     conflict['system']['sessionId'] = conflict['payload']['correlation']['sessionId'] = 'ses_allowed'
     conflict['system']['sourceSessionId'] = 'ses_other'
-    assert script_auth.project_collection(profile(), '/api/automation/events',
-        {'events': [{'seq': 5, 'event': conflict}], 'nextAfter': 5}) == {'events': [], 'nextAfter': 5}
+    projected = script_auth.project_collection(profile(), '/api/automation/events',
+        {'events': [{'seq': 5, 'event': conflict}], 'nextAfter': 5})
+    assert [r['seq'] for r in projected['events']] == [5]
+    from scripts.codex_limit_rotate import valid_issue
+    assert valid_issue(projected['events'][0]['event']) is None
+    assert 'ses_other' not in json.dumps(projected)
     assert result['nextAfter'] == 3 and 'storage' not in result
     sessions = script_auth.project_collection(profile(), '/api/sessions?summary=1',
         {'sessions': [{'id': 'ses_allowed'}, {'id': 'ses_other'}], 'total': 2})
@@ -412,6 +419,11 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
             if n in (100, 200):
                 event = issue('fixture-quota-' + str(n))
                 event['system']['sessionId'] = event['payload']['correlation']['sessionId'] = sid
+            elif 100 < n < 200:
+                event = {'id': 'fixture-mixed-' + str(n), 'type': 'fixture.other',
+                         'system': {'sessionId': sid},
+                         'payload': {'adapter': 'claude', 'classification': 'not-quota',
+                                     'confidence': 'unstructured', 'body': 'private-mixed-body'}}
             else:
                 event = {'id': 'fixture-filtered-' + str(n), 'type': 'fixture.other', 'payload': {}}
             fixture_events.append(event)
@@ -423,7 +435,15 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         first = api.events(start)
         assert first['events'] == [] and first['nextAfter'] > start
         second = api.events(first['nextAfter'])
-        assert len(second['events']) == 1 and second['nextAfter'] > second['events'][0]['seq']
+        assert len(second['events']) == 100
+        assert len({r['event']['id'] for r in second['events']}) == 100
+        assert second['nextAfter'] == second['events'][-1]['seq']
+        assert {r['event']['type'] for r in second['events']} == {'runtime.issue.v1', 'fixture.other'}
+        assert 'private-mixed-body' not in json.dumps(second)
+        ordinary = client.get('/api/automation/events', params={'after': start, 'limit': 100}, headers=auth)
+        assert ordinary.status_code == 200
+        assert len(ordinary.json()['events']) == 100  # global events use ordinary UserAuth, not Session scope
+        assert ordinary.json()['nextAfter'] == first['nextAfter']
         third = api.events(second['nextAfter'])
         assert len(third['events']) == 1
         runner_ledger = root / 'readonly-ledger.json'
@@ -447,12 +467,13 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
 
 @pytest.mark.skipif(os.name != 'nt', reason='owner-only DPAPI profile is Windows-only')
 @pytest.mark.parametrize('target_mode', ['fixed', 'codex'])
-def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target_mode):
+@pytest.mark.parametrize('policy_illegal', [False, True])
+def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target_mode, policy_illegal):
     from packages.plugins.ipc import Bridge
     from packages.plugins.runtime import Runtime
     from packages.web import server
     from scripts import codex_limit_rotate as rotate
-    from tests.test_codex_limit_rotate_script import issue, detail, fixture_snapshot, RecoveryBridge
+    from tests.test_codex_limit_rotate_script import issue, detail, policy_detail, fixture_snapshot, RecoveryBridge
 
     async def run():
         root = tmp_path / 'owned-rotation'
@@ -473,10 +494,17 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
                    {'sessionId': 's2', 'workerId': 'w2', 'generation': 1, 'status': 'running'},
                    {'sessionId': 's3', 'workerId': 'private-other-worker', 'generation': 1, 'status': 'idle'}]
         async def inventory(): return {'workers': workers}
+        delegated = issue()
+        delegated['system'].update(threadId='private-native-threadId', turnId='private-native-turnId')
+        delegated['payload']['correlation'].update(threadId='private-native-threadId', turnId='private-native-turnId')
+        delegated['system']['sourceSessionId'] = 'private-source-session'
+        delegated['payload']['correlation']['sourceSessionId'] = 'private-source-session'
+        original = (policy_detail if policy_illegal else detail)(delegated)
+        original['lastResult']['sourceSessionId'] = 'private-source-session'
         async def read(sid, historyLimit=0):
             if sid != 's1':
                 return {'id': sid}
-            result = detail(issue())
+            result = json.loads(json.dumps(original))
             result['lastResult']['reportDiagnostic']['runtimeIssue']['observation'] = {'raw': {'text': 'private-diagnostic-canary'}}
             return result
         async def store(fn, *args, **kwargs): return fn(*args, **kwargs)
@@ -490,6 +518,8 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
             return {'delayedRestart': receipts[sid]}
         async def restart_state(sid): return {'delayedRestart': receipts.get(sid)}
         async def wake(body):
+            if policy_illegal:
+                assert body['expectedIncident'] == original['currentIncident']
             effects.append(('wake', body['sessionIds'][0]))
             return {'ok': True, 'results': [{'sessionId': body['sessionIds'][0], 'status': 'queued', 'queueItemId': 'q-fixture'}]}
         async def queue_state(sid, *, scope_guard=None): return fixture_snapshot(detail(issue()))
@@ -524,14 +554,34 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
             with pytest.raises(AuthDenied):
                 await asyncio.to_thread(api.request, 'POST', '/api/sessions/wake', {'sessionIds': ['s1'], 'source': 'automation', 'clientMessageId': 'denied', 'adapter': 'codex'})
             await asyncio.to_thread(rotate.observe, api, ledger)
-            events.append({'seq': 1, 'event': issue()})
+            noise = {'id': 'noise', 'type': 'plugin.changed', 'system': {'sessionId': 's1'},
+                     'payload': {'adapter': 'kimi', 'classification': 'other', 'confidence': 'unstructured', 'text': 'secret-body'}}
+            events.extend([{'seq': 1, 'event': noise}, {'seq': 2, 'event': delegated}])
+            page_result = await asyncio.to_thread(api.events, 0)
+            assert [r['seq'] for r in page_result['events']] == [1, 2]
+            assert 'private-source-session' not in json.dumps(page_result)
+            assert 'secret-body' not in json.dumps(page_result)
+            scoped_detail = await asyncio.to_thread(api.session, 's1')
+            for secret in ('private-source-session', 'private-native-threadId', 'private-native-turnId'):
+                assert secret not in json.dumps([page_result, scoped_detail])
             await asyncio.to_thread(rotate.observe, api, ledger)
             rotate.inspect_quota(ledger, switcher, now=lambda: 1000)
             await asyncio.to_thread(rotate.reconcile, api, switcher, ledger, lambda: 1000)
             assert switcher.switches == [('a', 'b')]
-            assert effects == [('restart', 's1'), ('restart', 's2'), ('wake', 's1')]
+            expected = [('wake', 's1')] if policy_illegal else [('restart', 's1'), ('restart', 's2'), ('wake', 's1')]
+            assert effects == expected
+            assert ledger.data['cursor'] == 2
             await asyncio.to_thread(rotate.reconcile, api, switcher, rotate.Ledger(root / 'owned-ledger.json', True), lambda: 1000)
-            assert len(effects) == 3
+            assert effects == expected
+            await asyncio.to_thread(rotate.observe, api, ledger)
+            assert effects == expected
+            if policy_illegal:
+                scoped = (await asyncio.to_thread(api.session, 's1'))['currentIncident']
+                original['currentIncident']['operationRevision'] += 1
+                refused = await asyncio.to_thread(api.request, 'POST', '/api/sessions/wake',
+                    {'sessionIds': ['s1'], 'source': 'automation', 'clientMessageId': 'stale', 'expectedIncident': scoped})
+                assert refused['error']['code'] == 409
+                assert effects == expected
             if target_mode == 'codex':
                 registry['s2'] = 'cbc'
                 with pytest.raises(AuthDenied):
@@ -546,6 +596,7 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
 
 def test_delegated_event_target_scope_and_source_consistency():
     import copy
+    from scripts.codex_limit_rotate import valid_issue
     from tests.test_codex_limit_rotate_script import issue
     event=issue('delegated')
     event['system']['sessionId']=event['payload']['correlation']['sessionId']='ses_allowed'
@@ -556,14 +607,21 @@ def test_delegated_event_target_scope_and_source_consistency():
     rows=page(event)
     assert len(rows)==1
     assert 'sourceSessionId' not in json.dumps(rows)
+    assert valid_issue(rows[0]['event']) is not None
+    def rejected_correlation(e):
+        projected = page(e)
+        assert len(projected) == 1 and projected[0]['seq'] == 1
+        assert 'correlation' not in projected[0]['event']['payload']
+        assert valid_issue(projected[0]['event']) is None
+        assert 'sourceSessionId' not in json.dumps(projected)
     bad=copy.deepcopy(event); bad['system']['sourceSessionId']='ses_forged'
-    assert page(bad)==[]
+    rejected_correlation(bad)
     bad=copy.deepcopy(event); bad['system']['sourceSessionId']=bad['payload']['correlation']['sourceSessionId']=42
-    assert page(bad)==[]
+    rejected_correlation(bad)
     bad=copy.deepcopy(event); bad['system']['sessionId']='ses_other'
     assert page(bad)==[]
     bad=copy.deepcopy(event); bad['payload']['correlation']['sessionId']='ses_other'
-    assert page(bad)==[]
+    rejected_correlation(bad)
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='owner-only script IPC uses Windows DPAPI')
@@ -872,3 +930,68 @@ def test_real_service_watcher_process_consumes_original_ta_queue_item(tmp_path, 
         if watcher and watcher.returncode is None: watcher.kill()
         client.close()
         runtime.stop()
+def test_generic_authorized_event_projection_preserves_mixed_stream():
+    from tests.test_codex_limit_rotate_script import issue
+    events = []
+    for n, kind in enumerate(('runtime.issue.v1', 'plugin.changed', 'runtime.issue.v1'), 1):
+        event = issue('mixed-' + str(n))
+        event['type'] = kind
+        event['system'].update(sessionId='ses_allowed', sourceSessionId='ses_private')
+        event['payload']['correlation'].update(sessionId='ses_allowed', sourceSessionId='ses_private')
+        event['payload'].update(adapter='kimi', classification='other', confidence='unstructured',
+                                observation={'secret': 'private-body-canary'})
+        events.append({'seq': n, 'event': event})
+    events.append({'seq': 4, 'event': {'id': 'plain', 'type': 'plugin.plain',
+        'system': {'sessionId': 'ses_allowed'}, 'payload': 'private-unstructured-body'}})
+    result = script_auth.project_collection(profile(), '/api/automation/events',
+        {'events': events, 'nextAfter': 4})
+    assert [r['seq'] for r in result['events']] == [1, 2, 3, 4]
+    assert [r['event']['type'] for r in result['events']] == [e['event']['type'] for e in events]
+    assert result['events'][0]['event']['payload']['adapter'] == 'kimi'
+    assert 'ses_private' not in json.dumps(result)
+    assert 'private-body-canary' not in json.dumps(result)
+    assert 'private-unstructured-body' not in json.dumps(result)
+    assert result['events'][-1]['event']['payload'] == {}
+    assert result['nextAfter'] == 4
+
+
+def test_sensitive_system_identity_is_masked_without_dropping_event():
+    from packages.core.system_fields import SYSTEM_FIELDS
+    from tests.test_codex_limit_rotate_script import issue, policy_detail
+    event = issue()
+    event['system']['sessionId'] = event['payload']['correlation']['sessionId'] = 'ses_allowed'
+    sensitive = {key: 'private-native-' + key for key, spec in SYSTEM_FIELDS.items() if spec['sensitive']}
+    assert {'threadId', 'turnId'} <= set(sensitive)
+    event['system'].update(sensitive)
+    event['payload']['correlation'].update(sensitive)
+    result = script_auth.project_collection(profile(), '/api/automation/events',
+        {'events': [{'seq': 5810, 'event': event}], 'nextAfter': 5810})
+    assert len(result['events']) == 1 and result['nextAfter'] == 5810
+    projected = result['events'][0]['event']
+    assert projected['id'] == event['id']
+    assert not set(sensitive) & set(projected['system'])
+    assert not set(sensitive) & set(projected['payload']['correlation'])
+    terminal = script_auth._correlation(event['payload']['correlation'], 'ses_allowed', profile()['sessions'])
+    assert terminal == projected['payload']['correlation']
+    raw_incident = policy_detail(event)['currentIncident']
+    raw_incident['runtimeIssue'].update(sensitive)
+    raw_incident['retainedIdentity'] = [dict(sensitive, thread_id='private-native-alias')]
+    incident = script_auth._incident(raw_incident, 'ses_allowed', profile()['sessions'])
+    assert incident['runtimeIssue']['correlation'] == terminal
+    assert 'private-native-alias' not in json.dumps(incident)
+    for value in sensitive.values():
+        assert value not in json.dumps([result, terminal, incident])
+
+
+def test_redacted_correlation_still_fences_native_identity_changes():
+    from tests.test_codex_limit_rotate_script import issue, detail
+    from scripts.codex_limit_rotate import valid_issue, correlate
+    event = issue()
+    event['system']['threadId'] = event['payload']['correlation']['threadId'] = 'private-thread-before'
+    projected = script_auth.project_collection({'sessions': {'s1'}}, '/api/automation/events',
+        {'events': [{'seq': 1, 'event': event}], 'nextAfter': 1})['events'][0]['event']
+    result = detail(event)
+    raw = result['lastResult']['reportDiagnostic']['runtimeIssue']['correlation']
+    raw['threadId'] = 'private-thread-after'
+    result['lastResult']['reportDiagnostic']['runtimeIssue']['correlation'] = script_auth._correlation(raw, 's1', {'s1'})
+    assert correlate(valid_issue(projected), result) == 'stale'
