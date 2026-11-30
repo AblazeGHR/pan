@@ -28,6 +28,34 @@ CONTROL = {'/api/spawn', '/api/task', '/api/assign', '/api/send', '/api/notify',
            '/api/wechat/subscribe', '/api/wechat/unsubscribe'}
 
 
+class RemoteScope:
+    """All-Session coordinator scope, explicitly without a Session identity."""
+    id = None
+    restrict_to_managed = False
+    can_claim_unmanaged = False
+    managed = ()
+
+
+def remote_permit(method, path, body, get_session):
+    from packages.automation.authorization import object_path
+    if not isinstance(method, str) or not isinstance(path, str) or not isinstance(body, dict):
+        return False
+    try:
+        route = urlsplit(path).path
+    except ValueError:
+        return False
+    if (object_path(path) or SELF.fullmatch(route) or route in {
+            '/api/claim', '/api/unclaim', '/api/readonly', '/api/report-subscribe',
+            '/api/report-unsubscribe', '/api/notifications/send',
+            '/api/qq/subscribe', '/api/qq/unsubscribe', '/api/wechat/subscribe',
+            '/api/wechat/unsubscribe'} or '/reminders' in route or route.endswith('/managers')
+            or route.startswith(('/api/agent-inbox/', '/api/interaction-cards/'))):
+        return False
+    if any(key in body for key in ('managerId', 'creatorSessionId', 'sourceSessionId', 'callerSessionId')):
+        return False
+    return permit(RemoteScope(), method, path, body, get_session)
+
+
 def trusted(scope):
     return scope.get(_SCOPE) is _MARKER
 
@@ -53,10 +81,21 @@ def targets(body, query):
 
 def permit(caller, method, path, body, get_session):
     parsed = urlsplit(path)
+    route = parsed.path
+    if unquote(route) != route:
+        # MCP quotes durable pan: IDs. Permit that canonical GET segment only;
+        # encoded slashes, traversal, percent escapes and other routes stay denied.
+        message = re.fullmatch(r'/api/sessions/([a-zA-Z0-9_-]+)/messages/(pan%3A[^/]+)', route)
+        if method != 'GET' or message is None:
+            return False
+        from packages.core.session import is_pan_message_id
+        if not is_pan_message_id(unquote(message[2])):
+            return False
+        route = unquote(route)
     if (parsed.scheme or parsed.netloc or parsed.fragment or not path.startswith('/api/')
-            or unquote(parsed.path) != parsed.path or any(p in {'.', '..'} for p in parsed.path.split('/'))):
+            or any(p in {'.', '..'} for p in route.split('/'))):
         return False
-    route, query = parsed.path, parse_qs(parsed.query)
+    query = parse_qs(parsed.query)
     if method not in {'GET', 'POST', 'PUT', 'PATCH', 'DELETE'} or not isinstance(body, dict):
         return False
     if any(key in body and body[key] != caller.id for key in
@@ -117,7 +156,50 @@ def permit(caller, method, path, body, get_session):
     return False
 
 
+def _core_response(response, method, path):
+    if response.status_code < 400:
+        return response.json()
+    result = {'ok': False, 'error': {'code': response.status_code, 'message': 'Core IPC operation rejected'}}
+    if method == 'GET' and urlsplit(path).path == '/api/history/search' and response.status_code == 409:
+        try:
+            detail = response.json().get('detail')
+        except (ValueError, AttributeError):
+            detail = None
+        if isinstance(detail, dict) and detail.get('code') == 'history_search_cursor_expired':
+            result['detail'] = {
+                'code': 'history_search_cursor_expired',
+                'message': 'Search results changed or the cursor is invalid or expired; start a new search.',
+            }
+    return result
+
+
 def bind(runtime, app, get_session):
+    async def remote(token, method, path, body):
+        from packages.core.config import load_config
+        from packages.remote.mcp_gateway import AccessGuard, validate_config
+        import jwt
+        settings = (await io(load_config)).get('mcp_remote') or {}
+        try:
+            issuer, audience, _ = validate_config(settings)
+            if not isinstance(token, str) or not token:
+                return denied()
+            # Revalidate against this Core's policy on every invocation, including
+            # expiry. The gateway cannot choose the Core issuer/audience or scope.
+            await io(AccessGuard(None, issuer, audience).verify, token)
+        except (KeyError, TypeError, ValueError, OSError, jwt.PyJWTError):
+            return denied()
+        body = {} if body is None else body
+        if not await io(remote_permit, method, path, body, get_session):
+            return denied()
+        async def transport(scope, receive, send):
+            scope[_SCOPE] = _MARKER
+            await app(scope, receive, send)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=transport),
+                                     base_url='http://ipc', trust_env=False, follow_redirects=False) as client:
+            response = await client.request(method, path, json=body if method != 'GET' else None)
+        return _core_response(response, method, path)
+    runtime.remote_http = remote
+
     async def cli(method, path, body, instance=None):
         if (method, path) not in {
             ('GET', '/api/main/identity'), ('POST', '/api/main/exit'),
@@ -154,9 +236,7 @@ def bind(runtime, app, get_session):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=transport, client=('127.0.0.1', 0)),
                                      base_url='http://ipc', trust_env=False, follow_redirects=False) as client:
             response = await client.request(method, path, json=body if method != 'GET' else None, headers=headers)
-        if response.status_code >= 400:
-            return {'ok': False, 'error': {'code': response.status_code, 'message': 'Core IPC operation rejected'}}
-        result = response.json()
+        result = _core_response(response, method, path)
         if caller.restrict_to_managed and isinstance(result, dict):
             for key in ('sessions', 'workers'):
                 if isinstance(result.get(key), list):

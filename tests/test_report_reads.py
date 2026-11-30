@@ -282,7 +282,7 @@ def test_legacy_identity_and_future_report_pause_configuration(monkeypatch):
     asyncio.run(run())
 
 
-def test_http_own_identity_gate_rejects_body_session_override(monkeypatch):
+def test_http_own_identity_gate_rejects_body_session_override(monkeypatch, tmp_path):
     async def run():
         s,_,_,_ = setup()
         monkeypatch.setattr(worker,"create_worker",AsyncMock(return_value=object()))
@@ -290,12 +290,23 @@ def test_http_own_identity_gate_rejects_body_session_override(monkeypatch):
         async with httpx.AsyncClient(transport=transport,base_url="http://local") as client:
             headers={"X-Pan-Queue-Caller":s.id}
             for op in ("report-status","report-consume"):
-                assert_private((await client.post("/api/self-queue/"+op,headers=headers,json={})).json())
-                for denied in ({},{**headers,"Origin":"https://browser"},{**headers,"Sec-Fetch-Site":"same-origin"},{"X-Pan-Queue-Caller":"ses-missing"}):
-                    assert (await client.post("/api/self-queue/"+op,headers=denied,json={})).json()["error"] == "caller_unavailable"
-                assert (await client.post("/api/self-queue/"+op,headers=headers,json={"sessionId":"other"})).json()["error"] == "invalid_request"
-            assert (await client.post("/api/self-queue/report-next",headers=headers,json={})).json()["error"] == "invalid_request"
-            assert (await client.post("/api/self-queue/report-consume",headers=headers,json={"itemId":"a"})).json()["queueItemIds"] == ["a","b"]
+                for denied in ({},headers,{**headers,"Origin":"https://browser"},
+                               {**headers,"Sec-Fetch-Site":"same-origin"},{"X-Pan-Queue-Caller":"ses-missing"}):
+                    assert (await client.post("/api/self-queue/"+op,headers=denied,json={})).status_code == 401
+        from tests.support.core_ipc import core_bridge
+        from packages.plugins.ipc import request
+        bridge = core_bridge(server.app, tmp_path, caller=s)
+        async def call(op, body):
+            return await asyncio.to_thread(request, {'operation':'core_http','session_id':s.id,
+                'method':'POST','path':'/api/self-queue/'+op,'body':body}, bridge.address)
+        try:
+            for op in ("report-status","report-consume"):
+                assert_private(await call(op, {}))
+                assert (await call(op, {"sessionId":"other"}))["error"] == 'invalid_request'
+            assert (await call('report-next', {}))["error"]["code"] == 'permission_denied'
+            assert (await call('report-consume', {"itemId":"a"}))["queueItemIds"] == ["a","b"]
+        finally:
+            await bridge.close()
     asyncio.run(run())
 
 
@@ -310,7 +321,7 @@ def test_mcp_remote_or_unbound_callers_never_borrow_identity(monkeypatch,tool):
     assert tool() == {"ok":False,"error":"caller_unavailable"}
 
 
-def test_real_http_mcp_report_handoff_metadata_only(monkeypatch,record_property):
+def test_real_http_mcp_report_handoff_metadata_only(monkeypatch,record_property,tmp_path):
     import os
     import socket
     import threading
@@ -335,21 +346,23 @@ def test_real_http_mcp_report_handoff_metadata_only(monkeypatch,record_property)
         while not http.started and thread.is_alive() and time.monotonic()<deadline:thread.join(.01)
         assert http.started
         async def exercise():
-            async with create_connected_server_and_client_session(mcp.mcp) as protocol:
-                tools={t.name:t for t in (await protocol.list_tools()).tools}
-                assert "report_consume" in tools and "report_next" not in tools and "report_ack" not in tools
-                assert list(tools["report_consume"].inputSchema["properties"]) == ["item_id"]
-                async def call(name,args=None):
-                    result=await protocol.call_tool(name,args or {})
-                    assert not result.isError
-                    return json.loads(next(c.text for c in result.content if c.type=="text"))
-                assert (await call("report_status"))["sessionId"]==s.id
-                assert_private(await call("self_queue_read"))
-                result=await call("report_consume")
-                assert result["status"]=="accepted" and result["queueItemIds"]==["a","b"]
-                assert_private(result)
-                assert await call("report_consume",{"item_id":"a"}) == result
-                assert stdin.write.call_count==1
+            from tests.support.core_ipc import connected_core_bridge
+            async with connected_core_bridge(app, tmp_path, monkeypatch, caller=s):
+                async with create_connected_server_and_client_session(mcp.mcp) as protocol:
+                    tools={t.name:t for t in (await protocol.list_tools()).tools}
+                    assert "report_consume" in tools and "report_next" not in tools and "report_ack" not in tools
+                    assert list(tools["report_consume"].inputSchema["properties"]) == ["item_id"]
+                    async def call(name,args=None):
+                        result=await protocol.call_tool(name,args or {})
+                        assert not result.isError
+                        return json.loads(next(c.text for c in result.content if c.type=="text"))
+                    assert (await call("report_status"))["sessionId"]==s.id
+                    assert_private(await call("self_queue_read"))
+                    result=await call("report_consume")
+                    assert result["status"]=="accepted" and result["queueItemIds"]==["a","b"]
+                    assert_private(result)
+                    assert await call("report_consume",{"item_id":"a"}) == result
+                    assert stdin.write.call_count==1
         asyncio.run(exercise())
     finally:
         http.should_exit=True;thread.join(5);sock.close()

@@ -55,7 +55,7 @@ _UI_DEFAULTS = {
     # configs without the key fall back to the same False).
     "reportWorkerKillErrors": False,
     "sessionErrorBridge": True,
-    "terminalBehavior": {"autoReportByErrorType": {}},
+    "terminalBehavior": {"autoReportByErrorType": {}, "illegalByErrorType": []},
     # App Settings → Behavior: automatic Force send is opt-in per source.
     "autoForceSend": {"system": False, "ma": False, "report": False},
     "notifications": {

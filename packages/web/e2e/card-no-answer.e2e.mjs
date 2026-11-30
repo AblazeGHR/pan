@@ -24,8 +24,8 @@ try {
   const page = await context.newPage(); const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   await page.goto(`${base}/react/locker`);
-  await page.getByLabel('Local user key', { exact: true }).fill(process.env.PAN_TEST_JOB_KEY);
-  await page.getByRole('button', { name: 'Log in', exact: true }).click();
+  await page.getByLabel('管理员密码', { exact: true }).fill(process.env.PAN_TEST_JOB_KEY);
+  await page.getByRole('button', { name: '登录', exact: true }).click();
   const row = page.locator(`[data-card-id="${card.id}"]`);
   await expect(row.getByText('Awaiting response', { exact: true })).toBeVisible();
   await row.getByRole('textbox').fill('A stale draft must never be sent');
@@ -53,7 +53,7 @@ try {
   await page.screenshot({ path: `${evidence}/terminal-desktop.png`, fullPage: true });
   await page.reload();
   await expect(row.locator('.locker-status')).toHaveText('无需回答 · No answer needed');
-  await expect(page.getByRole('button', { name: 'Log in', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '登录', exact: true })).toHaveCount(0);
   await page.setViewportSize({ width: 390, height: 844 });
   await row.scrollIntoViewIfNeeded();
   await expect(row.locator('.locker-status')).toBeVisible();
@@ -61,7 +61,10 @@ try {
   await row.getByRole('button', { name: 'Delete record', exact: true }).click();
   await expect(row).toHaveCount(0);
   expect((await context.request.get(`${base}/api/user-inbox/${card.id}`, { headers })).status()).toBe(404);
-  expect((await mcp({ operation: 'create', recipient_id: 'test-user', request_key: 'gui-no-answer', card: card.definition })).status).toBe('rejected');
+  const replay = await mcp({ operation: 'create', recipient_id: 'test-user', request_key: 'gui-no-answer', card: card.definition });
+  expect(replay.ok).toBe(false);
+  expect(replay.error.code).toBe(409);
+  expect(replay.card).toBeUndefined();
   expect(errors).toEqual([]);
   await writeFile(`${evidence}/browser.json`, JSON.stringify({ base, owner, cardId: card.id, done,
     realStdio: true, pendingVisible: true, staleSubmit409: true, reject409: true, terminalVisible: true,

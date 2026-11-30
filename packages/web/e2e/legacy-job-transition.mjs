@@ -12,10 +12,8 @@ try {
   await page.goto(base + '/react/jobs');
   // Latest authorization must hide new Jobs until user login.
   await expect(page.getByText('New Action boundary', { exact: true })).toHaveCount(0);
-  await page.getByRole('button', { name: 'New Job', exact: true }).click();
-  await page.getByLabel('Local user key', { exact: true }).fill(process.env.PAN_TEST_JOB_KEY);
-  await page.getByRole('button', { name: 'Log in', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Log out', exact: true })).toBeVisible();
+  await page.getByLabel('管理员密码', { exact: true }).fill(process.env.PAN_TEST_JOB_KEY);
+  await page.getByRole('button', { name: '登录', exact: true }).click();
   await page.getByRole('button', { name: 'Unified Jobs', exact: true }).click();
   await expect(page.getByText('New Action boundary', { exact: true })).toBeVisible();
   await expect(page.getByText('Legacy tree boundary', { exact: true })).toHaveCount(0);

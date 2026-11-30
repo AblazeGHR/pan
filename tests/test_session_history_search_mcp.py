@@ -9,6 +9,28 @@ from fastapi.testclient import TestClient
 
 from packages.core import session as store
 from packages.mcp import server as mcp
+
+
+@pytest.mark.parametrize('method,path,status,code,exposed', [
+    ('GET', '/api/history/search?sessionId=ses-owned', 409, 'history_search_cursor_expired', True),
+    ('POST', '/api/history/search', 409, 'history_search_cursor_expired', False),
+    ('GET', '/api/sessions/ses-owned', 409, 'history_search_cursor_expired', False),
+    ('GET', '/api/history/search', 403, 'history_search_cursor_expired', False),
+    ('GET', '/api/history/search', 500, 'history_search_cursor_expired', False),
+    ('GET', '/api/history/search', 409, 'private_internal_error', False),
+])
+def test_core_ipc_only_exposes_public_expired_search_cursor(method, path, status, code, exposed):
+    import httpx
+    from packages.web.machine_ipc import _core_response
+    result = _core_response(httpx.Response(status, json={
+        'detail': {'code': code, 'message': 'PRIVATE sentinel', 'secret': 'PRIVATE sentinel'},
+        'internal': 'PRIVATE sentinel'}), method, path)
+    assert result['ok'] is False and result['error']['code'] == status
+    assert ('detail' in result) is exposed
+    if exposed:
+        assert result['detail']['code'] == code
+        assert set(result['detail']) == {'code', 'message'}
+    assert 'PRIVATE' not in json.dumps(result)
 from packages.web import server
 
 
@@ -196,7 +218,7 @@ def test_replacement_refreshes_both_projections_and_expires_cursor(client, raw_f
     assert len(search(s, tool_output='include_output')['hits']) == 4
 
 
-def test_real_http_and_mcp_protocol(monkeypatch, record_property):
+def test_real_http_and_mcp_protocol(monkeypatch, record_property, tmp_path):
     import os
     import socket
     import threading
@@ -231,25 +253,27 @@ def test_real_http_and_mcp_protocol(monkeypatch, record_property):
             thread.join(.01)
         assert http_server.started
         async def exercise():
-            async with create_connected_server_and_client_session(mcp.mcp) as protocol:
-                tools = {t.name:t for t in (await protocol.list_tools()).tools}
-                assert 'session_history_search' in tools
-                schema = tools['session_history_search'].inputSchema
-                assert {'session_id','query'} <= set(schema['required'])
-                assert schema['properties']['tool_output']['default'] == 'command_only'
-                async def call(**args):
-                    result = await protocol.call_tool('session_history_search', {'session_id':s.id, 'query':'needle', **args})
-                    assert not result.isError
-                    return json.loads(next(c.text for c in result.content if c.type == 'text'))
-                first = await call(limit=1)
-                second = await call(limit=1, cursor=first['nextCursor'])
-                assert first['hits'][0]['messageIndex'] == 0
-                assert second['hits'][0]['messageIndex'] == 1
-                assert (await call(query='OUTPUT_ONLY'))['hits'] == []
-                assert len((await call(query='OUTPUT_ONLY', tool_output='include_output'))['hits']) == 1
-                assert (await call(session_id=other.id))['error']['code'] == 'permission_denied'
-                assert (await call(limit=1, cursor=first['nextCursor'], tool_output='include_output'))['detail']['code'] == 'history_search_cursor_expired'
-                assert len((await call(roles=['thinking']))['hits']) == 1
+            from tests.support.core_ipc import connected_core_bridge
+            async with connected_core_bridge(app, tmp_path, monkeypatch, caller=manager):
+                async with create_connected_server_and_client_session(mcp.mcp) as protocol:
+                    tools = {t.name:t for t in (await protocol.list_tools()).tools}
+                    assert 'session_history_search' in tools
+                    schema = tools['session_history_search'].inputSchema
+                    assert {'session_id','query'} <= set(schema['required'])
+                    assert schema['properties']['tool_output']['default'] == 'command_only'
+                    async def call(**args):
+                        result = await protocol.call_tool('session_history_search', {'session_id':s.id, 'query':'needle', **args})
+                        assert not result.isError
+                        return json.loads(next(c.text for c in result.content if c.type == 'text'))
+                    first = await call(limit=1)
+                    second = await call(limit=1, cursor=first['nextCursor'])
+                    assert first['hits'][0]['messageIndex'] == 0
+                    assert second['hits'][0]['messageIndex'] == 1
+                    assert (await call(query='OUTPUT_ONLY'))['hits'] == []
+                    assert len((await call(query='OUTPUT_ONLY', tool_output='include_output'))['hits']) == 1
+                    assert (await call(session_id=other.id))['error']['code'] == 'permission_denied'
+                    assert (await call(limit=1, cursor=first['nextCursor'], tool_output='include_output'))['detail']['code'] == 'history_search_cursor_expired'
+                    assert len((await call(roles=['thinking']))['hits']) == 1
         asyncio.run(exercise())
     finally:
         http_server.should_exit = True

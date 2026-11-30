@@ -26,7 +26,7 @@ def test_settings_override_survives_cold_restart(runtime):
 
 def test_terminal_behavior_error_type_policy_survives_reload(runtime):
     initial = runtime.request("GET", "/api/settings/ui")
-    assert initial["terminalBehavior"] == {"autoReportByErrorType": {}}
+    assert initial["terminalBehavior"] == {"autoReportByErrorType": {}, "illegalByErrorType": []}
     saved = runtime.request("PUT", "/api/settings/ui", json={
         "terminalBehavior": {"autoReportByErrorType": {"provider_rate_limited": False}},
     })
@@ -96,6 +96,7 @@ def test_production_chromium_behavior_settings(runtime, tmp_path):
             toggle.click()
             _wait_for(lambda: runtime.request("GET", "/api/settings/ui").get("behavior", {}).get("autoLockIllegalQueue") is False)
             terminal = page.get_by_test_id("terminal-behavior-settings")
+            terminal.locator("summary").click()
             terminal.get_by_role("combobox", name="Runtime error classification").fill("provider_rate_limited")
             terminal.get_by_role("button", name="Disable report").click()
             _wait_for(lambda: runtime.request("GET", "/api/settings/ui")["terminalBehavior"]["autoReportByErrorType"].get("provider_rate_limited") is False)
@@ -103,6 +104,7 @@ def test_production_chromium_behavior_settings(runtime, tmp_path):
             page.get_by_title("App settings", exact=True).click()
             page.get_by_role("tab", name="Behavior", exact=True).click()
             expect(page.get_by_test_id("illegal-queue-behavior-section").get_by_role("switch")).to_have_attribute("aria-checked", "false")
+            page.get_by_test_id("terminal-behavior-settings").locator("summary").click()
             expect(page.get_by_test_id("terminal-behavior-settings").get_by_text("provider_rate_limited")).to_be_visible()
             page.keyboard.press("Escape")
             card = page.locator(f'[data-session-card-id="{sid}"]')

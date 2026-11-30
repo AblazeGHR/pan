@@ -191,9 +191,12 @@ def test_real_http_exposes_blocked_read_while_liveness_and_diagnostics_work(tmp_
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
+    from tests.support.auth_credentials import authenticated_headers
+    headers = authenticated_headers(server.app, tmp_path, monkeypatch)
     def get(path):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}" + path, timeout=2) as response:
+        request = urllib.request.Request(f"http://127.0.0.1:{port}" + path, headers=headers)
+        with opener.open(request, timeout=2) as response:
             return json.loads(response.read())
 
     async def run():

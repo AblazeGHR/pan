@@ -48,12 +48,16 @@ def test_real_stdio_http_lifecycle(tmp_path, monkeypatch):
     assert port not in {8767, 8768}
     monkeypatch.setattr(real, 'PORT', port)
     runtime = real._PanRuntime(tmp_path / 'runtime')
+    from tests.support.authorization import authenticate_user_requests
+    authenticate_user_requests(runtime)
     runtime.start()
     try:
         s = real._create(runtime, 'real-fifo-delayed-mcp')
         sid = s['id']
         monkeypatch.setattr(mcp_server, '_pan_api_url', runtime.base_url)
-        monkeypatch.delenv('PAN_AGENT_SESSION_ID', raising=False)
+        monkeypatch.setenv('PAN_AGENT_SESSION_ID', sid)
+        ipc_address = json.loads((runtime.data_root / 'core-ipc.json').read_text(encoding='utf-8'))['address']
+        monkeypatch.setenv('PAN_PLUGIN_IPC', ipc_address)
         endpoint = f'/api/sessions/{sid}/worker/delayed-restart'
         assert mcp_server.agent_restart_delayed_status(sid) == {'ok': True, 'delayedRestart': None}
         assert not mcp_server.agent_restart_delayed(sid)['ok']
@@ -69,7 +73,7 @@ def test_real_stdio_http_lifecycle(tmp_path, monkeypatch):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
         async def exercise():
-            env = dict(os.environ, PAN_API_URL=runtime.base_url, PAN_AGENT_SESSION_ID=sid)
+            env = dict(os.environ, PAN_API_URL=runtime.base_url, PAN_AGENT_SESSION_ID=sid, PAN_PLUGIN_IPC=ipc_address)
             params = StdioServerParameters(command=sys.executable,
                 args=['-m', 'packages.mcp.server'], env=env, cwd=str(real.ROOT))
             async with stdio_client(params) as (read, write):

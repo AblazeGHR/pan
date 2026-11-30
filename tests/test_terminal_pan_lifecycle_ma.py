@@ -80,7 +80,14 @@ class Pan:
             [sys.executable,
              str(REPO / 'tests/support/terminal_pan_server.py'), '--root', str(self.root), '--port', str(self.port)],
             env=self.env, cwd=REPO, stdout=self.log, stderr=subprocess.STDOUT)
-        until(lambda: self.client.get('/api/terminals').status_code == 200, 30)
+        until(lambda: self.client.get('/api/health').status_code == 200, 30)
+        from packages.automation.auth import UserAuth
+        from tests.support.auth_credentials import provision
+        password = provision(UserAuth(self.root / 'automation'))
+        response = self.client.post('/api/automation/login', json={'key': password})
+        response.raise_for_status()
+        self.client.headers['Authorization'] = 'Bearer ' + response.json()['token']
+        assert self.client.get('/api/terminals').status_code == 200
 
     def stop(self, crash=False):
         if self.process is None:
@@ -97,7 +104,8 @@ class Pan:
         self.log.close()
 
     def command(self, tid, text):
-        with connect(f'ws://127.0.0.1:{self.port}/ws/terminal/{tid}?cursor=0', origin=self.base) as ws:
+        with connect(f'ws://127.0.0.1:{self.port}/ws/terminal/{tid}?cursor=0', origin=self.base,
+                     additional_headers={'Authorization': self.client.headers['Authorization']}) as ws:
             ws.send(json.dumps({'v': 1, 'type': 'command', 'terminal_id': tid, 'op': 'claim'}))
             generation = None
             for _ in range(60):

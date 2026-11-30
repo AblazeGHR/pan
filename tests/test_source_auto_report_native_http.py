@@ -17,6 +17,12 @@ def test_upstream_report_consume_and_auto_force_use_original_native_transaction(
     record_property('owned_port', runtime.port)
     record_property('owned_pid_identities', json.dumps(runtime._owned))
     def request(method, path, body=None, **extra):
+        headers = extra.get('headers', {})
+        if path.startswith('/api/self-queue/') and 'X-Pan-Queue-Caller' in headers:
+            from packages.plugins.ipc import request as ipc_request
+            address = json.loads((runtime.data_root / 'core-ipc.json').read_text(encoding='utf-8'))['address']
+            return ipc_request({'operation': 'core_http', 'session_id': headers['X-Pan-Queue-Caller'],
+                                'method': method, 'path': path, 'body': body}, address)
         return runtime.request(method, path, **({'json': body} if body is not None else {}), **extra)
     def stored(sid):
         return json.loads((runtime.data_root / 'sessions' / f'{sid}.json').read_text(encoding='utf-8'))

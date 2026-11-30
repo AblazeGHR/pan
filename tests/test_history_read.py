@@ -10,6 +10,28 @@ from packages.web import server
 from packages.mcp import server as mcp
 
 
+@pytest.mark.parametrize('identity', ['a' * 32, '12345678-1234-1234-1234-123456789abc'])
+def test_core_ipc_canonical_message_encoding_keeps_owner_scope(identity):
+    from packages.web.machine_ipc import permit
+    caller = store.Session(id='ses-reader', name='owned-reader', restrict_to_managed=True)
+    path = f'/api/sessions/{caller.id}/messages/pan%3A{identity}'
+    assert permit(caller, 'GET', path, {}, lambda _: None)
+    assert not permit(caller, 'POST', path, {}, lambda _: None)
+    assert not permit(caller, 'GET', path.replace(caller.id, 'ses-outsider'), {}, lambda _: None)
+
+
+@pytest.mark.parametrize('segment', [
+    'pan%3Ainvalid', 'pan%3A' + 'a' * 32 + '%2Fextra',
+    'pan%253A' + 'a' * 32, '%2e%2e', 'pan%3A' + 'A' * 32,
+    'pan%3A' + 'a' * 32 + '%5Cextra', 'pan%3A' + 'a' * 32 + '%00',
+])
+def test_core_ipc_rejects_noncanonical_message_encoding(segment):
+    from packages.web.machine_ipc import permit
+    caller = store.Session(id='ses-reader', name='owned-reader')
+    assert not permit(caller, 'GET', f'/api/sessions/{caller.id}/messages/{segment}', {}, lambda _: None)
+    assert not permit(caller, 'GET', '/api/sessions/ses%2Dreader', {}, lambda _: None)
+
+
 @pytest.fixture
 def client(monkeypatch):
     app = FastAPI()
@@ -154,7 +176,7 @@ def test_large_cold_stream_is_bounded(client, monkeypatch):
     assert len(mcp.session_get(s.id, limit=1000)['history']) == 200
 
 
-def test_real_http_and_mcp_protocol(monkeypatch):
+def test_real_http_and_mcp_protocol(monkeypatch, tmp_path):
     import asyncio
     import socket
     import threading
@@ -193,26 +215,28 @@ def test_real_http_and_mcp_protocol(monkeypatch):
         assert http_server.started
 
         async def exercise():
-            async with create_connected_server_and_client_session(mcp.mcp) as session:
-                tools = {t.name: t for t in (await session.list_tools()).tools}
-                assert 'roles' in tools['session_get'].inputSchema['properties']
-                assert 'tool_output' in tools['session_message_get'].inputSchema['properties']
-                async def call(name, args):
-                    result = await session.call_tool(name, args)
-                    assert not result.isError
-                    return json.loads(next(c.text for c in result.content if c.type == 'text'))
-                result = await call('session_get', {'session_id':s.id, 'limit':2})
-                assert len(result['history']) == 2
-                assert 'PRIVATE_THINKING' not in json.dumps(result)
-                result = await call('session_message_get', {'session_id':s.id, 'message_id':target})
-                assert result['message']['content'] == 'Command({"command":"echo hi"})'
-                result = await call('session_message_get', {'session_id':s.id, 'message_id':target, 'tool_output':'include_output'})
-                assert 'PRIVATE_OUTPUT' in result['message']['content']
-                for name, args in (
-                    ('session_get', {'session_id':outsider.id}),
-                    ('session_message_get', {'session_id':outsider.id, 'message_id':target}),
-                ):
-                    assert (await call(name, args))['error']['code'] == 'permission_denied'
+            from tests.support.core_ipc import connected_core_bridge
+            async with connected_core_bridge(app, tmp_path, monkeypatch, caller=manager):
+                async with create_connected_server_and_client_session(mcp.mcp) as session:
+                    tools = {t.name: t for t in (await session.list_tools()).tools}
+                    assert 'roles' in tools['session_get'].inputSchema['properties']
+                    assert 'tool_output' in tools['session_message_get'].inputSchema['properties']
+                    async def call(name, args):
+                        result = await session.call_tool(name, args)
+                        assert not result.isError
+                        return json.loads(next(c.text for c in result.content if c.type == 'text'))
+                    result = await call('session_get', {'session_id':s.id, 'limit':2})
+                    assert len(result['history']) == 2
+                    assert 'PRIVATE_THINKING' not in json.dumps(result)
+                    result = await call('session_message_get', {'session_id':s.id, 'message_id':target})
+                    assert result['message']['content'] == 'Command({"command":"echo hi"})'
+                    result = await call('session_message_get', {'session_id':s.id, 'message_id':target, 'tool_output':'include_output'})
+                    assert 'PRIVATE_OUTPUT' in result['message']['content']
+                    for name, args in (
+                        ('session_get', {'session_id':outsider.id}),
+                        ('session_message_get', {'session_id':outsider.id, 'message_id':target}),
+                    ):
+                        assert (await call(name, args))['error']['code'] == 'permission_denied'
         asyncio.run(exercise())
         print(f'Owned HTTP listener 127.0.0.1:{port}; MCP initialize/list_tools/call_tool passed')
     finally:
