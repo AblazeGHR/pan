@@ -471,13 +471,13 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
   //
   // 卡片主体点击（非拖动区 / checkbox / eye / chevron 区域）：
   //  - 普通模式：打开该 Session；
-  //  - select 模式：选中/取消选中该 Session，绝不打开 Session。
+  //  - select 模式：保证选中并打开；取消选中只由 checkbox 处理。
   //    拖动区（drag gutter）由 SessionItem 吞掉 click，不进入这里。
   const handleSelect = useCallback(
     (id: string) => {
       // A click fired right after a drag release must not select the session
       // that was just dragged (the pointerup landed back on the gutter), and
-      // the click that closes a sweep must not toggle the press-origin card.
+      // the click that closes a sweep/hold must not open the press-origin card.
       if (didDragRef.current || sweepSuppressClickRef.current) {
         didDragRef.current = false;
         sweepSuppressClickRef.current = false;
@@ -487,9 +487,8 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
       }
       if (id.startsWith('__pending_')) return;
       const store = useSessionStore.getState();
-      if (store.multiSelectMode) {
+      if (store.multiSelectMode && !store.selectedIds.has(id)) {
         store.toggleSelection(id);
-        return;
       }
       store.selectSession(id);
       onSessionClick?.(id);
@@ -673,6 +672,7 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
   } | null>(null);
   const sweepSuppressClickRef = useRef(false);
   const sweepSuppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ghostRef = useRef<HTMLDivElement | null>(null);
   // Last pointer position, re-applied when the ghost mounts mid-drag.
   const ghostPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -760,14 +760,16 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
   const windowSweepEnd = useCallback(() => onSweepEndRef.current(), []);
 
   const endSweep = useCallback(() => {
+    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = null;
     window.removeEventListener('pointermove', windowSweepMove);
     window.removeEventListener('pointerup', windowSweepEnd);
     window.removeEventListener('pointercancel', windowSweepEnd);
     const press = sweepPressRef.current;
     sweepPressRef.current = null;
     if (!press?.active) return;
-    // A sweep ends with a click on the press-origin card; that click must not
-    // toggle it back off. Keep the guard briefly, like the drag-release guard.
+    // A sweep/hold can end with a click on the press-origin card; that click
+    // must not open it. Keep the guard briefly, like the drag-release guard.
     if (sweepSuppressTimerRef.current) clearTimeout(sweepSuppressTimerRef.current);
     sweepSuppressTimerRef.current = setTimeout(() => {
       sweepSuppressClickRef.current = false;
@@ -778,6 +780,12 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
   onSweepMoveRef.current = (e) => {
     const press = sweepPressRef.current;
     if (!press) return;
+    // Before the normal-mode hold completes, movement cancels it. Touch and
+    // pen keep their native gestures; only a stationary mouse hold enters Select.
+    if (!useSessionStore.getState().multiSelectMode) {
+      if (Math.hypot(e.clientX - press.x, e.clientY - press.y) >= DRAG_START_THRESHOLD_PX) endSweep();
+      return;
+    }
     if (!press.active) {
       if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < DRAG_START_THRESHOLD_PX) return;
       press.active = true;
@@ -788,18 +796,18 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
   };
 
   /**
-   * Select-mode sweep start. Only a left-button press on a card body starts
-   * it: interactive controls and the dedicated drag gutter are excluded, so a
-   * gutter press stays a sort drag and a checkbox press stays a single toggle.
+   * Card-body gestures: Select-mode sweep, or a 500ms normal-mode mouse hold.
+   * Interactive controls and the dedicated gutter retain their own handlers.
    */
   const handleListPointerDown = useCallback(
     (e: React.PointerEvent) => {
-      if (!useSessionStore.getState().multiSelectMode) return;
+      const selecting = useSessionStore.getState().multiSelectMode;
+      if (!selecting && e.pointerType !== 'mouse') return;
       // Left-button gesture only; touch keeps native scrolling.
       if (e.pointerType === 'touch') return;
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.button !== 0) return;
       const target = e.target as HTMLElement | null;
-      if (!target || target.closest('button, input, label, a, [data-testid="drag-handle"]')) return;
+      if (!target || target.closest('button, input, label, a, [role="button"], [role="img"], [data-testid="drag-handle"], .session-quick-action-rail')) return;
       const cardEl = target.closest<HTMLElement>('[data-session-card-id]');
       const id = cardEl?.dataset.sessionCardId;
       if (!id || id.startsWith('__pending_')) return;
@@ -815,6 +823,18 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
         id,
         active: false,
       };
+      if (!selecting) {
+        longPressTimerRef.current = setTimeout(() => {
+          longPressTimerRef.current = null;
+          const press = sweepPressRef.current;
+          if (!press || !cardEl?.isConnected) return;
+          const store = useSessionStore.getState();
+          if (!store.multiSelectMode) store.toggleMultiSelect(id);
+          else if (!store.selectedIds.has(id)) store.toggleSelection(id);
+          press.active = true;
+          sweepSuppressClickRef.current = true;
+        }, 500);
+      }
       window.addEventListener('pointermove', windowSweepMove);
       window.addEventListener('pointerup', windowSweepEnd);
       window.addEventListener('pointercancel', windowSweepEnd);
@@ -1272,6 +1292,7 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
       window.removeEventListener('pointercancel', windowSweepEnd);
       if (didDragClearTimerRef.current) clearTimeout(didDragClearTimerRef.current);
       if (sweepSuppressTimerRef.current) clearTimeout(sweepSuppressTimerRef.current);
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
       stopAutoScroll();
     };
   }, [stopAutoScroll, windowPointerMove, windowPointerUp, windowPointerCancel, windowSweepMove, windowSweepEnd]);

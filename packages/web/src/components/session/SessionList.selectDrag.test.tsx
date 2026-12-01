@@ -207,15 +207,16 @@ describe('SessionList select-mode sweep selection', () => {
     expect(useSessionStore.getState().currentSessionId).toBeNull();
   });
 
-  it('a plain click on a card body toggles it exactly once', () => {
+  it('a plain click opens and selects, and a repeat click preserves selection', () => {
     const { container } = render(<SessionList />);
 
     fireEvent.click(card(container, 'B'));
     expect(selected()).toEqual(['B']);
-    expect(useSessionStore.getState().currentSessionId).toBeNull();
+    expect(useSessionStore.getState().currentSessionId).toBe('B');
 
     fireEvent.click(card(container, 'B'));
-    expect(selected()).toEqual([]);
+    expect(selected()).toEqual(['B']);
+    expect(useSessionStore.getState().currentSessionId).toBe('B');
   });
 });
 
