@@ -123,7 +123,7 @@ CBC native TUI 与 Oneshot 不因此获得 stream 控制协议能力，不能盲
 | `POST` | `/api/sessions/{id}/rename` | `{"name": "new-name"}` | `{"sessionId","name","status":"renamed"}`。**无 MCP 工具，需 HTTP 直调** |
 | `POST` | `/api/sessions/{id}/branch` | `{"name": "fork-name"}` | 复制 adapter transcript 新建 session（保留 workdir/character/MCP 绑定）。**无 MCP 工具，需 HTTP 直调** |
 | `POST` | `/api/sessions/{id}/handoff` | `{"handoffPrompt":"...", "targetSessionId"?:"ses_B", "copySettings"?:bool, "overrideOriginalPrompt"?:false, "originalPrompt"?:"...", "adapter"?:"...", "model"?:"...", "permissionMode"?:"..."}` | URL id=来源 A；省略 target 才新建 B，旧 copy 默认true（false 时 adapter 必填）。指定 target 必须为已有 B：copy 省略/false 保留 B 设置，true/adapter覆写拒绝；model/permissionMode 仅无活/native Worker 可显式改。original 元数据默认覆盖为 A.original，override=true 用本次字符串（允许空串），false 忽略残留文本。已有 B 的有效 systemPrompt 逐字冻结，任何当前/后续 spawn 均不从新元数据合成；简报唯一普通入队，返回 briefDelivery.queueItemId，与 A.handoffReceipt 可核对，queued 不代表已读，未知不得自动重投。B history/CLI ID/name/绑定保留；关系合并与冲突零修改拒绝见 [完整字段表](handoff.md)。新建模式才合成本次简报+original |
-| `POST` | `/api/readonly` | `{"managerId": "...", "sessionId": "...", "readonlySession": true}` | 设置或清除已由 `managerId` 管理的 session 的持久只读状态；不能借此认领 session。只读目标拒绝其他 session 的任务/消息/通知，返回 `readonly_session` |
+| `POST` | `/api/readonly` | `{"managerId": "...", "sessionId": "...", "readonlySession": true}` | 设置或清除已由 `managerId` 管理的 Session 的 Block agent control（禁止 Agent 操作）；`readonlySession` 保留兼容。开启后所有 Agent（含 manager、自身及可达的其他 Agent、remote MCP）均不能修改/控制目标，返回 `readonly_session`。以可信 IPC 调用身份判定，不接受 `source=user` 等来源自报绕过。已授权用户可在 idle/running 在线开关、发消息及编辑队列，既有管理/鉴权、Pause、Illegal、lease 和 in-flight 门禁仍独立生效；不能借此认领 Session |
 | `POST` | `/api/notify` | `{"targetSessionId": "...", "text": "...", "source"?: "...", "sourceSessionId"?: "..."}` | 持久化 Agent 主动通知到目标 `queue_pending`；无活 worker 时自动唤醒/spawn。该路由供 MCP `agent_notify` 使用，权限隔离由 MCP 层执行，不是普通任务派发；调度器/后台 Job 终态通知另带结构化 `noticeKind=background_job_terminal`、`jobId`、`status`、`targetSessionId(s)` 和可选 `creatorSessionId`，并渲染为 `////by pan system` |
 | `POST` | `/api/notifications/send` | `{"sessionId":"...", "title":"...", "body":"...", "sourceSessionId":"..."}` | 发送 best-effort Pan 系统通知；MCP `notification_send` 使用，调用者身份和 managed 隔离由 MCP 层执行 |
 | `POST` | `/api/sessions/{id}/reminders` | `{"dueAt":"<absolute ISO-8601>", "title":"...", "body":"..."}` | 注册一次性持久提醒；MCP `reminder_register` 使用 |
@@ -148,7 +148,7 @@ CBC native TUI 与 Oneshot 不因此获得 stream 控制协议能力，不能盲
 | `GET` | `/api/sessions/{id}/worker/delayed-restart` | — | 返回当前 `delayedRestart` 或 `null`，旧 Worker 被移除后仍可读取失败/完成状态；Session 不存在返回 `error`。MCP `agent_restart_delayed_status(session_id)` 只读查证，返回相同状态并附 `ok`；两工具复用 self/managed 权限，不 claim、不改 model/settings。状态变化通过 `worker.delayed_restart` WS 事件发布；客户端按 revision 拒绝陈旧事件/响应。 |
 | `POST` | `/api/worker/{worker_id}/steer` | `{"text": "补充指令"}` | 将补充指令注入支持 native Steer 的 running Worker；CBC stream 等待 control_response admission（accepted 不代表已消费），Codex 等待实际 `turn/steer` RPC 回执，Claude 使用 streaming stdin/drain 交接边界。确认后记录 history；结果不明不能自动重发 |
 | `POST` | `/api/worker/{worker_id}/control` | `{"control": {"type": "terminal_input", "process_id": "...", "text": "..."}}` | 向运行中的 Codex 发送终端输入；`terminal_terminate` 可终止对应进程。也支持审批、用户输入、权限和 elicitation 控制 |
-| `PUT` | `/api/sessions/{id}/qq-report` | `{"target":"user:123@456", "enabled":true, "expectedEnabled":false}` | 独立 QQ 完成报告对象；支持 user/group、可选 @bot，返回 qqReportTargets/msgBridgeEnabled。readonly/CAS 拒绝，存盘后才成功；done 发本任务最后 assistant 正文，error 发与 TA→MA 相同的本次 result，一次发送无重试 |
+| `PUT` | `/api/sessions/{id}/qq-report` | `{"target":"user:123@456", "enabled":true, "expectedEnabled":false}` | 独立 QQ 完成报告对象；支持 user/group、可选 @bot，返回 qqReportTargets/msgBridgeEnabled。Agent control block/CAS 拒绝（用户仍可编辑），存盘后才成功；done 发本任务最后 assistant 正文，error 发与 TA→MA 相同的本次 result，一次发送无重试 |
 | `PUT` | `/api/sessions/{id}/msg-bridge` | `{"enabled":false, "expectedEnabled":true}` | 灭钟清空 QQ subscribe/report 与 system/browser；亮钟按 ui.notifications.completionBridge 多选默认开启（旧配置为 system-only）；QQ 默认联系人必须非空且点亮时校验可用性，失败不部分开启。任一 QQ subscribe/report 或 system/browser 开启时 summary.msgBridgeEnabled=true；WeChat/TA→MA 关系独立 |
 | `POST` | `/api/qq/subscribe` | `{"sessionId": "...", "target_type": "user"/"group", "target_id": "..."}` | Pan session 订阅某 QQ 会话 inbox 提醒（`@@@@by qq` 推送到 queue_pending）；等价 MCP 工具 `session_qq_subscribe`（pan server） |
 | `POST` | `/api/qq/unsubscribe` | 同上 | 退订（等价 `session_qq_unsubscribe`） |
@@ -190,7 +190,7 @@ Codex 的 live 增量游标仍由 adapter 的 `codex_prev_usage` 负责；本查
 | `POST` | `/api/sessions/order` | `{"sessionIds": ["ses_a", "ses_b", ...]}`（期望显示顺序；部分重排允许——未列出的 session 按原相对顺序排在列出的后面） | `{"ok": true, "order": [全量 session id 顺序]}`；广播 `session.orderUpdated`。**Dashboard 同层拖拽排序**即此端点 |
 | `GET` | `/api/sessions/{id}/queue` | — | `{"items": [...], "queueRevision": N}`——只含仍 `queued` 的项（`reserved`/`writing`/`sent_to_cli` 不在 pending 视图中） |
 | `POST` | `/api/sessions/{id}/queue` | `{"text": "...", "clientMessageId"?: "browser-uuid"}` | 用户消息**持久化入队**（`source`/`kind` 由服务端强制为 `user`/`task`）；返回 `{"ok": true, "item": {...queueItemId...}, "queueRevision": N, "duplicate": bool}` |
-| `POST` | `/api/sessions/{id}/queue/{item_id}/steer` | `{"expectedRevision": N}` | 服务端取原条目全文及来源，经真实 native Steer 交接后消费原条目一次；要求 running、adapter `supportsSteer`、非 readonly、无编辑 lease/条目锁，且 Pause everything 未开启。拒绝/冲突保留条目；回执不明保留并标记 `steerPending`，禁止自动重发。前端不得提交重造正文或来源 |
+| `POST` | `/api/sessions/{id}/queue/{item_id}/steer` | `{"expectedRevision": N}` | 服务端取原条目全文及来源，经真实 native Steer 交接后消费原条目一次；要求 running、adapter `supportsSteer`、无编辑 lease/条目锁（readonlySession 仅禁止 Agent 调用，不限制已授权用户），且 Pause everything 未开启。拒绝/冲突保留条目；回执不明保留并标记 `steerPending`，禁止自动重发。前端不得提交重造正文或来源 |
 | `PATCH` | `/api/sessions/{id}/queue/order` | `{"orderedIds": [...], "expectedQueueRevision"?: N}` | 重排全部来源（user/agent/report/qq/system）的 queued 项 |
 | `PATCH` | `/api/sessions/{id}/queue/{item_id}` | `{"text": "...", "expectedRevision"?: N}` | 编辑队列项：**仅 user 源 + queued** 可编辑；否则 `queue_item_readonly` / `queue_item_not_editable`；revision 冲突 `queue_revision_conflict` |
 | `DELETE` | `/api/sessions/{id}/queue/{item_id}` | — | 删除仍 queued 的项；已被 Worker claim（reserved/writing/sent）返回 `queue_item_not_deletable` |
@@ -236,7 +236,7 @@ Codex 的 live 增量游标仍由 adapter 的 `codex_prev_usage` 负责；本查
 
 前端复用确认 Modal 展示摘要。取消不发覆盖请求；用户明确确认后，原请求加 `force: true`、`panSessionId` 和此次 `confirmationToken`。覆盖以 native 顺序和内容为准，保留可证明匹配的 Pan 元数据；无法匹配的 Pan 消息及其 task/source/envelope/parts 信息可能丢失，弹窗明确提示。
 
-确认绑定 Session、当前 Pan 历史 revision/完整内容及 native 历史、usage 和可取得的 rollout 文件快照。过期返回 `reimport_stale`，须重新检查并再次确认；不可复用旧确认覆盖新消息。进程重启也会使 token 失效。`readonly_session`、并发变化、保存失败仍受原保护，force 只允许绕过来源匹配冲突；保存异常仍失败并回滚。MCP `session_import` 不会隐式强制覆盖。
+确认绑定 Session、当前 Pan 历史 revision/完整内容及 native 历史、usage 和可取得的 rollout 文件快照。过期返回 `reimport_stale`，须重新检查并再次确认；不可复用旧确认覆盖新消息。进程重启也会使 token 失效。Agent 的 `readonly_session` 限制、并发变化、保存失败仍受原保护，force 只允许绕过来源匹配冲突；保存异常仍失败并回滚。MCP `session_import` 不会隐式强制覆盖。
 
 ## 核心编排端点请求体（直调 / 排查用）
 
@@ -653,3 +653,16 @@ Reminder admission persists the queue row and invokes normal queue wake/auto-spa
 Illegal or bypasses Pause/locks/leases. A process-owned scheduler waits without polling
 when no pending cards remain; persisted last reminder and stable outbox IDs coalesce missed periods
 after restart. Neither reminder nor answer authorizes or invokes an interaction response or Trigger.
+Block agent control indirect-write contract: workspace deletion, membership
+replacement and root moves preflight the complete affected management subtree.
+Any protected target rejects an Agent operation before the first write. User
+operations retain existing permissions. Workspace/management mutations and the
+protection switch serialize through admission and saves, so a concurrent switch
+is ordered before preflight or after the admitted batch.
+
+BAC v1 is a direct Pan Session control boundary. User-authorized generic
+Action/Job commands and scheduler executions retain their existing Grant,
+lifecycle and recovery contracts; BAC does not add checks or initiator tracking
+to those executions. Ordinary native Session-message delivery retains its
+existing source validation, and authenticated human online operations remain
+available. A generic Job's notification target is not a direct Session control.

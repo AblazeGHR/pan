@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from packages.core.agent_control import blocked as agent_control_blocked, membership_change
+
 from packages.core import runtime_diagnostics as _runtime_diag
 from packages.core.markdown_links import MarkdownLinks
 
@@ -6692,6 +6694,25 @@ def _workspace_write_allowed(actor_id: str | None, session: sess.Session) -> boo
                            or session.id in actor.managed))
 
 
+def _workspace_control_error(affected):
+    for target in affected:
+        if agent_control_blocked(target):
+            return _source_access_error(target, None)
+    return None
+
+
+def _workspace_roots_control_error(root_ids, candidates=None):
+    """Root membership changes every descendant's effective workspace."""
+    candidates = candidates if candidates is not None else sess.list_all(load_history=False)
+    affected = set(root_ids)
+    while True:
+        expanded = affected | {s.id for s in candidates if s.managed_by in affected}
+        if expanded == affected:
+            break
+        affected = expanded
+    return _workspace_control_error(s for s in candidates if s.id in affected)
+
+
 @app.get("/api/workspaces")
 async def api_list_workspaces():
     """List durable workspaces in their independent display order."""
@@ -6782,6 +6803,7 @@ async def api_workspaces_order(data: dict):
 
 
 @app.delete("/api/workspaces/{workspace_id}")
+@membership_change
 async def api_delete_workspace(workspace_id: str):
     from packages.core.workspace_transfer import workspace_mutation
     with workspace_mutation(workspace_id):
@@ -6795,6 +6817,10 @@ async def _api_delete_workspace_admitted(workspace_id: str):
     candidates = (list(sess._cache.values())
                   if _GATE_WRITER is not None and not _GATE_FAILURE
                   else sess.list_all(load_history=False))
+    denied = _workspace_control_error([
+        s for s in candidates if workspace_id in sess.effective_workspace_ids(s)])
+    if denied:
+        return denied
     for session in candidates:
         # Only roots persist membership. Children follow automatically.
         if not session.managed_by and workspace_id in session.workspace_ids:
@@ -6805,6 +6831,7 @@ async def _api_delete_workspace_admitted(workspace_id: str):
     return {"ok": True, "workspaceId": workspace_id}
 
 
+@membership_change
 async def _set_workspace_membership(workspace_id: str, session_ids, actor_id=None):
     from packages.core.workspace_transfer import migration_read
     with migration_read():
@@ -6828,7 +6855,15 @@ async def _set_workspace_membership_admitted(workspace_id: str, session_ids, act
         if not _workspace_write_allowed(actor_id, session):
             return {"ok": False, "error": {"code": "forbidden", "message": "Workspace membership is restricted"}}
     wanted = set(session_ids)
-    for session in sess.list_all(load_history=False):
+    candidates = sess.list_all(load_history=False)
+    changed_roots = [s.id for s in candidates if not s.managed_by
+                     and _workspace_write_allowed(actor_id, s)
+                     and ((s.id in wanted and s.workspace_ids != [workspace_id])
+                          or (workspace_id in s.workspace_ids and s.id not in wanted))]
+    denied = _workspace_roots_control_error(changed_roots, candidates)
+    if denied:
+        return denied
+    for session in candidates:
         if not _workspace_write_allowed(actor_id, session):
             continue
         if session.managed_by:
@@ -6874,6 +6909,7 @@ async def api_get_workspace_sessions(workspace_id: str, summary: int = 0):
 
 
 @app.put("/api/sessions/{session_id}/workspaces")
+@membership_change
 async def api_set_session_workspaces(session_id: str, data: dict):
     from packages.core.workspace_transfer import migration_read
     with migration_read():
@@ -6897,6 +6933,10 @@ async def _set_session_workspaces_admitted(session_id: str, data: dict):
         return {"ok": False, "error": {"code": "forbidden", "message": "Workspace membership is restricted"}}
     if session.managed_by:
         return {"ok": False, "error": {"code": "managed_session", "message": "Detach a managed Session before changing its workspace"}}
+    if session.workspace_ids != workspace_ids:
+        denied = _workspace_roots_control_error([session_id])
+        if denied:
+            return denied
     session.workspace_ids = list(workspace_ids)
     await sess.save_async(session)
     await broadcast({"type": "session.workspaceUpdated", "sessionId": session_id,
@@ -9558,7 +9598,7 @@ async def api_session_queue_edit_lock(session_id: str, item_id: str, data: dict)
         return _queue_error("invalid_edit_token", "editToken is required")
     expected = data.get("expectedRevision")
     async with worker.queue_lock(session_id):
-        if s.readonly_session:
+        if agent_control_blocked(s):
             return _queue_error("readonly_session", "Readonly Session cannot be edited", s)
         target = next((it for it in s.queue_pending or []
                        if isinstance(it, dict) and _queue_item_id(it) == item_id), None)
@@ -9633,7 +9673,7 @@ async def api_session_queue_update(session_id: str, item_id: str, data: dict):
     if not isinstance(edit_token, str) or not edit_token:
         return _queue_error("invalid_edit_token", "editToken is required")
     async with worker.queue_lock(session_id):
-        if s.readonly_session:
+        if agent_control_blocked(s):
             return _queue_error("readonly_session", "Readonly Session cannot be edited", s)
         target = next((it for it in s.queue_pending or []
                        if isinstance(it, dict) and _queue_item_id(it) == item_id), None)
@@ -10292,6 +10332,7 @@ async def api_branch_session(session_id: str, data: dict):
 
 
 @app.post("/api/sessions/{session_id}/handoff")
+@membership_change
 async def api_session_handoff(session_id: str, data: dict):
     """A is the URL Session; targetSessionId selects EXISTING B, never a new ID.
 
@@ -10300,6 +10341,9 @@ async def api_session_handoff(session_id: str, data: dict):
     handoffPrompt is also one ordinary queued input. copySettings true and
     adapter changes are unsupported for existing B. See skill field table.
     """
+    denied = _workspace_roots_control_error([session_id, data.get('targetSessionId')])
+    if denied:
+        return denied
     if "targetSessionId" not in data:
         return await _api_session_handoff_new(session_id, data)
     target_id = data["targetSessionId"]
@@ -11086,8 +11130,12 @@ async def _retention_delete_session(session_id: str, expected: dict) -> dict:
 
 
 @app.delete("/api/sessions/{session_id}")
+@membership_change
 async def api_delete_session(session_id: str):
     """Delete a session and its worker if running."""
+    denied = _workspace_roots_control_error([session_id])
+    if denied:
+        return denied
     try:
         return await _delete_session_records(session_id)
     except SessionDeleteError as exc:
@@ -11095,6 +11143,7 @@ async def api_delete_session(session_id: str):
 
 
 @app.post("/api/sessions/batch-delete")
+@membership_change
 async def api_batch_delete_sessions(data: dict):
     """Delete sessions and workers, optionally expanding managed descendants.
 
@@ -11113,6 +11162,9 @@ async def api_batch_delete_sessions(data: dict):
     ordered_ids = list(dict.fromkeys(
         sess.expand_managed_descendants(cascade_ids) + list(session_ids)
     ))
+    denied = _workspace_roots_control_error(ordered_ids)
+    if denied:
+        return denied
     deleted_ids: list[str] = []
     for sid in ordered_ids:
         try:
@@ -12603,9 +12655,7 @@ def _request_source_metadata(data: dict, default: str = "agent"):
 
 
 def _source_access_error(target, source_session_id):
-    if (target is not None and source_session_id
-            and source_session_id != target.id and target.readonly_session
-            and target.managed_by == source_session_id):
+    if agent_control_blocked(target, agent_origin=bool(source_session_id)):
         return {"ok": False, "error": {"code": "readonly_session",
                 "message": worker.READONLY_SESSION_ERROR}}
     return None
@@ -12824,6 +12874,7 @@ async def api_assign(data: dict):
 
 
 @app.post("/api/report-subscribe")
+@membership_change
 async def api_report_subscribe(data: dict):
     from packages.core.workspace_transfer import session_mutation
     manager_id = (data.get("managerId") or "").strip()
@@ -12860,6 +12911,10 @@ async def _api_report_subscribe_admitted(data: dict):
     if (target.managed_by and target.managed_by != manager_id
             and sess.get(target.managed_by) is not None):
         return {"error": f"Session {session_id} is managed by {target.managed_by}, not {manager_id}"}
+    denied = (_workspace_roots_control_error([session_id])
+              or _workspace_control_error([manager]))
+    if denied:
+        return denied
     # 订阅即接管：建立 managed 关系（双向落盘，立项 4.2）。
     # claim 内部已自动 report_subscribe；此处 add 幂等，保留作防御性兜底。
     sess.claim(manager_id, session_id)
@@ -13230,7 +13285,7 @@ async def api_set_session_msg_bridge(session_id: str, data: dict):
     async with worker.queue_lock(session_id):
         if sess.get(session_id, load_history=False) is not target:
             return {"ok": False, "error": {"code": "session_not_found", "message": "Session changed or was removed"}}
-        if target.readonly_session:
+        if agent_control_blocked(target):
             return {"ok": False, "error": {"code": "readonly_session", "message": "Readonly Session cannot be edited"}}
         if _msg_bridge_enabled(target) != expected_enabled:
             return {"ok": False, "error": {"code": "state_changed", "message": "The msgBridge setting changed; refresh and retry"}}
@@ -13306,7 +13361,7 @@ async def api_qq_report(session_id: str, data: dict):
         s = sess.get(session_id, load_history=False)
         if s is None:
             return {"ok": False, "error": {"code": "session_not_found", "message": "Session not found"}}
-        if s.readonly_session:
+        if agent_control_blocked(s):
             return {"ok": False, "error": {"code": "readonly_session", "message": "Readonly Session cannot be edited"}}
         if (target in s.qq_report_targets) != expected:
             return {"ok": False, "error": {"code": "state_changed", "message": "Report setting changed; refresh and retry"}}
@@ -13551,6 +13606,7 @@ async def api_qq_channels():
 
 
 @app.post("/api/claim")
+@membership_change
 async def api_claim(data: dict):
     """建立 managed 关系（双向落盘，立项 4.2）。
 
@@ -13575,6 +13631,10 @@ async def api_claim(data: dict):
     # 不检查 manager.can_claim_unmanaged：pan_access 限制只由 MCP 层实施，
     # web/前端途径拥有最高权限（前端 manage 调整不受限）。
     # claim 已自动 report_subscribe（manager.report_subscriptions 加入 session_id）
+    denied = (_workspace_roots_control_error([session_id])
+              or _workspace_control_error([manager]))
+    if denied:
+        return denied
     err = sess.claim(manager_id, session_id)
     if err:
         return {"ok": False, "error": {
@@ -13592,6 +13652,7 @@ async def api_claim(data: dict):
 
 
 @app.post("/api/unclaim")
+@membership_change
 async def api_unclaim(data: dict):
     """解除 managed 关系（管理方主动解绑，不删除 session）。
 
@@ -13606,6 +13667,10 @@ async def api_unclaim(data: dict):
         return {"ok": False, "error": {
             "code": "missing_params",
             "message": "managerId and sessionId are required"}}
+    denied = (_workspace_roots_control_error([session_id])
+              or _workspace_control_error([sess.get(manager_id)] if sess.get(manager_id) else []))
+    if denied:
+        return denied
     err = sess.unclaim(manager_id, session_id)
     if err:
         return {"ok": False, "error": {
@@ -13623,11 +13688,12 @@ async def api_unclaim(data: dict):
 
 
 @app.post("/api/readonly")
+@membership_change
 async def api_readonly(data: dict):
-    """Set or clear a managed session's persistent readonly state.
+    """Set or clear Block agent control (legacy readonlySession field).
 
-    Only the target's current manager may change it; unlike claim this endpoint
-    never establishes a managed relationship or accepts a claim capability.
+    The existing managed relationship remains required. Authenticated users
+    may toggle online; a blocked Agent cannot clear this flag to regain control.
     """
     manager_id = (data.get("managerId") or "").strip()
     session_id = (data.get("sessionId") or "").strip()
@@ -13650,6 +13716,8 @@ async def api_readonly(data: dict):
         return {"ok": False, "error": {"code": "permission_denied",
                 "message": f"Session {manager_id} does not manage {session_id}"}}
     expected_readonly = data.get("expectedReadonlySession")
+    if agent_control_blocked(target):
+        return _source_access_error(target, None)
     if isinstance(expected_readonly, bool) and target.readonly_session != expected_readonly:
         return {"ok": False, "error": {"code": "state_changed",
                 "message": "The readonly setting changed; refresh and retry"}}
@@ -14073,7 +14141,7 @@ async def _import_session(provider, adapter: str, data: dict) -> dict:
         if data.get("force"):
             return {"ok": False, "errorCode": "reimport_stale", "error": "Reimport confirmation no longer identifies an existing Session; check again"}
         return await _import_session_locked(provider, adapter, data)
-    if existing.readonly_session:
+    if agent_control_blocked(existing):
         return {"ok": False, "errorCode": "readonly_session", "error": "Readonly Session cannot be reimported"}
     async with sess.usage_commit_lock(existing):
         try:
@@ -14155,7 +14223,7 @@ async def _import_session_locked(provider, adapter: str, data: dict) -> dict:
         # appends from a live Worker) remains the best available baseline.
         if not getattr(existing, "_history_loaded", True):
             existing = sess.get(existing.id) or existing
-        if existing.readonly_session:
+        if agent_control_blocked(existing):
             return {"ok": False, "errorCode": "readonly_session", "error": "Readonly Session cannot be reimported"}
         expected_history_revision = existing.history_revision
         native_history = history
@@ -14181,7 +14249,7 @@ async def _import_session_locked(provider, adapter: str, data: dict) -> dict:
         if valid_confirmation:
             native_digest = _reimport_digest([native_history, raw_usage_entries])
             def validate_reimport(after_save):
-                if existing.readonly_session:
+                if agent_control_blocked(existing):
                     raise sess.NativeReimportConflict("Session became readonly during native reimport")
                 if not after_save and _reimport_confirmation(existing, native_history, raw_usage_entries,
                                                              native_snapshot) != confirmation:

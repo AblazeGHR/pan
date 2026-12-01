@@ -1472,7 +1472,7 @@ class Session:
     workspace_ids: list[str] = field(default_factory=list)  # zero or one; empty means ungrouped
     managed: list[str] = field(default_factory=list)  # session ids this session manages
     managed_by: str | None = None  # session id of the session managing this one
-    readonly_session: bool = False  # manager blocks operations sent to this session
+    readonly_session: bool = False  # legacy key: blocks Agent control, not user or Worker activity
     queue_pending: list = field(default_factory=list)  # persisted message queue (for report consumption)
     # Pause durable agent completion/error/zombie reports while allowing other
     # queue sources to keep their normal delivery order.
@@ -3849,8 +3849,9 @@ def _handoff_existing(a, target_session_id, handoff_prompt, *, copy_settings,
         if a.handoff_receipt.get("intent") == intent:
             return a, b  # Query the original receipt; never enqueue again.
         return "Source A already handed off; inspect its handoff_receipt, do not resend an unknown result"
-    if a.readonly_session or b.readonly_session:
-        return "Readonly source/target cannot hand off"
+    from .agent_control import blocked as agent_control_blocked
+    if agent_control_blocked(a) or agent_control_blocked(b):
+        return "Block agent control prevents Agent handoff"
     # As in create mode, A may call handoff from its own running turn. Neither
     # its runtime, final report, queued inputs nor Pause/Illegal state is reset.
     # The terminal path reads the committed manager graph and reports to B.

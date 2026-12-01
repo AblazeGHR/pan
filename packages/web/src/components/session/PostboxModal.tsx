@@ -156,8 +156,7 @@ export function PostboxModal({ open, onClose, sessionId }: PostboxModalProps) {
 
   const subscriptions = useMemo(() => detailSession?.qqSubscriptions ?? [], [detailSession]);
   const reportTargets = useMemo(() => detailSession?.qqReportTargets ?? [], [detailSession]);
-  const readonly = detailSession?.readonlySession === true;
-  const canEdit = detailSession?.id === sessionIdValue && !readonly;
+  const canEdit = detailSession?.id === sessionIdValue;
   const isCurrent = (id: string, generation: number) => contextRef.current.open && contextRef.current.sessionId === id && contextRef.current.generation === generation;
 
   // A row is subscribed if the bot-scoped exact key exists, or the legacy

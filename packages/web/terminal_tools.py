@@ -115,6 +115,7 @@ class TerminalTools:
             strings = {key: _string(data, key) for key in ("cwd", "workspace_id", "session_id")}
             if caller.get("restrictToManaged") is True and strings["session_id"] is None:
                 raise ToolRejected("session-scope-required")
+            self._check_control_target(strings['session_id'])
             return project_view(self.service.create(rows=rows, cols=cols, **strings,
                 context=ServiceContext(created_by="mcp:" + caller_id[:28], trusted_local=True)))
         if operation == "list":
@@ -142,8 +143,10 @@ class TerminalTools:
             timeout = _integer(data, "timeout_ms", 1000, 5000)
             return project_snapshot(self.service.snapshot(terminal_id, timeout_ms=timeout))
         if operation == "close":
+            self._check_control_terminal(terminal_id)
             return project_view(self.service.close(terminal_id, reason="explicit-close"))
         if operation == "detach":
+            self._check_control_terminal(terminal_id)
             return project_detach(self.service.detach(terminal_id))
         if data.get("take_control") is not True:
             raise ToolRejected("explicit-control-required")
@@ -164,6 +167,7 @@ class TerminalTools:
         self.retry_releases()
         if len(self._retained) >= 128:
             raise ToolRejected("cleanup-busy")
+        self._check_control_terminal(terminal_id)
         token = self.service.attach(terminal_id, client_id="mcp:" + caller_id, role="control")
         self._retained[id(token)] = token
         try:
@@ -179,6 +183,16 @@ class TerminalTools:
                 pass  # the actual token remains in the bounded owner registry
             else:
                 self._retained.pop(id(token), None)
+
+    def _check_control_target(self, target):
+        from packages.core import session
+        s = session.get(target, load_history=False) if target else None
+        if s is not None and s.readonly_session:
+            raise ToolRejected("readonly_session")
+
+    def _check_control_terminal(self, terminal_id):
+        view = self.service.get(terminal_id)
+        self._check_control_target((view.get('scope') or {}).get('session_id'))
 
     def _view_allowed(self, caller: Mapping, view: Mapping) -> bool:
         if caller.get("restrictToManaged") is not True:

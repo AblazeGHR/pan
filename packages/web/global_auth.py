@@ -150,7 +150,9 @@ class GlobalAuthMiddleware:
                     set_cookie(response, connection, token, state['sessionDays'])
                     headers.append('set-cookie', response.headers['set-cookie'])
             await send(message)
-        await self.app(scope, receive, send_headers)
+        from packages.core.agent_control import actor
+        with actor('user' if state and state['authenticated'] else None):
+            await self.app(scope, receive, send_headers)
 
     async def _websocket(self, scope, receive, send, auth, token):
         """Bound revocation latency even for an idle or outbound-only socket."""
@@ -166,7 +168,9 @@ class GlobalAuthMiddleware:
                     closed = True
                 await send(message)
 
-        task = asyncio.create_task(self.app(scope, receive, checked_send))
+        from packages.core.agent_control import actor
+        with actor('user'):
+            task = asyncio.create_task(self.app(scope, receive, checked_send))
         try:
             while not task.done():
                 done, _ = await asyncio.wait({task}, timeout=1)

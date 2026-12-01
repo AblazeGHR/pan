@@ -1691,7 +1691,7 @@ export async function setSessionReadonly(
   });
   if (data.ok === false || data.error) {
     throw new Error(
-      typeof data.error === 'string' ? data.error : data.error?.message || 'Readonly update failed',
+      typeof data.error === 'string' ? data.error : data.error?.message || 'Block agent control update failed',
     );
   }
   return data;

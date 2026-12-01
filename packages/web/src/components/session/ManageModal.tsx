@@ -479,7 +479,7 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
   //   - managerDetail.reportSubscriptions includes us → manager's "Subscribed"
   //     toggle is on → offer Stop reports (claim auto-subscribes, so default on
   //     while the manager snapshot is still loading).
-  //   - our own readonlySession → manager's "Readonly" row toggle is on.
+  //   - our own readonlySession → "Block agent control" row toggle is on.
   const managerSubscribesToSelf =
     !!managedBy &&
     (managerDetail
@@ -584,9 +584,7 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
     }
   };
 
-  // Read-only: mirror the manager's Readonly row toggle for this session — set
-  // or clear this session's persistent readonly state (which blocks the
-  // manager's outbound operations to it). Only updates locally after success.
+  // Block all Agent control; user changes are confirmed by the server.
   const toggleManagedReadonly = async (enabled: boolean) => {
     if (!managerId || !managedBy || managedBusy) return;
     setManagedBusy(true);
@@ -596,10 +594,10 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
       useSessionStore.getState().updateSession(managerId, {
         readonlySession: enabled,
       });
-      showToast(enabled ? 'Readonly enabled' : 'Readonly disabled');
+      showToast(enabled ? 'Block agent control enabled' : 'Block agent control disabled');
       await loadSessions();
     } catch (e) {
-      showToast(e instanceof Error ? e.message : 'Readonly update failed', 'error');
+      showToast(e instanceof Error ? e.message : 'Block agent control update failed', 'error');
     } finally {
       setManagedBusy(false);
     }
@@ -791,10 +789,10 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
     try {
       await setSessionReadonly(managerId, targetId, enabled);
       useSessionStore.getState().updateSession(targetId, { readonlySession: enabled });
-      showToast(`${enabled ? 'Readonly enabled' : 'Readonly disabled'} for "${label}"`);
+      showToast(`${enabled ? 'Block agent control enabled' : 'Block agent control disabled'} for "${label}"`);
       await loadSessions();
     } catch (e) {
-      showToast(e instanceof Error ? e.message : 'Readonly update failed', 'error');
+      showToast(e instanceof Error ? e.message : 'Block agent control update failed', 'error');
     } finally {
       setBusyId(null);
     }
@@ -971,9 +969,7 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
                     <Bell size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" />
                     {managerSubscribesToSelf ? 'Stop reports' : 'Start reports'}
                   </button>
-                  {/* Read-only: mirrors the manager's Readonly row action for this
-                      session — block/allow the manager's messages, tasks, and
-                      notifications to this session. */}
+                  {/* Authenticated users can toggle Agent control online. */}
                   <button
                     type="button"
                     onClick={() => toggleManagedReadonly(!isManagedReadonly)}
@@ -981,8 +977,8 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
                     aria-pressed={isManagedReadonly}
                     title={
                       isManagedReadonly
-                        ? 'Click to allow messages, tasks, and notifications'
-                        : 'Click to block manager messages, tasks, and notifications'
+                        ? 'Click to allow Agent operations'
+                        : 'Click to prohibit all Agent operations (禁止 Agent 操作)'
                     }
                     className={`shrink-0 inline-flex items-center whitespace-nowrap gap-0.5 sm:gap-1 rounded border px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-medium transition-colors disabled:opacity-60 disabled:pointer-events-none ${
                       isManagedReadonly
@@ -995,7 +991,7 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
                     ) : (
                       <Unlock size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" />
                     )}
-                    Readonly
+                    Block agent control
                   </button>
                 </div>
               )}
@@ -1125,7 +1121,7 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
                       {isSubscribed ? <Check size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" /> : <Bell size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" />}
                       {isSubscribed ? 'Subscribed' : 'Subscribe'}
                     </button>
-                    {/* Readonly is available only for sessions this manager currently manages. */}
+                    {/* Preserve the existing managed-relationship requirement. */}
                     <button
                       type="button"
                       onClick={() => toggleReadonly(c.id, !isReadonly)}
@@ -1134,8 +1130,8 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
                       title={!isManaged
                         ? 'Manage this session first'
                         : isReadonly
-                          ? 'Click to allow messages, tasks, and notifications'
-                          : 'Click to block manager messages, tasks, and notifications'}
+                          ? 'Click to allow Agent operations'
+                          : 'Click to prohibit all Agent operations (禁止 Agent 操作)'}
                       className={`shrink-0 inline-flex items-center whitespace-nowrap gap-0.5 sm:gap-1 rounded border px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-medium transition-colors disabled:opacity-50 disabled:pointer-events-none ${
                         isReadonly
                           ? 'border-amber-500/50 bg-amber-500/10 text-amber-400'
@@ -1143,7 +1139,7 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
                       }`}
                     >
                       {isReadonly ? <Lock size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" /> : <Unlock size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" />}
-                      {isReadonly ? 'Readonly' : 'Readonly'}
+                      Block agent control
                     </button>
                     </div>
                   </div>

@@ -96,7 +96,6 @@ export function SendQueuePanel({ nativeMode = false, onNewRemindingCard, remindi
   remindingCardMode?: boolean;
 }) {
   const sessionId = useSessionStore((state) => state.currentSessionId);
-  const readonlySession = useSessionStore((state) => state.sessions.find((session) => session.id === state.currentSessionId)?.readonlySession === true);
   const panelOpen = useQueueStore((state) => state.panelOpen);
   // Native mode has no composer toggle; keep the durable queue accessible
   // without changing the user's saved Pan layout preference.
@@ -401,8 +400,7 @@ export function SendQueuePanel({ nativeMode = false, onNewRemindingCard, remindi
                   // Pause everything hold is display-only on this button: the row
                   // itself stays unlocked and the P glyph never implies a lock.
                   const pauseHold = !locked && queuePaused;
-                  const steerReason = readonlySession ? 'Session 为只读'
-                    : queuePaused ? 'Pause everything 阻止队列 Steer'
+                  const steerReason = queuePaused ? 'Pause everything 阻止队列 Steer'
                     : !queuePauseLoaded || queuePauseUpdating ? '正在确认服务端队列状态'
                     : edit ? '请先保存或取消队列编辑'
                     : item.meta?.steerPending ? item.meta.steerError || '正在等待 provider Steer 回执'
@@ -436,7 +434,7 @@ export function SendQueuePanel({ nativeMode = false, onNewRemindingCard, remindi
                             {supportsSteer && <button type="button" className={BUTTON + ' px-1.5 text-xs'} disabled={!!steerReason}
                               aria-label={`Steer queued message ${index + 1}`} title={steerReason || '通过 adapter 原生 Steer 交接原队列消息'}
                               onClick={() => void requestSteer(item)}>Steer</button>}
-                            {editable && <button className={BUTTON} disabled={!!edit || readonlySession} onClick={() => void requestEdit(item)} title="编辑"><Pencil size={12} /></button>}
+                            {editable && <button className={BUTTON} disabled={!!edit} onClick={() => void requestEdit(item)} title="编辑"><Pencil size={12} /></button>}
                             <button className={BUTTON} disabled={index === 0} onClick={() => move(item.id, -1)} title="上移"><ArrowUp size={12} /></button>
                             <button className={BUTTON} disabled={index === displayItems.length - 1} onClick={() => move(item.id, 1)} title="下移"><ArrowDown size={12} /></button>
                             <button className={BUTTON + ' text-danger hover:bg-danger/10'} onClick={() => void remove(item.id)} title="删除"><Trash2 size={12} /></button>
@@ -485,7 +483,7 @@ export function SendQueuePanel({ nativeMode = false, onNewRemindingCard, remindi
         <QueueMessagePreview
           key={preview.id}
           item={preview}
-          canEdit={!!sessionId && !edit && !readonlySession && preview.meta?.dispatchState === 'queued'}
+          canEdit={!!sessionId && !edit && preview.meta?.dispatchState === 'queued'}
           onEdit={(item) => {
             // 先关阅读窗再进入既有编辑流程；lease/确认失败时 toast 可观察，
             // 队列原文仍在服务端与面板行中，不会丢失。

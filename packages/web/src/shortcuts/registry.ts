@@ -119,10 +119,7 @@ function canEditSelectedQueueRow(): boolean {
   if (!hasQueueSelectedEditHandler()) return false;
   const store = useQueueStore.getState();
   if (store.edits[target.sessionId]) return false;
-  const session = useSessionStore.getState().sessions.find(
-    (candidate) => candidate.id === target.sessionId,
-  );
-  return session?.readonlySession !== true;
+  return true;
 }
 
 function canToggleSelectedQueueLock(): boolean {

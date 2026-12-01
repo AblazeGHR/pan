@@ -111,7 +111,8 @@ def test_old_confirmation_cannot_override_changes(tmp_path, monkeypatch, change)
     before = disk(s)
     status, result = asyncio.run(send(**args))
     assert status == 200 and result.get("ok") is False
-    assert result["errorCode"] == ("readonly_session" if change == "readonly" else "reimport_stale")
+    # The protection flag is part of the confirmation snapshot, even for users.
+    assert result["errorCode"] == "reimport_stale"
     assert s.history == old and disk(s) == before
     if change in {"append", "native", "native_nonbody"}:
         assert result["conflict"]["stale"] is True
@@ -125,10 +126,11 @@ def test_force_without_confirmation_is_not_a_bypass(tmp_path, monkeypatch):
     assert disk(s) == before
 
 
-def test_readonly_normal_check_is_also_rejected(tmp_path, monkeypatch):
+def test_block_agent_control_allows_user_reimport_with_fresh_confirmation(tmp_path, monkeypatch):
     s, _, _, _ = setup(tmp_path, monkeypatch)
     s.readonly_session = True
-    assert asyncio.run(send())[1]["errorCode"] == "readonly_session"
+    conflict = check(s)
+    assert asyncio.run(send(**force(s, conflict)))[1].get("reimported") is True
 
 
 def test_confirmed_write_failure_restores_memory_and_disk(tmp_path, monkeypatch):

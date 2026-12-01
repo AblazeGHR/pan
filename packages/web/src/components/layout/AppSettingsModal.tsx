@@ -1548,7 +1548,7 @@ export function AppSettingsModal({ open, onClose }: AppSettingsModalProps) {
                   onChange={setShowCodexTerminalInput}
                 />
                 <CodexNativePassthrough
-                  sessionId={currentSession?.adapter === 'codex' && !currentSession.readonlySession ? currentSession.id : null}
+                  sessionId={currentSession?.adapter === 'codex' ? currentSession.id : null}
                 />
                 <div className="px-3 py-2">
                   <div className="text-xs text-text-primary">Model whitelist</div>

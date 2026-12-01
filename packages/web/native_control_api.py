@@ -20,7 +20,8 @@ def _target(request, session_id, *, require_enabled=True):
     s = session.get(session_id, load_history=False)
     if s is None:
         return None, fail(404, "session-not-found")
-    if (s.readonly_session or not adapter_supports_native_control(s.adapter)
+    from packages.core.agent_control import blocked
+    if (blocked(s) or not adapter_supports_native_control(s.adapter)
             or (require_enabled and s.adapter_config.get("native_control") is not True)):
         return None, fail(409, "native-control-unavailable")
     return s, None

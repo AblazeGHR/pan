@@ -1,10 +1,12 @@
 """Managed-session readonly invariants."""
 
 import asyncio
+import pytest
 
 from packages.core import session as sess
 from packages.core import worker
 from packages.web import server
+from packages.core.agent_control import actor, blocked, worker_task
 
 
 def _pair():
@@ -60,3 +62,66 @@ def test_all_durable_delivery_paths_are_blocked_before_enqueue():
         child.id, "notice", source="agent", source_session_id=manager.id))
     assert notify["error"]["message"] == message
     assert child.queue_pending == before
+
+
+@pytest.mark.parametrize('source', ['user', 'agent', 'automation', 'meta-agent', 'report'])
+@pytest.mark.parametrize('caller', ['manager', 'other', 'child', None])
+def test_trusted_agent_cannot_spoof_message_source(source, caller):
+    _, child = _pair()
+    sess._cache['other'] = sess.Session(id='other', name='other')
+    child.readonly_session = True
+    with actor('agent'):
+        assert worker._validate_source_metadata(child, source, caller)[2] == worker.READONLY_SESSION_ERROR
+    with actor('user'):
+        # A user may annotate a source without making it their authority.
+        assert worker._validate_source_metadata(child, source, None)[2] is None
+
+
+def test_storage_projection_is_actor_independent_and_toggle_is_user_operation():
+    manager, child = _pair()
+    child.readonly_session = True
+    for who in ['user', 'agent', None]:
+        with actor(who):
+            assert child.to_dict()['readonly_session'] is True
+            assert server._session_summary(child)['readonlySession'] is True
+    with actor('agent'):
+        result = asyncio.run(server.api_readonly({'managerId': manager.id, 'sessionId': child.id, 'readonlySession': False}))
+        assert result['error']['code'] == 'readonly_session'
+    assert child.readonly_session is True
+    with actor('user'):
+        result = asyncio.run(server.api_readonly({'managerId': manager.id, 'sessionId': child.id,
+                            'readonlySession': False, 'expectedReadonlySession': True}))
+        assert result['ok'] and not result['readonlySession']
+
+
+def test_worker_activity_does_not_inherit_tool_identity():
+    _, child = _pair()
+    child.readonly_session = True
+    async def run():
+        async def probe():
+            return blocked(child)
+        with actor('agent'):
+            assert blocked(child)
+            task = worker_task(probe())
+        assert await task is False
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('method,path,body', [
+    ('POST', '/api/spawn', {'sessionId': 'child'}),
+    ('PATCH', '/api/sessions/child', {'name': 'changed'}),
+    ('DELETE', '/api/sessions/child', {}),
+    ('POST', '/api/sessions/child/handoff', {}),
+    ('POST', '/api/send', {'sessionId': 'child', 'source': 'user'}),
+    ('POST', '/api/terminal-tools/create', {'session_id': 'child'}),
+    ('POST', '/api/sessions/batch-delete', {'sessionIds': ['child']}),
+    ('POST', '/api/adapters/codex/sessions/import', {'session_id': 'owned-thread'}),
+])
+def test_existing_transport_mutations_resolve_readonly_targets(method, path, body):
+    from packages.web.machine_ipc import control_blocked
+    child = _pair()[1]
+    child.readonly_session = True
+    child.adapter = 'codex'
+    child.cli_session_id = 'owned-thread'
+    assert control_blocked(method, path, body, sess.get)
+    assert not control_blocked('GET', '/api/sessions/child', {}, sess.get)
