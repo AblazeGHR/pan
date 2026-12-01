@@ -3,14 +3,51 @@ import { ChevronDown, ChevronRight, ListFilter } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUIStore } from '@/stores/uiStore';
-import { SPECIAL_FILTERS, collectAdapterOptions } from '@/utils/sessionFilters';
+import {
+  SPECIAL_FILTERS,
+  collectAdapterOptions,
+  type SpecialFilterGroupId,
+  type SpecialFilterId,
+  type SpecialFilterOption,
+} from '@/utils/sessionFilters';
+import { WorkerDot } from '@/components/worker/WorkerDot';
 
 /** Menu width (Tailwind w-64). Also the clamp basis for narrow viewports. */
 const MENU_WIDTH = 256;
 const VIEWPORT_MARGIN = 8;
 const MIN_MENU_HEIGHT = 160;
 
-type FilterGroupId = 'adapter' | 'state';
+type FilterGroupId = 'adapter' | SpecialFilterGroupId;
+
+/** Second-level groups of the pre-existing special filters, in display order. */
+const SPECIAL_FILTER_GROUPS: { id: SpecialFilterGroupId; title: string }[] = [
+  { id: 'identity', title: 'Identity' },
+  { id: 'state', title: 'State' },
+  { id: 'queue', title: 'Queuing & unread' },
+];
+
+/** Options per group; labels/descriptions stay owned by SPECIAL_FILTERS. */
+const SPECIAL_FILTER_OPTIONS: Record<SpecialFilterGroupId, SpecialFilterOption[]> = {
+  identity: SPECIAL_FILTERS.filter((option) => option.group === 'identity'),
+  state: SPECIAL_FILTERS.filter((option) => option.group === 'state'),
+  queue: SPECIAL_FILTERS.filter((option) => option.group === 'queue'),
+};
+
+/**
+ * Dot spec per State option, handed to the SAME WorkerDot the Session card
+ * renders, so size, shape and colour cannot drift from the card:
+ * running=accent, idle=success, held=warning, offline=tertiary,
+ * illegal=danger (the card's illegalOffline projection).
+ */
+const STATE_DOT_PROPS: Partial<
+  Record<SpecialFilterId, { status?: string; illegalOffline?: boolean }>
+> = {
+  running: { status: 'running' },
+  idle: { status: 'idle' },
+  held: { status: 'held' },
+  offline: { status: 'offline' },
+  illegal: { illegalOffline: true },
+};
 
 interface MenuPosition {
   left: number;
@@ -20,13 +57,15 @@ interface MenuPosition {
 
 /**
  * Session filter menu: a viewport-constrained, internally scrollable popover
- * with two collapsible second-level groups.
+ * with four collapsible second-level groups.
  *
  * - Adapter: one checkbox per adapter name present on the live session list
  *   (derived from real data — never a hardcoded registry). Selections inside
  *   the group are OR-ed.
- * - State: the pre-existing special filters, with their AND semantics kept
- *   exactly as before.
+ * - Identity / State / Queuing & unread: the pre-existing special filters,
+ *   regrouped for display only, with their AND semantics and persisted ids
+ *   kept exactly as before. State renders the five worker states with the
+ *   same WorkerDot the Session card uses, right next to each label.
  * - Across groups: AND (handled by utils/sessionFilters).
  *
  * Interaction guarantees:
@@ -57,11 +96,13 @@ export function SessionFilterMenu() {
   })));
 
   const [open, setOpen] = useState(false);
-  // State starts expanded so the pre-existing filters stay one click away
-  // (the historical flat list); Adapter starts collapsed and expands on click.
+  // Adapter starts collapsed (dynamic option list); the pre-existing filters
+  // stay one click away, exactly like the historical flat State list.
   const [expandedGroups, setExpandedGroups] = useState<Record<FilterGroupId, boolean>>({
     adapter: false,
+    identity: true,
     state: true,
+    queue: true,
   });
   const [position, setPosition] = useState<MenuPosition | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -229,58 +270,19 @@ export function SessionFilterMenu() {
                 )}
               </div>
 
-              {/* ── State group (existing special filters, AND semantics) ── */}
-              <div
-                role="group"
-                aria-labelledby="session-filter-group-state"
-                className="border-t border-border-muted"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  id="session-filter-group-state"
-                  aria-expanded={expandedGroups.state}
-                  aria-controls="session-filter-state-items"
-                  data-testid="session-filter-group-state"
-                  onClick={() => toggleGroup('state')}
-                  className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left hover:bg-bg-hover/40"
-                >
-                  {expandedGroups.state ? (
-                    <ChevronDown size={12} className="shrink-0 text-text-tertiary" />
-                  ) : (
-                    <ChevronRight size={12} className="shrink-0 text-text-tertiary" />
-                  )}
-                  <span className="text-xs font-medium text-text-primary">State</span>
-                  {specialFilters.size > 0 && (
-                    <span className="ml-auto text-[10px] leading-none text-text-tertiary">
-                      {specialFilters.size}
-                    </span>
-                  )}
-                </button>
-                {expandedGroups.state && (
-                  <div id="session-filter-state-items">
-                    {SPECIAL_FILTERS.map((f) => (
-                      <label
-                        key={f.id}
-                        role="menuitemcheckbox"
-                        aria-checked={specialFilters.has(f.id)}
-                        className="flex items-start gap-2 px-3 py-1.5 cursor-pointer hover:bg-bg-hover/40 select-none"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={specialFilters.has(f.id)}
-                          onChange={() => toggleSpecialFilter(f.id)}
-                          className="mt-0.5 accent-accent shrink-0"
-                        />
-                        <span className="min-w-0">
-                          <span className="block text-xs text-text-primary">{f.label}</span>
-                          <span className="block text-[10px] text-text-tertiary leading-tight">{f.description}</span>
-                        </span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
+              {/* ── Identity / State / Queuing & unread (existing special
+                     filters, regrouped for display only; AND semantics) ── */}
+              {SPECIAL_FILTER_GROUPS.map((group) => (
+                <SpecialFilterGroup
+                  key={group.id}
+                  group={group}
+                  options={SPECIAL_FILTER_OPTIONS[group.id]}
+                  selected={specialFilters}
+                  expanded={expandedGroups[group.id]}
+                  onToggleGroup={() => toggleGroup(group.id)}
+                  onToggleOption={toggleSpecialFilter}
+                />
+              ))}
             </div>
             {activeCount > 0 && (
               <button
@@ -292,6 +294,99 @@ export function SessionFilterMenu() {
             )}
           </div>
         </>
+      )}
+    </div>
+  );
+}
+
+interface SpecialFilterGroupProps {
+  group: { id: SpecialFilterGroupId; title: string };
+  options: SpecialFilterOption[];
+  selected: Set<SpecialFilterId>;
+  expanded: boolean;
+  onToggleGroup: () => void;
+  onToggleOption: (id: SpecialFilterId) => void;
+}
+
+/**
+ * One collapsible group of pre-existing special filters. Selection lives in
+ * the UI store, so collapsing never clears a checkmark. State options also
+ * render the Session card's WorkerDot next to the label; every other group
+ * has no worker-state dot.
+ */
+function SpecialFilterGroup({
+  group,
+  options,
+  selected,
+  expanded,
+  onToggleGroup,
+  onToggleOption,
+}: SpecialFilterGroupProps) {
+  const selectedCount = options.reduce(
+    (count, option) => count + (selected.has(option.id) ? 1 : 0),
+    0,
+  );
+  return (
+    <div
+      role="group"
+      aria-labelledby={`session-filter-group-${group.id}`}
+      className="border-t border-border-muted"
+    >
+      <button
+        type="button"
+        role="menuitem"
+        id={`session-filter-group-${group.id}`}
+        aria-expanded={expanded}
+        aria-controls={`session-filter-${group.id}-items`}
+        data-testid={`session-filter-group-${group.id}`}
+        onClick={onToggleGroup}
+        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left hover:bg-bg-hover/40"
+      >
+        {expanded ? (
+          <ChevronDown size={12} className="shrink-0 text-text-tertiary" />
+        ) : (
+          <ChevronRight size={12} className="shrink-0 text-text-tertiary" />
+        )}
+        <span className="text-xs font-medium text-text-primary">{group.title}</span>
+        {selectedCount > 0 && (
+          <span className="ml-auto text-[10px] leading-none text-text-tertiary">
+            {selectedCount}
+          </span>
+        )}
+      </button>
+      {expanded && (
+        <div id={`session-filter-${group.id}-items`}>
+          {options.map((option) => {
+            const dot = option.group === 'state' ? STATE_DOT_PROPS[option.id] : undefined;
+            return (
+              <label
+                key={option.id}
+                role="menuitemcheckbox"
+                aria-checked={selected.has(option.id)}
+                className="flex items-start gap-2 px-3 py-1.5 cursor-pointer hover:bg-bg-hover/40 select-none"
+              >
+                <input
+                  type="checkbox"
+                  checked={selected.has(option.id)}
+                  onChange={() => onToggleOption(option.id)}
+                  className="mt-0.5 accent-accent shrink-0"
+                />
+                {dot && (
+                  <span
+                    data-testid={`session-filter-dot-${option.id}`}
+                    className="flex h-4 shrink-0 items-center"
+                  >
+                    <WorkerDot {...dot} />
+                  </span>
+                )}
+                <span className="min-w-0">
+                  <span className="block text-xs text-text-primary">{option.label}</span>
+                  <span className="block text-[10px] text-text-tertiary leading-tight">{option.description}</span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
       )}
     </div>
   );
