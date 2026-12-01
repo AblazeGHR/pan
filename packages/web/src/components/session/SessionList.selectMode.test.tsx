@@ -46,6 +46,76 @@ describe('SessionList select-mode interactions', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+  });
+
+  function mousePress(el: Element, type = 'mouse', button = 0) {
+    const event = new MouseEvent('pointerdown', { bubbles: true, button, clientX: 100, clientY: 20 });
+    Object.defineProperty(event, 'pointerType', { value: type });
+    fireEvent(el, event);
+  }
+
+  it('normal-mode mouse hold enters Select and its release does not open', () => {
+    vi.useFakeTimers();
+    useSessionStore.setState({ sessions: [mk('a', 'Alpha')] });
+    const onSessionClick = vi.fn();
+    const { container } = render(<SessionList onSessionClick={onSessionClick} />);
+    const row = rows(container)[0]!;
+    expect(row.classList.contains('select-none')).toBe(true);
+    mousePress(row.querySelector('[data-testid="session-preview-line"]')!);
+    act(() => vi.advanceTimersByTime(499));
+    expect(useSessionStore.getState().multiSelectMode).toBe(false);
+    act(() => vi.advanceTimersByTime(1));
+    expect(useSessionStore.getState().multiSelectMode).toBe(true);
+    expect([...useSessionStore.getState().selectedIds]).toEqual(['a']);
+    fireEvent.pointerUp(window);
+    fireEvent.click(row);
+    expect(onSessionClick).not.toHaveBeenCalled();
+    expect(useSessionStore.getState().currentSessionId).toBeNull();
+  });
+
+  it('short press, early movement, cancellation, controls and touch do not enter Select', () => {
+    vi.useFakeTimers();
+    useSessionStore.setState({ sessions: [mk('a', 'Alpha', { adapter: 'codex' })] });
+    const { container } = render(<SessionList />);
+    const row = rows(container)[0]!;
+    mousePress(row);
+    fireEvent.pointerUp(window);
+    act(() => vi.advanceTimersByTime(600));
+    expect(useSessionStore.getState().multiSelectMode).toBe(false);
+    mousePress(row);
+    fireEvent(window, new MouseEvent('pointermove', { clientX: 120, clientY: 20 }));
+    act(() => vi.advanceTimersByTime(600));
+    expect(useSessionStore.getState().multiSelectMode).toBe(false);
+    mousePress(row);
+    fireEvent.pointerCancel(window);
+    act(() => vi.advanceTimersByTime(600));
+    expect(useSessionStore.getState().multiSelectMode).toBe(false);
+    for (const target of row.querySelectorAll('button, [role="img"], [data-testid="drag-handle"]')) {
+      mousePress(target);
+      act(() => vi.advanceTimersByTime(600));
+      fireEvent.pointerUp(window);
+      expect(useSessionStore.getState().multiSelectMode).toBe(false);
+    }
+    for (const type of ['touch', 'pen']) {
+      mousePress(row, type);
+      act(() => vi.advanceTimersByTime(600));
+      fireEvent.pointerUp(window);
+      expect(useSessionStore.getState().multiSelectMode).toBe(false);
+    }
+    mousePress(row, 'mouse', 2);
+    act(() => vi.advanceTimersByTime(600));
+    expect(useSessionStore.getState().multiSelectMode).toBe(false);
+  });
+
+  it('unmount cancels a pending normal-mode hold', () => {
+    vi.useFakeTimers();
+    useSessionStore.setState({ sessions: [mk('a', 'Alpha')] });
+    const { container, unmount } = render(<SessionList />);
+    mousePress(rows(container)[0]!);
+    unmount();
+    act(() => vi.advanceTimersByTime(600));
+    expect(useSessionStore.getState().multiSelectMode).toBe(false);
   });
 
   it('select mode keeps the expand/collapse chevron clickable (manager tree)', () => {
@@ -96,14 +166,14 @@ describe('SessionList select-mode interactions', () => {
     expect(useSessionStore.getState().selectedIds.has('a')).toBe(false);
   });
 
-  it('clicking anywhere on the card body toggles selection and never opens the session', () => {
+  it('card body ensures selection and opens, while a repeat click keeps it selected', () => {
     useSessionStore.setState({ sessions: [mk('a', 'Alpha'), mk('b', 'Beta')] });
 
-    const { container } = render(<SessionList />);
+    const onSessionClick = vi.fn();
+    const { container } = render(<SessionList onSessionClick={onSessionClick} />);
     enterSelectMode();
 
-    // Pre-select Beta via its checkbox so we can prove Alpha's body click is
-    // an independent toggle.
+    // Preserve the independently selected Beta when opening Alpha.
     const checkboxes = container.querySelectorAll('input[type="checkbox"]');
     fireEvent.click(checkboxes[1]!);
     expect(useSessionStore.getState().selectedIds.has('b')).toBe(true);
@@ -111,12 +181,18 @@ describe('SessionList select-mode interactions', () => {
     fireEvent.click(rows(container)[0]!);
     expect(useSessionStore.getState().selectedIds.has('a')).toBe(true);
     expect(useSessionStore.getState().selectedIds.has('b')).toBe(true);
-    expect(useSessionStore.getState().currentSessionId).toBeNull();
+    expect(useSessionStore.getState().currentSessionId).toBe('a');
+    expect(onSessionClick).toHaveBeenLastCalledWith('a');
 
-    // A second click on the same card deselects it.
+    // Reopening must not cancel selection; the checkbox owns deselection.
     fireEvent.click(rows(container)[0]!);
+    expect(useSessionStore.getState().selectedIds.has('a')).toBe(true);
+    expect(useSessionStore.getState().currentSessionId).toBe('a');
+    expect(onSessionClick).toHaveBeenCalledTimes(2);
+    fireEvent.click(checkboxes[0]!);
     expect(useSessionStore.getState().selectedIds.has('a')).toBe(false);
-    expect(useSessionStore.getState().currentSessionId).toBeNull();
+    expect(useSessionStore.getState().currentSessionId).toBe('a');
+    expect(onSessionClick).toHaveBeenCalledTimes(2);
   });
 
   it('clicking the dedicated drag gutter never selects or opens the session', () => {

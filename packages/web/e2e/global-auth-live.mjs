@@ -17,6 +17,41 @@ if (phase === 'http401') {
 let page = context.pages()[0] || await context.newPage();
 page.on('pageerror', error => errors.push(error.message));
 const checks = {};
+// Deliberately bounded metadata only: no URLs, IDs, headers or bodies.
+const timeline = [];
+let sequence = 0;
+const record = (kind, fields = {}) => {
+  if (timeline.length < 1024) timeline.push({ sequence: ++sequence, kind, ...fields });
+};
+const observe = page => {
+  const requests = new WeakMap();
+  const category = url => {
+    const pathname = new URL(url).pathname;
+    return ['/api/automation/login', '/api/automation/logout', '/api/automation/session'].includes(pathname)
+      ? pathname.split('/').at(-1) : pathname.startsWith('/api/') ? 'protected-api' : null;
+  };
+  page.on('request', request => {
+    const endpoint = category(request.url());
+    if (!endpoint) return;
+    const order = ++sequence;
+    requests.set(request, order);
+    record('request', { request: order, endpoint, method: request.method() });
+  });
+  page.on('response', response => {
+    const order = requests.get(response.request());
+    if (order !== undefined) record('response', { request: order, status: response.status() });
+  });
+  page.on('requestfailed', request => {
+    const order = requests.get(request);
+    if (order !== undefined) record('request-failed', { request: order });
+  });
+  page.on('websocket', socket => {
+    record('socket-created');
+    socket.on('close', () => record('socket-closed'));
+  });
+};
+record('phase', { phase });
+observe(page);
 try {
   await page.goto(base + '/react');
   if (phase === 'login') {
@@ -54,6 +89,8 @@ try {
     await context.close();
     context = await launch();
     page = context.pages()[0] || await context.newPage();
+    observe(page);
+    record('browser-reopened');
     await page.goto(base + '/react/');
     await expect(page.getByRole('heading', { name: '登录 Pan', exact: true })).toHaveCount(0);
     expect((await page.request.get(base + '/api/sessions')).status()).toBe(200);
@@ -94,6 +131,9 @@ try {
     checks.logout = true;
   }
   expect(errors).toEqual([]);
+} catch (error) {
+  console.error(JSON.stringify({ phase, diagnosticTimeline: timeline }));
+  throw error;
 } finally {
   if (!page.isClosed()) {
     await page.screenshot({ path: path.join(out, `last-${phase}.png`) });
@@ -104,5 +144,5 @@ try {
       }))), null, 2));
   }
   await context.close();
-  await fs.writeFile(path.join(out, `browser-${phase}.json`), JSON.stringify({ phase, checks, errors }, null, 2));
+  await fs.writeFile(path.join(out, `browser-${phase}.json`), JSON.stringify({ phase, checks, errors, diagnosticTimeline: timeline }, null, 2));
 }

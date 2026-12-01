@@ -461,17 +461,18 @@ describe('select-mode hide/show sessions', () => {
       useSessionStore.setState({ multiSelectMode: true, selectedIds: new Set() });
     });
 
-    // Clicking the eye must not select the card.
+    // The eye hides Alpha without selecting or opening it.
     fireEvent.click(container.querySelector('button[title="Hide session"]')!);
     expect(useSessionStore.getState().selectedIds.size).toBe(0);
+    expect(useSessionStore.getState().currentSessionId).toBeNull();
+    expect([...useUIStore.getState().hiddenSessionIds]).toEqual(['a']);
 
-    // Clicking the card row toggles its selection (select mode semantics) and
-    // must not open the session or change the hidden set.
+    // The card body selects and opens Alpha, preserving the eye's hidden state.
     const rows = container.querySelectorAll('.flex.items-center.gap-2.px-3.py-2');
     fireEvent.click(rows[0] as HTMLElement);
-    expect(useSessionStore.getState().currentSessionId).toBeNull();
+    expect(useSessionStore.getState().currentSessionId).toBe('a');
     expect(useSessionStore.getState().selectedIds.has('a')).toBe(true);
-    expect(useUIStore.getState().hiddenSessionIds.size).toBe(1);
+    expect([...useUIStore.getState().hiddenSessionIds]).toEqual(['a']);
   });
 
   it('select mode still applies special filters on top of showing hidden ones', () => {

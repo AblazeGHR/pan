@@ -42,7 +42,7 @@ function openMenu() {
   return screen.getByTestId('session-filter-menu');
 }
 
-function groupHeader(menu: HTMLElement, group: 'adapter' | 'state') {
+function groupHeader(menu: HTMLElement, group: 'adapter' | 'identity' | 'state' | 'queue') {
   return within(menu).getByTestId(`session-filter-group-${group}`);
 }
 
@@ -54,12 +54,18 @@ function adapterCheckbox(menu: HTMLElement, adapter: string) {
   return item.querySelector('input[type="checkbox"]') as HTMLInputElement;
 }
 
-function stateCheckbox(menu: HTMLElement, label: string) {
+function specialCheckbox(menu: HTMLElement, label: string) {
   const item = within(menu)
     .getAllByRole('menuitemcheckbox')
     .find((node) => node.textContent?.includes(label));
-  if (!item) throw new Error(`state checkbox ${label} not found`);
+  if (!item) throw new Error(`special checkbox ${label} not found`);
   return item.querySelector('input[type="checkbox"]') as HTMLInputElement;
+}
+
+function groupOptionLabels(menu: HTMLElement, group: 'identity' | 'state' | 'queue') {
+  return [
+    ...menu.querySelectorAll(`#session-filter-${group}-items [role="menuitemcheckbox"]`),
+  ].map((node) => node.textContent ?? '');
 }
 
 function visibleSessionNames(container: HTMLElement): string[] {
@@ -85,17 +91,23 @@ describe('SessionFilterMenu structure and a11y', () => {
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
-  it('renders two collapsible second-level groups; State starts expanded, Adapter collapsed', () => {
+  it('renders four collapsible second-level groups; special filters start expanded, Adapter collapsed', () => {
     render(<SessionFilterMenu />);
     const menu = openMenu();
     const adapter = groupHeader(menu, 'adapter');
+    const identity = groupHeader(menu, 'identity');
     const state = groupHeader(menu, 'state');
+    const queue = groupHeader(menu, 'queue');
     expect(adapter.getAttribute('aria-expanded')).toBe('false');
+    expect(identity.getAttribute('aria-expanded')).toBe('true');
     expect(state.getAttribute('aria-expanded')).toBe('true');
+    expect(queue.getAttribute('aria-expanded')).toBe('true');
     expect(adapter.textContent).toContain('Adapter');
+    expect(identity.textContent).toContain('Identity');
     expect(state.textContent).toContain('State');
-    // The pre-existing State filters stay immediately available; no adapter
-    // item shows until the Adapter group is expanded.
+    expect(queue.textContent).toContain('Queuing & unread');
+    // The pre-existing filters stay immediately available; no adapter item
+    // shows until the Adapter group is expanded.
     expect(within(menu).getAllByRole('menuitemcheckbox')).toHaveLength(9);
     expect(within(menu).queryByText('cbc')).toBeNull();
   });
@@ -130,23 +142,58 @@ describe('SessionFilterMenu structure and a11y', () => {
     expect(menu.querySelector('#session-filter-adapter-items [role="menuitemcheckbox"]')).toBeNull();
   });
 
-  it('moves the existing State filters under the State group with their labels', () => {
+  it('splits the existing special filters into Identity, State and Queuing & unread', () => {
     render(<SessionFilterMenu />);
     const menu = openMenu();
-    const labels = within(menu)
-      .getAllByRole('menuitemcheckbox')
-      .map((node) => node.textContent ?? '');
-    expect(labels).toEqual([
+    expect(groupOptionLabels(menu, 'identity')).toEqual([
       'Has subagentSession manages at least one other session',
       'Is MetaAgentSession mounts the pan MCP server',
+    ]);
+    expect(groupOptionLabels(menu, 'state')).toEqual([
       'Running stateActual Worker runtime status is running',
       'Idle stateActual Worker runtime status is idle',
       'Held stateActual Worker runtime status is held',
       'Offline stateNo active Worker on the session',
       'Illegal stateLegal state is running, but actual Worker status is not',
+    ]);
+    expect(groupOptionLabels(menu, 'queue')).toEqual([
       'Has unreadUnread done count is greater than zero',
       'Has queued messagesPending queue count is greater than zero',
     ]);
+  });
+
+  it('State options reuse the Session card WorkerDot with the card colours', () => {
+    render(<SessionFilterMenu />);
+    const menu = openMenu();
+    const expected = {
+      running: 'bg-accent',
+      idle: 'bg-success',
+      held: 'bg-warning',
+      offline: 'bg-text-tertiary',
+      illegal: 'bg-danger',
+    } as const;
+    for (const [id, color] of Object.entries(expected)) {
+      const dot = menu.querySelector(`[data-testid="session-filter-dot-${id}"] span`);
+      expect(dot, `missing dot for ${id}`).toBeTruthy();
+      expect(dot!.className).toContain('inline-block w-2 h-2 rounded-full');
+      expect(dot!.className).toContain(color);
+    }
+    // Identity / queuing options have no worker state, so no status dot.
+    for (const id of ['subagent', 'metaagent', 'unread', 'queue']) {
+      expect(menu.querySelector(`[data-testid="session-filter-dot-${id}"]`)).toBeNull();
+    }
+  });
+
+  it('per-group count badges only count their own group selections', () => {
+    render(<SessionFilterMenu />);
+    const menu = openMenu();
+    fireEvent.click(specialCheckbox(menu, 'Has subagent'));
+    fireEvent.click(specialCheckbox(menu, 'Running state'));
+    fireEvent.click(specialCheckbox(menu, 'Has unread'));
+    expect(groupHeader(menu, 'identity').textContent).toBe('Identity1');
+    expect(groupHeader(menu, 'state').textContent).toBe('State1');
+    expect(groupHeader(menu, 'queue').textContent).toBe('Queuing & unread1');
+    expect(screen.getByTestId('session-filter-count').textContent).toBe('3');
   });
 });
 
@@ -181,12 +228,32 @@ describe('SessionFilterMenu interaction contract', () => {
     expect(adapterCheckbox(menu, 'cbc').checked).toBe(false);
   });
 
+  it('collapsing Identity / Queuing groups never clears their checkmarks', () => {
+    render(<SessionFilterMenu />);
+    const menu = openMenu();
+    fireEvent.click(specialCheckbox(menu, 'Has subagent'));
+    fireEvent.click(specialCheckbox(menu, 'Has queued messages'));
+
+    fireEvent.click(groupHeader(menu, 'identity'));
+    fireEvent.click(groupHeader(menu, 'queue'));
+    expect(groupHeader(menu, 'identity').getAttribute('aria-expanded')).toBe('false');
+    expect(groupHeader(menu, 'queue').getAttribute('aria-expanded')).toBe('false');
+    expect([...useUIStore.getState().specialFilters]).toEqual(['subagent', 'queue']);
+
+    fireEvent.click(groupHeader(menu, 'identity'));
+    fireEvent.click(groupHeader(menu, 'queue'));
+    expect(specialCheckbox(menu, 'Has subagent').checked).toBe(true);
+    expect(specialCheckbox(menu, 'Has queued messages').checked).toBe(true);
+    expect(specialCheckbox(menu, 'Is MetaAgent').checked).toBe(false);
+    expect(specialCheckbox(menu, 'Has unread').checked).toBe(false);
+  });
+
   it('keeps both groups independent with a combined count', () => {
     render(<SessionFilterMenu />);
     const menu = openMenu();
     fireEvent.click(groupHeader(menu, 'adapter'));
     fireEvent.click(adapterCheckbox(menu, 'codex'));
-    fireEvent.click(stateCheckbox(menu, 'Running state'));
+    fireEvent.click(specialCheckbox(menu, 'Running state'));
     expect(screen.getByTestId('session-filter-count').textContent).toBe('2');
     expect([...useUIStore.getState().specialFilters]).toEqual(['running']);
   });
@@ -198,7 +265,7 @@ describe('SessionFilterMenu interaction contract', () => {
 
     fireEvent.click(groupHeader(menu, 'adapter'));
     fireEvent.click(adapterCheckbox(menu, 'codex'));
-    fireEvent.click(stateCheckbox(menu, 'Running state'));
+    fireEvent.click(specialCheckbox(menu, 'Running state'));
 
     fireEvent.click(within(menu).getByRole('button', { name: 'Clear filters' }));
     expect(useUIStore.getState().adapterFilters.size).toBe(0);
@@ -270,7 +337,7 @@ describe('SessionFilterMenu interaction contract', () => {
     const menu = openMenu();
     fireEvent.click(groupHeader(menu, 'adapter'));
     fireEvent.click(adapterCheckbox(menu, 'codex'));
-    fireEvent.click(stateCheckbox(menu, 'Running state'));
+    fireEvent.click(specialCheckbox(menu, 'Running state'));
     fireEvent.click(groupHeader(menu, 'adapter'));
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(localStorage.getItem('pan:collapsedGroups')).toBe(JSON.stringify(['session-1']));
@@ -320,7 +387,7 @@ describe('SessionFilterMenu drives the real session list', () => {
     const menu = openMenu();
     fireEvent.click(groupHeader(menu, 'adapter'));
     fireEvent.click(adapterCheckbox(menu, 'cbc'));
-    fireEvent.click(stateCheckbox(menu, 'Running state'));
+    fireEvent.click(specialCheckbox(menu, 'Running state'));
     // Only the RUNNING cbc session survives the cross-group AND.
     expect(visibleSessionNames(container)).toEqual(['cbc-2']);
   });
@@ -330,7 +397,7 @@ describe('SessionFilterMenu drives the real session list', () => {
     const menu = openMenu();
     fireEvent.click(groupHeader(menu, 'adapter'));
     fireEvent.click(adapterCheckbox(menu, 'kimi'));
-    fireEvent.click(stateCheckbox(menu, 'Running state'));
+    fireEvent.click(specialCheckbox(menu, 'Running state'));
     expect(screen.getByText('No matching sessions')).toBeTruthy();
     expect(visibleSessionNames(container)).toEqual([]);
 
@@ -351,7 +418,7 @@ describe('SessionFilterMenu drives the real session list', () => {
     const menu = openMenu();
 
     // Idle display: only the two idle sessions survive; running / no status drop out.
-    fireEvent.click(stateCheckbox(menu, 'Idle state'));
+    fireEvent.click(specialCheckbox(menu, 'Idle state'));
     expect(visibleSessionNames(container)).toEqual(['idle-cbc', 'idle-codex']);
 
     // Combined: AND with the adapter group → only the idle cbc session.
@@ -365,7 +432,7 @@ describe('SessionFilterMenu drives the real session list', () => {
 
     // State change: re-check Idle, then flip two worker statuses — the now-idle
     // session enters the list and the now-running one leaves it.
-    fireEvent.click(stateCheckbox(menu, 'Idle state'));
+    fireEvent.click(specialCheckbox(menu, 'Idle state'));
     act(() => {
       useSessionStore.setState({
         sessions: [
@@ -393,17 +460,17 @@ describe('SessionFilterMenu drives the real session list', () => {
     const menu = openMenu();
 
     // Held: strict match on the actual worker status — nothing else survives.
-    fireEvent.click(stateCheckbox(menu, 'Held state'));
+    fireEvent.click(specialCheckbox(menu, 'Held state'));
     expect(visibleSessionNames(container)).toEqual(['held-1']);
 
     // Offline: the absent-worker projection (status+id both null) and the
     // explicit offline status match; an unknown status is NOT offline.
-    fireEvent.click(stateCheckbox(menu, 'Held state'));
-    fireEvent.click(stateCheckbox(menu, 'Offline state'));
+    fireEvent.click(specialCheckbox(menu, 'Held state'));
+    fireEvent.click(specialCheckbox(menu, 'Offline state'));
     expect(visibleSessionNames(container)).toEqual(['gone-1', 'offline-1']);
 
     // Combined: held + offline are mutually exclusive under AND.
-    fireEvent.click(stateCheckbox(menu, 'Held state'));
+    fireEvent.click(specialCheckbox(menu, 'Held state'));
     expect(screen.getByText('No matching sessions')).toBeTruthy();
     expect(visibleSessionNames(container)).toEqual([]);
 
@@ -413,7 +480,7 @@ describe('SessionFilterMenu drives the real session list', () => {
 
     // Live state change: the held worker is released to idle and the idle one
     // loses its worker — the offline filter follows immediately.
-    fireEvent.click(stateCheckbox(menu, 'Offline state'));
+    fireEvent.click(specialCheckbox(menu, 'Offline state'));
     act(() => {
       useSessionStore.setState({
         sessions: [
@@ -426,6 +493,46 @@ describe('SessionFilterMenu drives the real session list', () => {
       });
     });
     expect(visibleSessionNames(container)).toEqual(['idle-1', 'gone-1', 'offline-1']);
+  });
+
+  it('Identity and Queuing filters keep their original predicates and AND across groups', () => {
+    useSessionStore.setState({
+      sessions: [
+        mk('parent', 'Alpha parent', { adapter: 'cbc', managed: ['child'] }),
+        mk('child', 'Bravo child', { adapter: 'cbc', managedBy: 'parent' }),
+        mk('unread', 'Charlie unread', { adapter: 'codex', unreadDoneCount: 2 }),
+        mk('queued', 'Delta queued', { adapter: 'codex', queuePendingCount: 1 }),
+      ],
+    });
+    const { container } = renderMenuAndList();
+    const menu = openMenu();
+
+    // Identity: only the manager survives; its managed child does not match.
+    fireEvent.click(specialCheckbox(menu, 'Has subagent'));
+    expect(visibleSessionNames(container)).toEqual(['parent']);
+    expect([...useUIStore.getState().specialFilters]).toEqual(['subagent']);
+
+    // Queuing & unread: the same ids and predicates as before the regrouping.
+    fireEvent.click(specialCheckbox(menu, 'Has subagent'));
+    fireEvent.click(specialCheckbox(menu, 'Has unread'));
+    expect(visibleSessionNames(container)).toEqual(['unread']);
+    expect([...useUIStore.getState().specialFilters]).toEqual(['unread']);
+
+    fireEvent.click(specialCheckbox(menu, 'Has unread'));
+    fireEvent.click(specialCheckbox(menu, 'Has queued messages'));
+    expect(visibleSessionNames(container)).toEqual(['queued']);
+
+    // Cross-group AND: Queuing & unread + Adapter (both groups' own semantics).
+    fireEvent.click(groupHeader(menu, 'adapter'));
+    fireEvent.click(adapterCheckbox(menu, 'codex'));
+    expect(visibleSessionNames(container)).toEqual(['queued']);
+    expect([...useUIStore.getState().specialFilters]).toEqual(['queue']);
+    expect([...useUIStore.getState().adapterFilters]).toEqual(['codex']);
+
+    fireEvent.click(within(menu).getByRole('button', { name: 'Clear filters' }));
+    expect(visibleSessionNames(container)).toEqual(['parent', 'child', 'unread', 'queued']);
+    expect(useUIStore.getState().specialFilters.size).toBe(0);
+    expect(useUIStore.getState().adapterFilters.size).toBe(0);
   });
 
   it('select-mode select-all scope follows the adapter filter', () => {
