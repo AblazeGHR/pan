@@ -1,6 +1,7 @@
 /* global document, localStorage, URL, process, console */
 // Isolated production HTTP/Chromium acceptance for select-mode multi-select:
-//   - card-body click toggles selection (never opens the Session),
+//   - card-body click ensures selection and opens the Session,
+//   - normal-mode mouse holds enter Select without opening or selecting text,
 //   - the dedicated drag gutter never selects,
 //   - press-and-move sweeps every crossed Session into the selection,
 //   - dragging a selected Session drags the whole selection through the
@@ -21,7 +22,7 @@ import path from 'node:path';
 import { chromium } from '@playwright/test';
 
 const DIST = path.resolve(process.env.PAN_SELECT_DRAG_DIST || 'dist');
-const OUT = path.join(os.tmpdir(), 'pan-session-multiselect-drag');
+const OUT = path.resolve(process.env.PAN_SELECT_DRAG_OUT || path.join(os.tmpdir(), 'pan-session-multiselect-drag'));
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -42,6 +43,8 @@ const fixture = () => ({
     {
       id: 'a',
       name: 'Alpha',
+      adapter: 'codex',
+      lastMessage: 'Alpha preview text for mouse hold selection checks',
       updatedAt: '2026-01-06T00:00:00.000Z',
       managedBy: 'm',
       panAccess: { restrictToManaged: true },
@@ -60,6 +63,7 @@ const fixture = () => ({
     { id: 'm', name: 'Manager', updatedAt: '2026-01-01T00:00:00.000Z', panAccess: {}, mcpServers: [] },
   ],
   failPatchFor: null,
+  pinRevision: 0,
 });
 
 let state = fixture();
@@ -107,6 +111,10 @@ async function installApiStubs(page, viewportName) {
       route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
     report.requests.push({ viewport: viewportName, method, path: url.pathname, body });
 
+    if (url.pathname === '/api/automation/session') return reply({ authenticated: true, expiresAt: null, sessionDays: 0 });
+    if (/^\/api\/sessions\/[^/]+\/draft$/.test(url.pathname)) return reply({ revision: 0, draft: null, updatedAt: null });
+    if (/^\/api\/sessions\/[^/]+\/queue$/.test(url.pathname)) return reply({ items: [] });
+    if (/^\/api\/sessions\/[^/]+\/bookmarks$/.test(url.pathname)) return reply({ revision: 0, bookmarks: {} });
     if (url.pathname === '/api/sessions' && method === 'GET') return reply({ sessions: state.sessions });
     if (url.pathname === '/api/mcp/servers') {
       return reply({ loaded: true, servers: [{ name: 'pan' }, { name: 'qq' }] });
@@ -129,6 +137,13 @@ async function installApiStubs(page, viewportName) {
         .map((id) => byId.get(id))
         .filter(Boolean);
       return reply({ ok: true, order: state.sessions.map((session) => session.id) });
+    }
+    const pin = url.pathname.match(/^\/api\/sessions\/([^/]+)\/pin$/);
+    if (pin && method === 'POST') {
+      const session = findSession(pin[1]);
+      session.pinned = body.pinned;
+      state.pinRevision += 1;
+      return reply({ ok: true, pinRevision: state.pinRevision, sessionIds: state.sessions.filter((item) => item.pinned).map((item) => item.id) });
     }
     const detail = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
     if (detail && method === 'GET') {
@@ -174,6 +189,20 @@ function selectionCount(page) {
 function requestsOf(method, pathname) {
   return report.requests.filter((entry) => entry.method === method && entry.path === pathname);
 }
+async function activeId(page) {
+  return page.locator('[data-session-card-id].border-l-accent').getAttribute('data-session-card-id');
+}
+async function hold(page, locator, ms = 650) {
+  const box = await locator.boundingBox();
+  assert.ok(box);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(ms);
+  return box;
+}
+async function noTextSelection(page) {
+  assert.equal(await page.evaluate(() => window.getSelection()?.toString()), '');
+}
 async function enterSelectMode(page, id = 'a') {
   await card(page, id).hover();
   await card(page, id).locator('[data-testid="session-actions-menu"]').click();
@@ -210,6 +239,7 @@ try {
       hasTouch: viewport.width < 768,
     });
     const page = await context.newPage();
+    page.setDefaultTimeout(10000);
     const pageErrors = [];
     page.on('pageerror', (error) => pageErrors.push(error.message));
     await installApiStubs(page, viewport.name);
@@ -231,21 +261,102 @@ try {
     }
 
     const result = {};
+    report.viewports[viewport.name] = result;
+
+    // Normal short click opens. Card text is nonselectable before the hold fires.
+    await card(page, 'b').click();
+    assert.equal(await activeId(page), 'b');
+    const title = card(page, 'a').getByText('Alpha', { exact: true });
+    let box = await hold(page, title, 150);
+    await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2);
+    await noTextSelection(page);
+    await page.mouse.move(box.x + box.width + 30, box.y + box.height / 2);
+    await page.mouse.up();
+    assert.equal(await page.locator('.sidebar-selection-bar').count(), 0);
+
+    // Each functional zone holds its existing behavior and never enters Select.
+    for (const [kind, locator] of [
+      ['gutter', gutter(page, 'a')],
+      ['settings', card(page, 'a').getByTestId('session-actions-menu')],
+      ['pin', card(page, 'a').locator('[data-quick-action="pin"]')],
+      ['adapter', card(page, 'a').getByTestId('session-adapter-badge')],
+    ]) {
+      await card(page, 'b').click();
+      await hold(page, locator);
+      assert.equal(await page.locator('.sidebar-selection-bar').count(), 0);
+      await page.mouse.up();
+      assert.equal(await activeId(page), kind === 'gutter' ? 'a' : 'b');
+      if (kind === 'settings') {
+        await page.getByRole('button', { name: 'Select', exact: true }).waitFor();
+        await page.keyboard.press('Escape');
+        // The existing menu closes on outside click.
+        await page.mouse.click(25, 20);
+      }
+      if (kind === 'pin') {
+        await page.waitForFunction(() => document.querySelector('[data-session-card-id="a"] [data-quick-action="pin"]')?.getAttribute('aria-pressed') === 'true');
+        await locator.click();
+        await page.waitForFunction(() => document.querySelector('[data-session-card-id="a"] [data-quick-action="pin"]')?.getAttribute('aria-pressed') === 'false');
+      }
+    }
+
+    // Title and preview: real mouse hold enters Select, then moving sweeps;
+    // release must not open Alpha. Reset between the two entry surfaces.
+    for (const surface of ['title', 'preview']) {
+      await card(page, 'b').click();
+      const source = surface === 'title' ? title : card(page, 'a').getByTestId('session-preview-line');
+      box = await hold(page, source);
+      assert.match(await selectionCount(page), /^1 selected/);
+      await page.mouse.move(box.x + Math.min(box.width - 1, 60), box.y + box.height / 2, { steps: 8 });
+      await noTextSelection(page);
+      await page.mouse.up();
+      assert.equal(await activeId(page), 'b', 'hold release must not open Alpha');
+      assert.equal(await card(page, 'a').locator('input').isChecked(), true);
+      await page.screenshot({ path: path.join(OUT, `hold-${surface}-${viewport.name}.png`) });
+      await page.locator('.sidebar-selection-bar').getByRole('button', { name: /Cancel|Exit|Close/i }).click();
+    }
+    result.normalHold = { title: true, preview: true, noTextSelection: true, functionalZonesExcluded: true };
+
+    if (viewport.width < 768) {
+      const touch = await context.newCDPSession(page);
+      const preview = await card(page, 'a').getByTestId('session-preview-line').boundingBox();
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: preview.x + 35, y: preview.y + preview.height / 2 }] });
+      await page.waitForTimeout(650);
+      assert.equal(await page.locator('.sidebar-selection-bar').count(), 0, 'touch hold keeps its native semantics');
+      await noTextSelection(page);
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await touch.detach();
+      result.touchHoldExcluded = true;
+    }
 
     // 1) Enter select mode from the per-card menu (Alpha is selected).
+    await card(page, 'a').click();
+    assert.equal(await activeId(page), 'a');
     await enterSelectMode(page, 'a');
     assert.match(await selectionCount(page), /^1 selected/);
 
-    // 2) Clicking any card body toggles selection and never opens the session.
-    const urlBeforeCardClick = page.url();
+    // 2) Card body opens and ensures selection, including a repeat click.
     await card(page, 'b').click();
     assert.match(await selectionCount(page), /^2 selected/);
     assert.equal(await card(page, 'b').locator('input[type="checkbox"]').isChecked(), true);
-    assert.equal(page.url(), urlBeforeCardClick, 'card-body click must not open the Session');
+    assert.equal(await activeId(page), 'b');
+    await card(page, 'b').click();
+    assert.equal(await card(page, 'b').locator('input').isChecked(), true);
+    await card(page, 'a').locator('input').uncheck();
+    assert.equal(await activeId(page), 'b');
+    await card(page, 'a').locator('input').check();
+    assert.equal(await activeId(page), 'b');
+    // Native keyboard checkbox activation remains independent of navigation.
+    await card(page, 'a').locator('input').focus();
+    await page.keyboard.press('Space');
+    assert.equal(await card(page, 'a').locator('input').isChecked(), false);
+    assert.equal(await activeId(page), 'b');
+    await page.keyboard.press('Space');
+    result.bodyAndCheckbox = true;
 
     // 3) The drag gutter stays a pure drag zone (no selection change on click).
     await gutter(page, 'd').click();
     assert.match(await selectionCount(page), /^2 selected/);
+    assert.equal(await activeId(page), 'b');
 
     // 4) Sweep: press on Delta and move across Parent/Child; all are added and
     //    the gesture itself never starts a sort drag.
@@ -253,8 +364,11 @@ try {
     const child = await card(page, 'c').boundingBox();
     await page.mouse.move(d.x + d.width * 0.5, d.y + d.height / 2);
     await page.mouse.down();
+    await page.waitForTimeout(650);
     await page.mouse.move(d.x + d.width * 0.5, child.y + child.height / 2, { steps: 12 });
     await page.mouse.up();
+    await noTextSelection(page);
+    assert.equal(await activeId(page), 'b');
     assert.match(await selectionCount(page), /^5 selected/);
     assert.equal(await page.locator('[data-drag-ghost]').count(), 0, 'sweep must not start a drag');
     assert.equal(requestsOf('POST', '/api/sessions/order').length, 0, 'sweep must not reorder');

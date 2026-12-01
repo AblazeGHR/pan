@@ -269,7 +269,7 @@ export const SessionItem = memo(function SessionItem({
     <div
       data-session-card-id={session.id}
       onClick={handleClick}
-      className={`relative flex items-center gap-2 px-3 py-2 cursor-pointer border-b border-border-default border-l-[3px] transition-colors ${
+      className={`relative flex items-center gap-2 px-3 py-2 cursor-pointer select-none border-b border-border-default border-l-[3px] transition-colors ${
         isActive
           ? 'bg-bg-tertiary border-l-accent'
           : 'bg-bg-secondary hover:bg-bg-tertiary/60 border-l-text-tertiary/50'
