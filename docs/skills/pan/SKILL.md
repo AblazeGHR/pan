@@ -44,7 +44,7 @@ Pan 是 Supervisor/Worker 架构的 CLI Agent 编排器。本入口只维护各�
 
 角色文档中的共用操作均引用本入口，避免复制工具参数与回执语义。以后调整 MA 的需求澄清、派发、等待、验收行为，直接修改 `references/ma.md`；调整 TA 的执行和交付行为，修改 `references/ta.md`。
 
-Dashboard 队列的入队回执只证明持久化，不证明已交给 Worker；聊天正文由服务端交接事件或确认 history 生成。队列 Steer 使用原 `queueItemId` 与 `expectedRevision`，由服务端读取全文和来源，遵守 Pause everything、readonly、锁及编辑 lease；仅支持 native Steer 的 adapter 提供按钮。回执不明的条目保持 `steerPending`，不得自动重发。接口与 provider 回执边界见 [HTTP API](references/http-api.md)。
+Dashboard 队列的入队回执只证明持久化，不证明已交给 Worker；聊天正文由服务端交接事件或确认 history 生成。队列 Steer 使用原 `queueItemId` 与 `expectedRevision`，由服务端读取全文和来源，遵守 Pause everything、Agent control block、锁及编辑 lease（readonlySession 不限制已授权用户）；仅支持 native Steer 的 adapter 提供按钮。回执不明的条目保持 `steerPending`，不得自动重发。接口与 provider 回执边界见 [HTTP API](references/http-api.md)。
 
 > **术语分层（MA / TA / Session / Worker，全文统一）**：
 > - **角色（职责）**：**meta-agent（MA）** 负责编排元任务——任务拆解、派发、监督、验收、合并；**task-agent（TA）** 执行具体开发、测试、调查或文档任务。MA/TA 是职责角色，不是进程类型或程序形态。
@@ -432,7 +432,7 @@ MA 的验收记录见 [MA 行为准则](references/ma.md#验收与收尾)，TA �
 | `session_delete` | `session_id` | 删除会话并 kill worker |
 | `session_batch_delete` | `session_ids` | 批量删除多个会话（逐个过 managed 隔离检查，等价 HTTP `POST /api/sessions/batch-delete`） |
 | `session_handoff` | `session_id`（来源A）, `handoff_prompt`(**必填**), `target_session_id?`（已有B）, `copy_settings?`, `override_original_prompt?`(=false), `original_prompt?`, `adapter?`, `model?`, `permission_mode?` | **替身交接**（§2.7）：先确认新建/已有。省略 target 才新建（copy 默认true）；已有 B 默认保留设置/CLI上下文/实际system_prompt，copy=true/adapter覆写拒绝。original 元数据按 A/本次值覆盖，永不改已有 B 有效系统提示词；简报普通入队，返回原 queueItemId，未知不重投。[逐字段来源与限制](references/handoff.md) |
-| `session_readonly` | `session_id`, `enabled?`(默认 true) | 为**当前 manager 已管理**的 session 设置或清除持久只读状态；不会自动 claim。只读目标拒绝其他 session 发来的任务/消息/通知，返回 `readonly_session`；需 `PAN_AGENT_SESSION_ID` |
+| `session_readonly` | `session_id`, `enabled?`(默认 true) | 为**当前 manager 已管理**的 Session 设置 Block agent control（禁止 Agent 操作，兼容字段 readonlySession）；不会自动 claim。开启后所有 Agent 的修改/控制被拒绝，包括 Agent 自行关闭该开关；已授权用户可在线开关并继续发消息、编辑队列。调用身份来自可信 IPC，source=user 不能绕过；需 `PAN_AGENT_SESSION_ID` |
 | `session_claim` | `session_id` | 当前 agent（`PAN_AGENT_SESSION_ID`）认领会话，建立 managed 关系（立项 4.2）。**claim 自动 report_subscribe**（订阅即接管，开启完成报告推送；后端实现）。走 `POST /api/claim`（带 `_check_access(claim=True)` 隔离检查）；目标已被他人管理则拒绝。需 `PAN_AGENT_SESSION_ID` |
 | `session_claim_many` | `session_ids` | 批量认领：逐个处理，返回 `{"ok": true, "claimed": [...], "failed": [{"sessionId", "error"}]}`，单个失败不影响其余 |
 | `session_unclaim` | `session_id` | 当前 agent 解除对会话的**整个 managed 关系**（**自动连带退订报告，session 变无主**，后端实现）。走 `POST /api/unclaim`（带 `_check_access` 隔离检查，受限 caller 只能解绑自己管理的）；仅当前 manager 可解绑。⚠️ 只想停止完成报告推送、保留管理 → 用 `report_unsubscribe`（§5 四操作对比）。需 `PAN_AGENT_SESSION_ID` |

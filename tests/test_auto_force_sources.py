@@ -311,8 +311,8 @@ def test_capable_running_steers_even_when_queue_has_earlier_items(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("state", ["paused", "readonly", "illegal"])
-def test_pause_readonly_illegal_block_all_auto_force(monkeypatch, state):
+@pytest.mark.parametrize("state", ["paused", "illegal"])
+def test_pause_illegal_block_all_auto_force(monkeypatch, state):
     async def run():
         s = make_session()
         ma = make_manager()
@@ -321,8 +321,6 @@ def test_pause_readonly_illegal_block_all_auto_force(monkeypatch, state):
         configure(monkeypatch, ma=True, system=True)
         if state == "paused":
             s.queue_paused = True
-        elif state == "readonly":
-            s.readonly_session = True
         else:
             identity = {"token": "failed", "generation": 1, "serviceId": "previous", "workerId": "old"}
             record = worker._offline.admit(s, identity, kind="foreground")
@@ -331,21 +329,25 @@ def test_pause_readonly_illegal_block_all_auto_force(monkeypatch, state):
                                    remember=lambda row: worker._remember_queue_item(s, row))
         restart = AsyncMock(side_effect=AssertionError("gate must block restart"))
         monkeypatch.setattr(worker, "restart_or_start_worker", restart)
-        if state == "readonly":
-            # System notices carry no managed source Session, so the read-only
-            # write gate is not what is under test here: the automatic router
-            # itself must refuse to Steer/restart a read-only Session.
-            await worker.enqueue_notice(
-                s.id, "readonly job", source="automation",
-                event_id="job-ro:terminal",
-                notice_kind="background_job_terminal", job_id="job-ro",
-                notice_status="done")
-        else:
-            await queue_ma_message(s, ma)
+        await queue_ma_message(s, ma)
         await worker.wait_auto_force(s.id)
         assert stdin.write.call_count == 0
         restart.assert_not_called()
         assert len(s.queue_pending) == 1
+    asyncio.run(run())
+
+
+def test_block_agent_control_does_not_stop_internal_system_auto_force(monkeypatch):
+    async def run():
+        s = make_session()
+        s.readonly_session = True
+        _, stdin = live(s)
+        configure(monkeypatch, system=True)
+        await worker.enqueue_notice(s.id, "owned system Job", source="automation",
+            event_id="owned-job:terminal", notice_kind="background_job_terminal",
+            job_id="owned-job", notice_status="done")
+        await worker.wait_auto_force(s.id)
+        assert stdin.write.call_count == 1
     asyncio.run(run())
 
 

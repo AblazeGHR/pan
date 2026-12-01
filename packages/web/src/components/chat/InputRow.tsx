@@ -2070,7 +2070,7 @@ export function InputRow() {
             <div className="flex shrink-0 items-center gap-1">
               <button type="button" aria-label="取消队列编辑" title="取消" disabled={queueEdit.saving || queueEdit.releasing}
                 onClick={handleQueueEditCancel} className="h-9 w-9 rounded border border-border-default disabled:opacity-50 md:h-8 md:w-8">X</button>
-              <button type="button" aria-label="保存队列编辑" title={queueEditAttachmentsPending ? '等待附件上传/注册完成' : '确认保存'} disabled={queueEdit.acquiring || queueEdit.saving || queueEdit.releasing || !!queueEdit.error || queueEditAttachmentsPending || currentSession?.readonlySession}
+              <button type="button" aria-label="保存队列编辑" title={queueEditAttachmentsPending ? '等待附件上传/注册完成' : '确认保存'} disabled={queueEdit.acquiring || queueEdit.saving || queueEdit.releasing || !!queueEdit.error || queueEditAttachmentsPending}
                 onClick={saveQueueEdit} className="h-9 w-9 rounded bg-accent text-white disabled:opacity-50 md:h-8 md:w-8">√</button>
             </div>
           </div>
@@ -2162,7 +2162,7 @@ export function InputRow() {
                 initialValue={queueEdit.composerValue}
                 attachments={queueEditAttachments}
                 sessionId={currentSessionId || undefined}
-                disabled={queueEdit.saving || queueEdit.releasing || currentSession?.readonlySession}
+                disabled={queueEdit.saving || queueEdit.releasing}
                 onChange={handleQueueComposerChange}
                 onAttachmentDrop={handleQueueEditAttachmentDrop}
                 onNativeFiles={addQueueEditClientFiles}

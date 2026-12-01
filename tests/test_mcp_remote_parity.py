@@ -502,6 +502,31 @@ def test_remote_authorized_reads_reach_owned_core(remote_gateway, owned_remote_c
         'cross_scope_denied': True}), encoding='utf-8')
 
 
+def test_remote_block_agent_control_uses_transport_not_source(remote_gateway, owned_remote_core):
+    runtime, sid, bearer, address = owned_remote_core
+    url, token = remote_gateway
+    from packages.plugins.ipc import request
+    with httpx.Client(base_url=runtime.base_url, trust_env=False, headers=bearer) as client:
+        manager = client.post('/api/sessions', json={'name': 'owned-block-manager', 'adapter': 'cbc',
+            'model': 'deepseek-v4-flash', 'mcpServers': []}).json()['id']
+        assert client.post('/api/claim', json={'managerId': manager, 'sessionId': sid}).json()['ok']
+        assert client.post('/api/readonly', json={'managerId': manager, 'sessionId': sid, 'readonlySession': True}).json()['ok']
+        before = client.get('/api/sessions/' + sid).json()['gameId']
+        refused = _payload(_mcp_call(url, token, 'session_update', {'session_id': sid, 'game_id': 'must-not-change'}))
+        assert refused['error']['code'] == 'readonly_session', refused
+        assert client.get('/api/sessions/' + sid).json()['gameId'] == before
+        for source in ['user', 'agent', 'automation']:
+            denied = request({'operation': 'remote_http', 'session_id': '', 'access_token': token,
+                'method': 'POST', 'path': '/api/send', 'body': {'sessionId': sid, 'text': 'must-not-send', 'source': source}}, address)
+            assert denied['error']['code'] == 'readonly_session', denied
+        # Remote reads still work; the user's online switch restores Agent access.
+        assert _payload(_mcp_call(url, token, 'session_get', {'session_id': sid}))['readonlySession'] is True
+        assert client.post('/api/readonly', json={'managerId': manager, 'sessionId': sid, 'readonlySession': False}).json()['ok']
+        allowed = _payload(_mcp_call(url, token, 'session_update', {'session_id': sid, 'game_id': 'owned-unblocked'}))
+        assert not allowed.get('error'), allowed
+        assert client.get('/api/sessions/' + sid).json()['gameId'] == 'owned-unblocked'
+
+
 def test_real_stdio_retains_bound_scope(remote_gateway, owned_remote_core):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client

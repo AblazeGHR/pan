@@ -202,7 +202,7 @@ describe('ManageModal', () => {
     expect(box.getByText('mgr')).toBeTruthy();
     // The manager auto-subscribes on claim, so "Stop reports" is the active state.
     expect(box.getByRole('button', { name: 'Stop reports' })).toBeTruthy();
-    const readonly = box.getByRole('button', { name: 'Readonly' });
+    const readonly = box.getByRole('button', { name: 'Block agent control' });
     expect(readonly.getAttribute('aria-pressed')).toBe('false');
     expect(box.queryByText('Unmanaged')).toBeNull();
   });
@@ -243,7 +243,7 @@ describe('ManageModal', () => {
     render(<ManageModal open onClose={() => {}} sessionId="s1" />);
 
     const readonly = await waitFor(() =>
-      section(0).getByRole('button', { name: 'Readonly' }),
+      section(0).getByRole('button', { name: 'Block agent control' }),
     );
     expect(readonly.getAttribute('aria-pressed')).toBe('false');
     fireEvent.click(readonly);
@@ -266,7 +266,7 @@ describe('ManageModal', () => {
     render(<ManageModal open onClose={() => {}} sessionId="s1" />);
 
     const readonly = await waitFor(() =>
-      section(0).getByRole('button', { name: 'Readonly' }),
+      section(0).getByRole('button', { name: 'Block agent control' }),
     );
     fireEvent.click(readonly);
     await waitFor(() =>
@@ -295,7 +295,7 @@ describe('ManageModal', () => {
     expect(await screen.findByText('Unmanaged')).toBeTruthy();
     expect(box.queryByRole('button', { name: 'Unmanage' })).toBeNull();
     expect(box.queryByRole('button', { name: 'Stop reports' })).toBeNull();
-    expect(box.queryByRole('button', { name: 'Readonly' })).toBeNull();
+    expect(box.queryByRole('button', { name: 'Block agent control' })).toBeNull();
   });
 
   it('patches a single pan_access flag without touching the others', async () => {
@@ -392,13 +392,13 @@ describe('ManageModal', () => {
 
     render(<ManageModal open onClose={() => {}} sessionId="s1" />);
 
-    const readonly = await screen.findByRole('button', { name: 'Readonly' });
+    const readonly = await screen.findByRole('button', { name: 'Block agent control' });
     expect(readonly.getAttribute('aria-pressed')).toBe('false');
     fireEvent.click(readonly);
     await waitFor(() =>
       expect(apiMock.setSessionReadonly).toHaveBeenCalledWith('s1', 'child', true),
     );
-    expect(await screen.findByRole('button', { name: 'Readonly' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Block agent control' })).toBeTruthy();
   });
 
   it('wraps candidate rows on narrow layouts and keeps action buttons intact', async () => {
@@ -448,7 +448,7 @@ describe('ManageModal', () => {
       .join('|');
     expect(labels).toContain('Managed');
     expect(labels).toContain('Subscribed');
-    expect(labels).toContain('Readonly');
+    expect(labels).toContain('Block agent control');
   });
 
   it('disables MCP selection when the template locks it (mcpLocked)', async () => {

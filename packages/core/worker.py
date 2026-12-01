@@ -44,9 +44,10 @@ from . import queue_locks as _message_locks
 from . import session_error_log as _error_log
 from .runtime_issues import map_runtime_issue
 from .system_fields import SystemFieldError
+from .agent_control import blocked as agent_control_blocked, worker_task
 
 READONLY_SESSION_ERROR = (
-    "该 session 当前为只读，必须先取消对该 session 的 readonly 设置后才能发送信息、任务或回报"
+    "Block agent control is enabled for this Session; Agent operations are prohibited"
 )
 from .adapters import (
     get_adapter,
@@ -5507,8 +5508,7 @@ def _validate_source_metadata(target, source, source_session_id,
     source_sid, error = _normalize_source_session_id(source_session_id)
     if error:
         return None, None, error
-    if (target is not None and source_sid and source_sid != target.id
-            and target.readonly_session and target.managed_by == source_sid):
+    if agent_control_blocked(target, agent_origin=bool(source_sid) or source_type in {'agent', 'meta-agent', 'report'}):
         return None, None, READONLY_SESSION_ERROR
     if source_type in {"agent", "meta-agent"} and source_sid and target is not None:
         source_type = _agent_message_source(source_sid, target.id)
@@ -8100,11 +8100,11 @@ async def _create_worker(session_id: str) -> Worker | str:
         workers.pop(worker_id, None)
         _unregister_worker(w)
         raise
-    w._stdout_task = asyncio.create_task(_read_stdout(w))
+    w._stdout_task = worker_task(_read_stdout(w))
     # watchdog：running/queued 超时判定 + idle 空闲回收
     if not _DEFAULTS_INITIALIZED:
         load_worker_config()
-    w._watchdog_task = asyncio.create_task(_watchdog(w))
+    w._watchdog_task = worker_task(_watchdog(w))
 
     # Spawn/start succeeded: this is the first legal lifecycle fact for this
     # Worker.  A later EOF/zombie path must not replace it.
@@ -8137,7 +8137,7 @@ async def _create_worker(session_id: str) -> Worker | str:
     # created.  Starting it after the migration save closes the old-data race:
     # a legacy row is never consumed from memory before its new envelope is
     # durable.
-    w._consume_task = asyncio.create_task(_consumer(w))
+    w._consume_task = worker_task(_consumer(w))
 
     # Inject system_prompt
     # - Pure stream (no MCP): injected as a separate first message (existing).
@@ -8975,10 +8975,10 @@ async def _restart_tasks(w: Worker):
     w._offline_predecessors = set(s.illegal_batches) if s else set()
     await _claim_offline_owner(w)
     if w.process is not None:
-        w._stdout_task = asyncio.create_task(_read_stdout(w))
+        w._stdout_task = worker_task(_read_stdout(w))
     if not _DEFAULTS_INITIALIZED:
         load_worker_config()
-    w._watchdog_task = asyncio.create_task(_watchdog(w))
+    w._watchdog_task = worker_task(_watchdog(w))
     # L4 落盘恢复：新 consumer 的信号队列是新建的，旧信号已随旧队列丢弃——
     # 重新为尚未接管的 queue_pending 积压发信号；已消费 item 不会重现。
     s = _session(w)
@@ -8988,7 +8988,7 @@ async def _restart_tasks(w: Worker):
         await _save_receipt(s)
     # Start only after recovery has migrated unfinished rows and queued the
     # generic wake-up signal.  The signal queue safely buffers that wake-up.
-    w._consume_task = asyncio.create_task(_consumer(w))
+    w._consume_task = worker_task(_consumer(w))
 
 
 async def _restart_worker_unlocked(worker_id: str) -> str | None:
@@ -9318,11 +9318,11 @@ async def branch_worker(worker_id: str, new_session_id: str) -> Worker | str:
         _unregister_worker(new_w)
         raise
     new_w.last_activity = time.monotonic()
-    new_w._stdout_task = asyncio.create_task(_read_stdout(new_w))
-    new_w._consume_task = asyncio.create_task(_consumer(new_w))
+    new_w._stdout_task = worker_task(_read_stdout(new_w))
+    new_w._consume_task = worker_task(_consumer(new_w))
     if not _DEFAULTS_INITIALIZED:
         load_worker_config()
-    new_w._watchdog_task = asyncio.create_task(_watchdog(new_w))
+    new_w._watchdog_task = worker_task(_watchdog(new_w))
 
     await _sess.save_async(s)
 
@@ -9648,7 +9648,7 @@ async def send_control_message(worker_id: str, control: dict, *, _expected_runti
             async with queue_lock(s.id):
                 if not _control_runtime_matches(worker_id, runtime):
                     return "Worker changed before control handoff"
-                if s.readonly_session:
+                if agent_control_blocked(s):
                     return READONLY_SESSION_ERROR
                 if s.queue_paused:
                     return "Pause everything blocks Steer"
@@ -9799,7 +9799,7 @@ async def steer_worker(worker_id: str, text: str,
     request_id = uuid.uuid4().hex
     runtime = (w, w.generation, w.process, getattr(w.process, "stdin", None))
     if origin is not None:
-        if s is None or s.readonly_session:
+        if s is None or agent_control_blocked(s):
             return READONLY_SESSION_ERROR if s else "Session not found"
         ledger = s.adapter_config.setdefault("_steer_requests", {})
         identity = message_id or "steer:" + request_id
@@ -10164,7 +10164,7 @@ async def _steer_queue_item(session_id: str, item_id: str, expected_revision: in
             if set(pinned(s.id)[0]) - action_groups(s.adapter_config):
                 request_delayed_restart(s.id)
                 return "Loaded Action Group detached; restart Worker before queue Steer"
-            if s.readonly_session:
+            if agent_control_blocked(s):
                 return READONLY_SESSION_ERROR
             if w is None or w.status != "running":
                 return "Queue Steer requires an existing running Worker; idle restart has priority"
@@ -10172,7 +10172,7 @@ async def _steer_queue_item(session_id: str, item_id: str, expected_revision: in
                 return "Adapter does not support native Steer"
             report_context = await _auto_report.context()
             async with queue_lock(session_id):
-                if s.readonly_session:
+                if agent_control_blocked(s):
                     return READONLY_SESSION_ERROR
                 item = next((it for it in s.queue_pending if _queue_item_id(it) == item_id), None)
                 if item is None or _delivery_state(item) != _DELIVERY_QUEUED:
@@ -10279,7 +10279,7 @@ async def _steer_queue_item(session_id: str, item_id: str, expected_revision: in
                     if candidate.get("forceSend"):
                         candidate.pop("forceSendHeld", None)
                     return queue_item_eligible(s, candidate)
-                if (s.readonly_session or (item.get("reportConsumeIds") and _offline.is_illegal(s))
+                if (agent_control_blocked(s) or (item.get("reportConsumeIds") and _offline.is_illegal(s))
                         or any(not still_allowed(row) for row in items)
                         or any(queue_item_edit_locked(s, identity) for identity in list(s.queue_edit_locks))
                         or w.native_control_mode != "pan" or not _control_runtime_matches(w.worker_id, runtime)
@@ -10529,7 +10529,7 @@ def classify_auto_force_source(item: dict, target) -> str | None:
 def _schedule_auto_force(session_id: str, item: dict) -> asyncio.Task | None:
     """Start one event-driven automatic Force attempt for a just-enqueued row."""
     target = _get_session_shallow(session_id)
-    if (target is None or target.readonly_session
+    if (target is None or agent_control_blocked(target)
             or getattr(target, "queue_paused", False)
             or _offline.is_illegal(target)):
         return None
@@ -10590,7 +10590,7 @@ async def _auto_force_item(session_id: str, item_id: str,
     s = _get_session_shallow(session_id)
     if s is None:
         return {"status": "skipped", "reason": "session_missing"}
-    if s.readonly_session:
+    if agent_control_blocked(s):
         return {"status": "skipped", "reason": "readonly"}
     if getattr(s, "queue_paused", False):
         return {"status": "skipped", "reason": "paused"}
@@ -10635,7 +10635,7 @@ async def _auto_force_restart_item(session_id: str, item_id: str) -> dict:
         s = _get_session_shallow(session_id)
         if s is None:
             return {"status": "skipped", "reason": "session_missing"}
-        if s.readonly_session:
+        if agent_control_blocked(s):
             return {"status": "skipped", "reason": "readonly"}
         if getattr(s, "queue_paused", False):
             return {"status": "skipped", "reason": "paused"}
@@ -10647,7 +10647,7 @@ async def _auto_force_restart_item(session_id: str, item_id: str) -> dict:
         if steer_delivery_route(w, s) != "restart":
             return {"status": "skipped", "reason": "route_changed"}
         async with queue_lock(s.id):
-            if s.readonly_session or _offline.is_illegal(s):
+            if agent_control_blocked(s) or _offline.is_illegal(s):
                 return {"status": "skipped", "reason": "illegal"}
             if getattr(s, "queue_paused", False):
                 return {"status": "skipped", "reason": "paused"}
@@ -10688,7 +10688,7 @@ async def _auto_force_restart_item(session_id: str, item_id: str) -> dict:
         await _prepare_offline_recovery(s)
         if _offline.is_illegal(s):
             return {"status": "skipped", "reason": "illegal"}
-        if (s.readonly_session or getattr(s, "queue_paused", False)
+        if (agent_control_blocked(s) or getattr(s, "queue_paused", False)
                 or find_alive_worker_by_session(session_id) is not w
                 or steer_delivery_route(w, s) != "restart"
                 or not queue_item_eligible(s, item)
@@ -11590,13 +11590,13 @@ async def send_session(session_id: str, text: str, source: str = "agent",
             live = find_alive_worker_by_session(session_id)
             blocked = (
                 live is not None and live.status != "running"
-            ) or target.readonly_session or getattr(target, "queue_paused", False) \
+            ) or agent_control_blocked(target) or getattr(target, "queue_paused", False) \
                 or _offline.is_illegal(target) \
                 or any(queue_item_edit_locked(target, identity)
                        for identity in list(getattr(target, "queue_edit_locks", {})))
             if live is None or blocked:
                 await _save_receipt(target)
-                if not (target.readonly_session
+                if not (agent_control_blocked(target)
                         or getattr(target, "queue_paused", False)
                         or _offline.is_illegal(target)):
                     await _wake_worker(session_id, auto_spawn=False)

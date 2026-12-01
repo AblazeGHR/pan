@@ -68,6 +68,21 @@ def test_create_uses_verified_caller_not_associated_session(bridge):
     assert "token" not in result
 
 
+def test_block_agent_control_rejects_create_and_existing_terminal_input(bridge):
+    from packages.core import session
+    s = session.Session(id='allowed', name='allowed', readonly_session=True)
+    session._cache[s.id] = s
+    tools, service = bridge
+    with pytest.raises(ToolRejected, match='readonly_session'):
+        tools.dispatch('caller', 'create', {'session_id': s.id})
+    assert service.calls == []
+    service.get = lambda _: {'scope': {'session_id': s.id}}
+    with pytest.raises(ToolRejected, match='readonly_session'):
+        tools.dispatch('caller', 'input', {'terminal_id': 'term_test', 'take_control': True, 'data_b64': 'eA=='})
+    assert service.calls == []
+    assert tools.dispatch('caller', 'get', {'terminal_id': 'term_test'}) is not None
+
+
 def test_scope_cannot_bypass_existing_access_check(bridge):
     tools, service = bridge
     with pytest.raises(ToolRejected, match="permission-denied"):
@@ -106,10 +121,10 @@ def test_input_real_lease_release_and_precise_sequence(bridge):
     payload = "中文\r\n".encode()
     result = tools.dispatch("caller", "input", {"terminal_id": "term_test", "take_control": True,
         "data_b64": base64.b64encode(payload).decode(), "seq": "9007199254740993"})
-    assert [c[0] for c in service.calls] == ["attach", "input", "release"]
-    assert service.calls[1][2] is service.calls[0][1] is service.calls[2][1]
-    assert service.calls[1][3] == payload
-    assert service.calls[1][4]["seq"] == 9007199254740993
+    assert [c[0] for c in service.calls] == ["get", "attach", "input", "release"]
+    assert service.calls[2][2] is service.calls[1][1] is service.calls[3][1]
+    assert service.calls[2][3] == payload
+    assert service.calls[2][4]["seq"] == 9007199254740993
     assert result == {"terminal_id": "term_test", "accepted": True, "size": len(payload),
                       "seq": "9007199254740993"}
 
@@ -119,7 +134,7 @@ def test_failed_release_retains_actual_owner_and_retries(bridge):
     service.fail_release = True
     tools.dispatch("caller", "input", {"terminal_id": "term_test", "take_control": True,
                                         "data_b64": "eA=="})
-    token = service.calls[0][1]
+    token = service.calls[1][1]
     assert tools._retained[id(token)] is token
     service.fail_release = False
     assert tools.retry_releases() == 0

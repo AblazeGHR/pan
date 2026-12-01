@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from packages.core.agent_control import blocked as agent_control_blocked
+
 from packages.core import runtime_diagnostics as _runtime_diag
 from packages.core.markdown_links import MarkdownLinks
 
@@ -9639,7 +9641,7 @@ async def api_session_queue_edit_lock(session_id: str, item_id: str, data: dict)
         return _queue_error("invalid_edit_token", "editToken is required")
     expected = data.get("expectedRevision")
     async with worker.queue_lock(session_id):
-        if s.readonly_session:
+        if agent_control_blocked(s):
             return _queue_error("readonly_session", "Readonly Session cannot be edited", s)
         target = next((it for it in s.queue_pending or []
                        if isinstance(it, dict) and _queue_item_id(it) == item_id), None)
@@ -9714,7 +9716,7 @@ async def api_session_queue_update(session_id: str, item_id: str, data: dict):
     if not isinstance(edit_token, str) or not edit_token:
         return _queue_error("invalid_edit_token", "editToken is required")
     async with worker.queue_lock(session_id):
-        if s.readonly_session:
+        if agent_control_blocked(s):
             return _queue_error("readonly_session", "Readonly Session cannot be edited", s)
         target = next((it for it in s.queue_pending or []
                        if isinstance(it, dict) and _queue_item_id(it) == item_id), None)
@@ -12709,9 +12711,7 @@ def _request_source_metadata(data: dict, default: str = "agent"):
 
 
 def _source_access_error(target, source_session_id):
-    if (target is not None and source_session_id
-            and source_session_id != target.id and target.readonly_session
-            and target.managed_by == source_session_id):
+    if agent_control_blocked(target, agent_origin=bool(source_session_id)):
         return {"ok": False, "error": {"code": "readonly_session",
                 "message": worker.READONLY_SESSION_ERROR}}
     return None
@@ -13312,7 +13312,7 @@ async def api_set_session_msg_bridge(session_id: str, data: dict):
     async with worker.queue_lock(session_id):
         if sess.get(session_id, load_history=False) is not target:
             return {"ok": False, "error": {"code": "session_not_found", "message": "Session changed or was removed"}}
-        if target.readonly_session:
+        if agent_control_blocked(target):
             return {"ok": False, "error": {"code": "readonly_session", "message": "Readonly Session cannot be edited"}}
         if _msg_bridge_enabled(target) != expected_enabled:
             return {"ok": False, "error": {"code": "state_changed", "message": "The msgBridge setting changed; refresh and retry"}}
@@ -13388,7 +13388,7 @@ async def api_qq_report(session_id: str, data: dict):
         s = sess.get(session_id, load_history=False)
         if s is None:
             return {"ok": False, "error": {"code": "session_not_found", "message": "Session not found"}}
-        if s.readonly_session:
+        if agent_control_blocked(s):
             return {"ok": False, "error": {"code": "readonly_session", "message": "Readonly Session cannot be edited"}}
         if (target in s.qq_report_targets) != expected:
             return {"ok": False, "error": {"code": "state_changed", "message": "Report setting changed; refresh and retry"}}
@@ -13717,10 +13717,10 @@ async def api_unclaim(data: dict):
 
 @app.post("/api/readonly")
 async def api_readonly(data: dict):
-    """Set or clear a managed session's persistent readonly state.
+    """Set or clear Block agent control (legacy readonlySession field).
 
-    Only the target's current manager may change it; unlike claim this endpoint
-    never establishes a managed relationship or accepts a claim capability.
+    The existing managed relationship remains required. Authenticated users
+    may toggle online; a blocked Agent cannot clear this flag to regain control.
     """
     manager_id = (data.get("managerId") or "").strip()
     session_id = (data.get("sessionId") or "").strip()
@@ -13743,6 +13743,8 @@ async def api_readonly(data: dict):
         return {"ok": False, "error": {"code": "permission_denied",
                 "message": f"Session {manager_id} does not manage {session_id}"}}
     expected_readonly = data.get("expectedReadonlySession")
+    if agent_control_blocked(target):
+        return _source_access_error(target, None)
     if isinstance(expected_readonly, bool) and target.readonly_session != expected_readonly:
         return {"ok": False, "error": {"code": "state_changed",
                 "message": "The readonly setting changed; refresh and retry"}}
@@ -14164,7 +14166,7 @@ async def _import_session(provider, adapter: str, data: dict) -> dict:
         if data.get("force"):
             return {"ok": False, "errorCode": "reimport_stale", "error": "Reimport confirmation no longer identifies an existing Session; check again"}
         return await _import_session_locked(provider, adapter, data)
-    if existing.readonly_session:
+    if agent_control_blocked(existing):
         return {"ok": False, "errorCode": "readonly_session", "error": "Readonly Session cannot be reimported"}
     async with sess.usage_commit_lock(existing):
         try:
@@ -14246,7 +14248,7 @@ async def _import_session_locked(provider, adapter: str, data: dict) -> dict:
         # appends from a live Worker) remains the best available baseline.
         if not getattr(existing, "_history_loaded", True):
             existing = sess.get(existing.id) or existing
-        if existing.readonly_session:
+        if agent_control_blocked(existing):
             return {"ok": False, "errorCode": "readonly_session", "error": "Readonly Session cannot be reimported"}
         expected_history_revision = existing.history_revision
         native_history = history
@@ -14272,7 +14274,7 @@ async def _import_session_locked(provider, adapter: str, data: dict) -> dict:
         if valid_confirmation:
             native_digest = _reimport_digest([native_history, raw_usage_entries])
             def validate_reimport(after_save):
-                if existing.readonly_session:
+                if agent_control_blocked(existing):
                     raise sess.NativeReimportConflict("Session became readonly during native reimport")
                 if not after_save and _reimport_confirmation(existing, native_history, raw_usage_entries,
                                                              native_snapshot) != confirmation:

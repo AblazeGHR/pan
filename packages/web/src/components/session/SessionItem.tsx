@@ -19,7 +19,7 @@ type QuickActionKey = 'pin' | 'readonly' | 'stopReport' | 'notification';
 
 const quickActionLabels: Record<QuickActionKey, string> = {
   pin: 'Pin',
-  readonly: 'Readonly',
+  readonly: 'Block agent control',
   stopReport: 'Stop report',
   notification: 'Notification',
 };
@@ -55,12 +55,12 @@ function quickActionState(session: Session, key: QuickActionKey): boolean {
 function quickActionDisabled(session: Session, key: QuickActionKey): boolean {
   if (key === 'readonly') return !session.managedBy || typeof session.readonlySession !== 'boolean';
   if (key === 'stopReport') return !session.managedBy || typeof session.reportsToManager !== 'boolean';
-  if (key === 'notification') return session.readonlySession === true || typeof session.msgBridgeEnabled !== 'boolean';
+  if (key === 'notification') return typeof session.msgBridgeEnabled !== 'boolean';
   return false;
 }
 
 function quickActionDescription(session: Session, key: QuickActionKey, isOn: boolean): string {
-  if (key === 'readonly' && !session.managedBy) return 'Readonly unavailable: this Session has no direct manager';
+  if (key === 'readonly' && !session.managedBy) return 'Block agent control unavailable: this Session has no direct manager';
   if (key === 'stopReport' && !session.managedBy) return 'Stop report unavailable: this Session has no direct manager';
   if (key === 'stopReport' && typeof session.reportsToManager !== 'boolean') return 'Stop report unavailable: manager subscription is loading or unavailable';
   if (key === 'notification' && typeof session.msgBridgeEnabled !== 'boolean') return 'Notification state is loading or unavailable';
@@ -74,7 +74,7 @@ function quickActionDescription(session: Session, key: QuickActionKey, isOn: boo
       ? 'QQ subscribe/report, system, or browser msgBridge is on; click to turn all three off'
       : 'msgBridge is off; click to enable the defaults in AppSettings → Notification';
   }
-  if (key === 'readonly') return isOn ? 'Readonly on; click to allow manager actions' : 'Readonly off; click to block manager actions';
+  if (key === 'readonly') return isOn ? 'Block agent control on; click to allow Agent operations' : 'Block agent control off; click to prohibit all Agent operations (禁止 Agent 操作)';
   return isOn ? 'Pinned; click to unpin' : 'Not pinned; click to pin';
 }
 

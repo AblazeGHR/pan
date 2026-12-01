@@ -101,7 +101,7 @@ async def _drain(session_id: str) -> None:
                     continue
                 # Persist before any external effect, including a terminal
                 # commit which previously failed and left memory dirty.
-                if record["target"] not in s.qq_report_targets or s.readonly_session:
+                if record["target"] not in s.qq_report_targets:
                     record["state"] = "cancelled"
                     await sess.save_async(s)
                     continue

@@ -157,8 +157,9 @@ def visible(owner):
     if not owner:
         return True
     s = session.get(owner, load_history=False)
-    # A missing or operation-locked source cannot authorize content forwarding.
-    return s is not None and not s.readonly_session
+    # A missing source cannot authorize content forwarding. Block agent control
+    # does not disable notifications the user enabled.
+    return s is not None
 
 
 def session_policy():

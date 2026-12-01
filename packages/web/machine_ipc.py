@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import httpx
 
 from packages.plugins.lifecycle import io
+from packages.core.agent_control import actor
 
 _MARKER = object()
 _SCOPE = 'pan.core.machine-ipc'
@@ -78,6 +79,52 @@ def targets(body, query):
             result.extend(value if isinstance(value, list) else [value])
         result.extend(query.get(key, []))
     return result
+
+
+def control_blocked(method, path, body, get_session):
+    """Readonly fence on the existing Agent transport's reachable mutations.
+
+    This does not grant access or change the transport allowlist. Resolve
+    implicit targets (reimport, Worker IDs) as well as IDs
+    in the body/path; source/role labels never decide whether this is an Agent.
+    """
+    if method in {'GET', 'HEAD'}:
+        return False
+    parsed = urlsplit(path)
+    route = parsed.path
+    # BAC applies to direct Session control. Generic Job notification/routing
+    # targets retain the existing canonical Grant and lifecycle contract.
+    if (route == '/api/background-jobs' or route.startswith('/api/background-jobs/')
+            or route == '/api/scheduler/tasks' or route.startswith('/api/scheduler/tasks/')):
+        return False
+    ids = targets(body, parse_qs(parsed.query))
+    if isinstance(body.get('session_id'), str) and not route.endswith('/import'):
+        ids.append(body['session_id'])
+    match = SESSION.fullmatch(route)
+    if match:
+        ids.append(match[1])
+    # Handoff modifies both source and existing destination.
+    for key in ('targetSessionId', 'sourceSessionId'):
+        if route.endswith('/handoff') and body.get(key):
+            ids.append(body[key])
+    if body.get('workerId'):
+        from packages.core import worker
+        w = worker.workers.get(body['workerId'])
+        if w:
+            ids.append(w.session_id)
+    imported = re.fullmatch(r'/api/(?:adapters/)?(cbc|kimi|codex|claude|opencode)/(?:sessions/)?import', route)
+    if imported:
+        from packages.core import session
+        adapter = imported[1]
+        ids.extend(s.id for s in session.list_all(load_history=False)
+                   if s.adapter == adapter and s.cli_session_id == body.get('session_id'))
+    return any((s := get_session(sid)) is not None and s.readonly_session
+               for sid in ids if isinstance(sid, str))
+
+
+def readonly_denied():
+    from packages.core.worker import READONLY_SESSION_ERROR
+    return {'ok': False, 'error': {'code': 'readonly_session', 'message': READONLY_SESSION_ERROR}}
 
 
 def permit(caller, method, path, body, get_session):
@@ -173,9 +220,12 @@ def bind(runtime, app, get_session):
         body = {} if body is None else body
         if not await io(remote_permit, method, path, body, get_session):
             return denied()
+        if await io(control_blocked, method, path, body, get_session):
+            return readonly_denied()
         async def transport(scope, receive, send):
             scope[_SCOPE] = _MARKER
-            await app(scope, receive, send)
+            with actor('agent'):
+                await app(scope, receive, send)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=transport),
                                      base_url='http://ipc', trust_env=False, follow_redirects=False) as client:
             response = await client.request(method, path, json=body if method != 'GET' else None)
@@ -214,10 +264,13 @@ def bind(runtime, app, get_session):
             return denied()
         if method == 'POST' and re.fullmatch(r'/api/sessions/[a-zA-Z0-9_-]+/queue/conditional-wake', urlsplit(path).path):
             body = {**body, 'sourceSessionId':caller.id}
+        if await io(control_blocked, method, path, body, get_session):
+            return readonly_denied()
         headers = {'X-Pan-Queue-Caller': caller.id, 'X-Pan-Terminal-Caller': caller.id}
         async def transport(scope, receive, send):
             scope[_SCOPE] = _MARKER
-            await app(scope, receive, send)
+            with actor('agent'):
+                await app(scope, receive, send)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=transport, client=('127.0.0.1', 0)),
                                      base_url='http://ipc', trust_env=False, follow_redirects=False) as client:
             response = await client.request(method, path, json=body if method != 'GET' else None, headers=headers)
