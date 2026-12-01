@@ -154,3 +154,5 @@ packages/web/test-results/
 
 # Owned auth acceptance logs, transient credentials and browser profiles stay local.
 /artifacts/global-auth/
+# Isolated task evidence stays local; preserve previous commits as history.
+/artifacts/block-agent-control/

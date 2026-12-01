@@ -62,6 +62,22 @@ def test_block_agent_control_owned_http(tmp_path, monkeypatch):
             r = post('/api/readonly', {'managerId': manager, 'sessionId': target, 'readonlySession': enabled})
             assert r['ok'] and r['readonlySession'] is enabled, r
         toggle(True)
+        if not baseline:
+            ws = post('/api/workspaces', {'name': 'owned-protected-workspace'})['workspace']['id']
+            # Target inherits its manager's membership; the IPC request names
+            # only a Workspace, never the protected descendant.
+            changed = client.put(f'/api/sessions/{manager}/workspaces', json={'workspaceIds': [ws]}).json()
+            assert changed.get('ok'), changed
+            before = {sid: client.get(f'/api/sessions/{sid}').json()['workspaceIds'] for sid in [manager, target]}
+            address = json.loads((root / 'core-ipc.json').read_text())['address']
+            refused = request({'operation': 'core_http', 'session_id': other, 'method': 'DELETE',
+                'path': f'/api/workspaces/{ws}', 'body': {}}, address)
+            assert refused.get('error', {}).get('code') == 'readonly_session', refused
+            assert client.get(f'/api/workspaces/{ws}').json().get('ok')
+            assert {sid: client.get(f'/api/sessions/{sid}').json()['workspaceIds'] for sid in [manager, target]} == before
+            assert client.delete(f'/api/workspaces/{ws}').json().get('ok')
+            assert all(client.get(f'/api/sessions/{sid}').json()['workspaceIds'] == [] for sid in [manager, target])
+            evidence['workspaceDeleteInheritedMemberAgentDeniedUserAllowed'] = True
         queued = post('/api/send', {'sessionId': target, 'text': 'owned-user-queued', 'source': 'user'})
         assert queued.get('status') == 'queued', queued
         projection = client.get(f'/api/sessions/{target}/queue').json()

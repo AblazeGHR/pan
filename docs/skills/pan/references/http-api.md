@@ -653,3 +653,9 @@ Reminder admission persists the queue row and invokes normal queue wake/auto-spa
 Illegal or bypasses Pause/locks/leases. A process-owned scheduler waits without polling
 when no pending cards remain; persisted last reminder and stable outbox IDs coalesce missed periods
 after restart. Neither reminder nor answer authorizes or invokes an interaction response or Trigger.
+Block agent control indirect-write contract: workspace deletion, membership
+replacement and root moves preflight the complete affected management subtree.
+Any protected target rejects an Agent operation before the first write. User
+operations retain existing permissions. Workspace/management mutations and the
+protection switch serialize through admission and saves, so a concurrent switch
+is ordered before preflight or after the admitted batch.
