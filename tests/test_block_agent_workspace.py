@@ -51,15 +51,24 @@ def test_agent_indirect_workspace_write_is_all_or_nothing(operation):
 
 
 @pytest.mark.parametrize('who,protected', [('user', True), ('agent', False)])
-def test_workspace_delete_user_and_unprotected_agent_controls(who, protected):
-    w, _, _, _, child = setup_tree()
+@pytest.mark.parametrize('operation', ['delete', 'replace-members', 'move-root'])
+def test_workspace_user_and_unprotected_agent_controls(who, protected, operation):
+    w, other, a, root, child = setup_tree()
     child.readonly_session = protected
     async def run():
         with actor(who):
-            return await server.api_delete_workspace(w.id)
+            if operation == 'delete':
+                return await server.api_delete_workspace(w.id)
+            if operation == 'replace-members':
+                return await server.api_set_workspace_sessions(w.id, {'sessionIds': []})
+            return await server.api_set_session_workspaces(root.id, {'workspaceIds': [other.id]})
     assert asyncio.run(run())['ok']
-    assert workspace.get(w.id) is None
-    assert all(not session.effective_workspace_ids(s) for s in session.list_all(load_history=False))
+    if operation == 'move-root':
+        assert session.effective_workspace_ids(child) == [other.id]
+        assert a.workspace_ids == [w.id]
+    else:
+        assert all(not session.effective_workspace_ids(s) for s in session.list_all(load_history=False))
+        assert (workspace.get(w.id) is None) == (operation == 'delete')
 
 
 def test_protection_switch_commits_before_waiting_batch_preflight(monkeypatch):
