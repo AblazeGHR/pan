@@ -65,8 +65,9 @@ def test_filtered_ipc_pagination_existing_and_new_ledger(tmp_path):
     ledger.data['cursor'] = 4696
     rotate.observe(api, ledger)
     assert api.calls == [4696, 4796, 4896, 4900]
-    assert ledger.data['cursor'] == 4900 and 'new' in ledger.data['pending']
-    assert 'new' not in ledger.data['seen']  # Offline is unresolved, not stale.
+    assert ledger.data['cursor'] == 4900 and not ledger.data['pending']
+    assert ledger.data['seen']['new']['outcome'] == 'matched'
+    assert len(ledger.data['batches']) == 1  # An offline Session can use existing Wake.
     fresh = rotate.Ledger(tmp_path / 'new.json', True)
     api = FilteredIPC({0: pages[4696], **pages})
     rotate.observe(api, fresh)
@@ -137,7 +138,7 @@ def service():
                 if "expectedIncident" in body:
                     assert body["expectedIncident"] == state["details"][sid]["currentIncident"]
                 else:
-                    assert sid in state["receipts"]
+                    assert sid in state['details']  # Existing Wake has no restart-receipt gate.
                 value = {"ok": True, "results": [
                     {"status": "queued", "sessionId": sid, "queueItemId": "fixture-q-" + sid},
                 ]}
@@ -226,7 +227,7 @@ def test_stale_sample_does_not_suppress_terminal_match(service, tmp_path):
     state['events'] = [{'seq': 1, 'event': transient}, {'seq': 2, 'event': terminal}]
     state['details']['s1'] = detail(terminal)
     rotate.observe(api, ledger)
-    assert ledger.data['seen']['transient']['outcome'] == 'stale'
+    assert 'transient' in ledger.data['pending'] and 'transient' not in ledger.data['seen']
     assert ledger.data['seen']['terminal']['outcome'] == 'matched'
     assert len(ledger.data['batches']) == 1
     assert not state['posts']
@@ -327,8 +328,9 @@ def test_nonterminal_then_terminal_and_conflicts(service, tmp_path):
     state["details"]["s1"] = detail(event)
     state["details"]["s1"]["lastResult"]["executionSeq"] = 99
     rotate.observe(api, ledger)
-    assert ledger.data["seen"]["issue-1"]["outcome"] == "stale"
-    assert not ledger.data["batches"]
+    assert ledger.data["seen"]["issue-1"]["outcome"] == "matched"
+    assert len(ledger.data["batches"]) == 1
+    assert not state['posts']
 
 
 def test_duplicate_terminal_is_checked_once(service, tmp_path):
@@ -452,13 +454,13 @@ def test_ordinary_projected_event_and_duplicate_terminal(service, tmp_path):
 @pytest.mark.parametrize('field,value', [
     ('workerId','other'), ('generation',2), ('executionSeq',4), ('taskSeq',2), ('taskId','other'),
 ])
-def test_ordinary_terminal_conflicting_identity_is_stale(field, value):
+def test_ordinary_terminal_projection_uses_original_issue_identity(field, value):
     event = ordinary_issue()
     candidate = rotate.valid_issue(event)
     assert candidate is not None
     result = ordinary_detail(event)
     result['lastResult'][field] = value
-    assert rotate.correlate(candidate, result) == 'stale'
+    assert rotate.correlate(candidate, result) == 'matched'
 
 
 def test_ordinary_epoch_and_optional_task_fields_fail_closed():
@@ -491,16 +493,20 @@ def test_terminal_diagnostic_and_system_identity_must_match():
     good = detail(event)
     assert rotate.correlate(candidate, good) == "matched"
     good["lastResult"]["reportDiagnostic"]["runtimeIssue"]["issueId"] = "other"
-    assert rotate.correlate(candidate, good) == "stale"
+    assert rotate.correlate(candidate, good) == "pending"
     event["system"]["workerId"] = "conflict"
     assert rotate.valid_issue(event) is None
 
 
-def test_new_history_invalidates_late_failure():
+def test_revision_does_not_replace_terminal_but_new_terminal_does():
     event = issue()
     value = detail(event)
     value["historyRevision"] += 1
-    assert rotate.correlate(rotate.valid_issue(event), value) == "stale"
+    candidate=rotate.valid_issue(event)
+    assert rotate.correlate(candidate, value) == "matched"
+    target={'targetSessionId':'s1','historyEpoch':'history1','terminalKey':'term1','trigger':candidate}
+    value['lastResult'].update(status='done',terminalKey='next-terminal')
+    assert rotate._target_outcome(value,target)=='superseded'
 
 
 def policy_detail(event):
@@ -540,8 +546,9 @@ def test_selected_incident_offline_target_wakes_once_without_restart(service, tm
 def test_incident_identity_and_revision_types_fail_closed(field, value):
     event = issue(); state = policy_detail(event)
     state[field] = value
-    # A non-Illegal projection is also stale because its unrelated revision differs.
-    assert rotate.correlate(rotate.valid_issue(event), state) == "stale"
+    # Revision is not terminal identity; other Illegal is checked before Wake.
+    expected='stale' if field=='historyEpoch' else 'matched'
+    assert rotate.correlate(rotate.valid_issue(event), state)==expected
 
 
 @pytest.mark.parametrize("generation,valid", [(0, True), (-1, False), (True, False)])
@@ -731,9 +738,12 @@ def test_continuation_skips_changed_or_blocked_session(service, tmp_path, change
 
     ledger = begin_recovery(ChangeAfterRestart(), state, tmp_path / "ledger.json", bridge)
     assert not bridge.switches
-    assert not any(path == "/api/sessions/wake" for path, _ in state["posts"])
     target, = ledger.data["batches"][0]["targets"]
-    assert target["continuation"]["status"] == "skipped_changed_or_blocked"
+    if change=='queuePaused':
+        assert target['continuation']['status']=='queued'
+    else:
+        assert not any(path=='/api/sessions/wake' for path,_ in state['posts'])
+        assert target.get('continuation') is None and ledger.data['batches'][0]['status']!='settled'
 
 
 def test_all_exhausted_waits_then_refreshes_before_restarts(service, tmp_path):
@@ -771,7 +781,8 @@ def test_restart_response_loss_queries_receipt_without_replay(service, tmp_path)
         assert worker["restart"]["status"] == "unknown"
         assert worker["restart"]["observedReceipt"]["status"] == "pending"
     run_reconcile(LoseRestart(), bridge, rotate.Ledger(path, True))
-    assert len(state["posts"]) == 2
+    assert len(state["posts"]) == 3
+    assert len([p for p,_ in state['posts'] if p=='/api/sessions/wake'])==1
 
 
 def test_send_response_loss_is_never_replayed(service, tmp_path):
@@ -951,7 +962,7 @@ def test_session_restart_inflight_or_wrong_receipt_stays_unknown(service, tmp_pa
     ledger = begin_recovery(api, state, tmp_path / 'blocked.json', RecoveryBridge(10, 10))
     before = copy.deepcopy(state['posts'])
     assert ledger.data['batches'][0]['workers']['s1']['restart']['status'] == 'unknown'
-    assert not any(path == '/api/sessions/wake' for path, _ in before)
+    assert len([path for path,_ in before if path=='/api/sessions/wake'])==1
     run_reconcile(api, RecoveryBridge(10, 10), rotate.Ledger(ledger.path, True))
     assert state['posts'] == before
 
@@ -974,15 +985,15 @@ def test_session_latest_terminal_admitted_after_worker_replacement(service, tmp_
     assert ledger.data['batches'][0]['workers']['s1']['restart']['acceptedReceipt']['workerId'] == 'successor'
 
 
-def test_unresolved_event_survives_replaced_running_worker():
+def test_verified_terminal_survives_replaced_running_worker():
     event = issue()
     value = detail(event)
     value.update(workerId='replacement', workerStatus='running')
     value['lastResult']['workerId'] = 'previous'
-    assert rotate.correlate(rotate.valid_issue(event), value) == 'pending'
+    assert rotate.correlate(rotate.valid_issue(event), value) == 'matched'
 
 
-def test_offline_ordinary_issue_is_retained_until_existing_worker_available(service, tmp_path):
+def test_offline_ordinary_issue_is_admitted_without_worker(service, tmp_path):
     api, state = service
     ledger = rotate.Ledger(tmp_path / 'offline-ordinary.json', True)
     rotate.observe(api, ledger)
@@ -991,8 +1002,8 @@ def test_offline_ordinary_issue_is_retained_until_existing_worker_available(serv
     state['workers'] = []
     state['events'].append({'seq': 1, 'event': event})
     rotate.observe(api, ledger)
-    assert event['id'] in ledger.data['pending'] and event['id'] not in ledger.data['seen']
-    assert not ledger.data['batches'] and not state['posts']
+    assert event['id'] not in ledger.data['pending'] and ledger.data['seen'][event['id']]['outcome']=='matched'
+    assert len(ledger.data['batches'])==1 and not state['posts']
     state['workers'] = [{'sessionId': 's1', 'workerId': 'replacement', 'generation': 8, 'status': 'idle'}]
     rotate.observe(api, ledger)
     assert event['id'] not in ledger.data['pending'] and len(ledger.data['batches']) == 1

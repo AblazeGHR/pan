@@ -5,8 +5,8 @@ Supply explicit ``--api``, ``--ledger`` and ``--bridge-data``. Default mode
 only observes; ``--execute`` enables durable records and effects. An existing
 user Bearer may be supplied in the PAN_ROTATION_BEARER environment variable;
 never put credentials in command arguments. Run periodically with one ledger.
-The continuation uses the Session Wake message and is queued after restart
-acceptance. Pan gives the accepted restart priority over queue dispatch.
+The continuation uses the existing Session Wake message. Restart coordination
+controls consumption timing, not queue admission. Unknown writes are not replayed.
 """
 from __future__ import annotations
 
@@ -206,34 +206,21 @@ def correlate(issue, detail):
     c = issue["correlation"]
     if detail.get("id") != c["sessionId"] or detail.get("adapter") != "codex":
         return "stale"
-    if detail.get("illegalOffline") is True and not quota_incident(issue, detail):
-        return "stale"
     last = detail.get("lastResult")
     if not isinstance(last, dict):
         return "pending"
-    keys = ("workerId", "generation", "executionSeq", "taskSeq", "taskId")
-    if (any(last.get(k) != c.get(k) for k in keys)
-            or any(type(last.get(k)) is not int for k in ("generation", "executionSeq"))
-            or (last.get("taskSeq") is not None and type(last["taskSeq"]) is not int)):
-        # The worker may still be finishing and lastResult can be the previous run.
-        if detail.get("workerStatus") == "running":
-            return "pending"
-        return "stale"
     if last.get("status") != "error" or not isinstance(last.get("terminalKey"), str) or not last["terminalKey"]:
-        return "stale"
+        return "pending"
     diagnostic = last.get("reportDiagnostic")
     terminal_issue = diagnostic.get("runtimeIssue") if isinstance(diagnostic, dict) else None
     if not isinstance(terminal_issue, dict) or terminal_issue.get("issueId") != issue["issueId"]:
-        return "stale"
+        return "pending"
     if terminal_issue.get("correlation") != c:
         return "stale"
-    if (not isinstance(last.get("historyEpoch"), str) or not last["historyEpoch"]
-            or type(last.get("historyRevision")) is not int
-            or type(detail.get("historyRevision")) is not int
-            or detail["historyRevision"] < last["historyRevision"]
-            or detail.get("historyEpoch") != last["historyEpoch"]
-            or (detail.get("historyRevision") != last["historyRevision"] and not quota_incident(issue, detail))):
-        return "stale"
+    if not isinstance(last.get("historyEpoch"), str) or not last["historyEpoch"]:
+        return "pending"
+    if detail.get("historyEpoch") != last["historyEpoch"]:
+        return "stale" if isinstance(detail.get("historyEpoch"), str) and detail["historyEpoch"] else "pending"
     return "matched"
 
 
@@ -406,45 +393,44 @@ def observe(api, ledger):
                                    and t.get("historyEpoch", last["historyEpoch"]) == last["historyEpoch"]
                                    for batch in state["batches"] for t in batch.get("targets", []))
             if not seen_terminal and not batched_terminal:
-                inventory = api.inventory()
-                c = issue["correlation"]
-                target = inventory.get(c["sessionId"])
                 incident = quota_incident(issue, detail)
+                inventory = {}
+                inventory_pending = False
+                if not incident:
+                    try:
+                        inventory = api.inventory()
+                    except AuthDenied:
+                        raise
+                    except Exception:
+                        inventory_pending = True
                 if incident:
                     candidate = {"trigger": issue, "terminalKey": terminal_key,
                         "targetSessionId": detail["id"], "historyEpoch": last.get("historyEpoch"),
                         "historyRevision": last.get("historyRevision"), "incident": incident, "continuationIdentityVersion": 2}
                     active = next((b for b in reversed(state["batches"])
-                        if b["status"] in {"observed_only", "waiting_reset", "restarting"}
+                        if b["status"] in {"observed_only", "waiting_reset", "quota_recheck", "restarting"}
                         and b.get("targets") and all(t.get("incident") for t in b["targets"])), None)
                     if active is None:
                         state["batches"].append({"targets": [candidate], "workers": {}, "status": "observed_only"})
                     else:
                         active["targets"].append(candidate)
-                elif not target:
-                    # Ordinary recovery still needs the existing-worker restart
-                    # barrier. Offline is not proof that this terminal is stale.
-                    # Retain the issue; do not invent a new offline wake contract.
-                    continue
                 else:
                     candidate = {"trigger": issue, "terminalKey": terminal_key,
                         "targetSessionId": detail["id"], "historyEpoch": last.get("historyEpoch"),
                         "historyRevision": last.get("historyRevision"), "continuationIdentityVersion": 2}
                     active = next((b for b in reversed(state["batches"])
-                                   if b["status"] in {"observed_only", "waiting_reset", "restarting"}
+                                   if b["status"] in {"observed_only", "waiting_reset", "quota_recheck", "restarting"}
                                    and not any(t.get("incident") for t in b.get("targets", []))), None)
                     if active is not None and active["status"] == "restarting" and detail["id"] not in active["workers"]:
                         active = None  # New Session needs its own captured restart operation.
                     if active is None:
                         state["batches"].append({"targets": [candidate], "workers": inventory,
-                                                 "status": "observed_only"})
+                                                 "status": "observed_only", "inventoryPending": inventory_pending})
                     else:
+                        active['inventoryPending'] = active.get('inventoryPending', False) or inventory_pending
                         if active["status"] != "restarting":
                             active["workers"].update(inventory)
-                        if detail["id"] in active["workers"]:
-                            active["targets"].append(candidate)
-                        else:
-                            outcome = "stale"
+                        active["targets"].append(candidate)
         state["seen"][iid] = {"outcome": outcome, "sessionId": detail.get("id"),
                               "terminalKey": (detail.get("lastResult") or {}).get("terminalKey"),
                               "historyEpoch": (detail.get("lastResult") or {}).get("historyEpoch")}
@@ -458,7 +444,13 @@ def inspect_quota(ledger, bridge, now=time.time):
     """Sample through the existing read-only bridge; never issue a switch."""
     from packages.automation.quota_provider import sample
 
-    actionable = [b for b in ledger.data["batches"] if b["status"] in {"observed_only", "waiting_reset"}]
+    actionable = [b for b in ledger.data["batches"] if b["status"] in {"observed_only", "waiting_reset", "quota_recheck"}]
+    # A new target must not cause a second global switch command while this
+    # ledger still has a recoverable, unconfirmed original switch.
+    if any(b.get('quotaReviewRequired') and (b.get('switch') or {}).get('status') == 'unknown'
+           for b in actionable):
+        for batch in actionable:
+            batch['quotaReviewRequired'] = True
     if not actionable:
         return {"decision": "none"}
     waiting = [b for b in actionable if b["status"] == "waiting_reset"]
@@ -469,47 +461,48 @@ def inspect_quota(ledger, bridge, now=time.time):
     _, snapshot = sample(bridge, disabled, now, time.monotonic() + 30)
     decision = choose(snapshot, now())
     for batch in ledger.data["batches"]:
-        if batch["status"] in {"observed_only", "waiting_reset"}:
+        if batch["status"] in {"observed_only", "waiting_reset", "quota_recheck"}:
             if batch["status"] == "waiting_reset" and now() < batch["quotaDecision"]["until"]:
                 continue
             batch["quotaDecision"] = decision
             batch["quotaCheckedAt"] = now()
-            batch["status"] = "waiting_reset" if decision["decision"] == "wait" else "observed_only"
+            if decision['decision'] == 'wait':
+                batch['status'] = 'waiting_reset'
+            elif batch.get('quotaReviewRequired') and decision['decision'] != 'current':
+                batch['status'] = 'quota_recheck'
+            else:
+                batch['status'] = 'observed_only'
     ledger.save()
     return decision
 
 
-def _latest_limit_terminal(detail, target):
-    """Check the current business terminal, ignoring report-only revisions."""
-    last = detail.get("lastResult")
-    trigger = target.get("trigger") if isinstance(target, dict) else None
-    expected = trigger.get("correlation") if isinstance(trigger, dict) else None
-    diagnostic = last.get("reportDiagnostic") if isinstance(last, dict) else None
-    issue = diagnostic.get("runtimeIssue") if isinstance(diagnostic, dict) else None
-    correlation = issue.get("correlation") if isinstance(issue, dict) else None
-    if (detail.get("id") != target.get("targetSessionId") or detail.get("adapter") != "codex"
-            or detail.get("historyEpoch") != target.get("historyEpoch")
-            or not isinstance(last, dict) or last.get("status") != "error"
-            or last.get("terminalKey") != target.get("terminalKey")
-            or not isinstance(issue, dict) or issue.get("issueId") != (trigger or {}).get("issueId")
-            or ("adapter" in issue and issue.get("adapter") != "codex")
-            or ("classification" in issue and issue.get("classification") != "codex_quota_exhausted")
-            or ("confidence" in issue and issue.get("confidence") != "structured")
-            or not isinstance(expected, dict)
-            or not isinstance(correlation, dict)):
-        return False
-    for key in ("sessionId", "workerId", "generation", "executionSeq", "taskSeq", "taskId", "runtimeEpoch"):
-        if key in expected and correlation.get(key) != expected.get(key):
-            return False
-        if key in expected and key in last and last.get(key) != expected.get(key):
-            return False
-    return True
+def _target_outcome(detail, target):
+    """Prove replacement separately from an incomplete/untrusted projection."""
+    if detail.get('id') != target.get('targetSessionId'):
+        return 'pending'
+    epoch = detail.get('historyEpoch')
+    if isinstance(epoch, str) and epoch and epoch != target.get('historyEpoch'):
+        return 'superseded'
+    last = detail.get('lastResult')
+    if not isinstance(last, dict) or epoch != target.get('historyEpoch'):
+        return 'pending'
+    key = last.get('terminalKey')
+    if (isinstance(key, str) and key and last.get('historyEpoch') == epoch
+            and last.get('status') in {'done', 'error', 'cancelled'}
+            and (key != target.get('terminalKey') or last['status'] != 'error')):
+        return 'superseded'
+    trigger = target.get('trigger')
+    if not isinstance(trigger, dict) or not isinstance(trigger.get('correlation'), dict):
+        return 'pending'
+    return 'matched' if key == target.get('terminalKey') and correlate(trigger, detail) == 'matched' else 'pending'
 
 
-def _continuation_safe(detail, target):
-    return (_latest_limit_terminal(detail, target)
-            and detail.get("queuePaused") is False
-            and detail.get("illegalOffline") is False)
+def _require_quota_review(batch, reason):
+    """Retain effect facts; next scan may only reconfirm current usable quota."""
+    batch['status'] = 'quota_recheck'
+    batch['quotaReviewRequired'] = True
+    batch['quotaReviewReason'] = reason
+    batch['quotaDecision'] = {'decision': 'unknown'}
 
 
 def reconcile(api, bridge, ledger, now=time.time):
@@ -525,7 +518,8 @@ def reconcile(api, bridge, ledger, now=time.time):
             except Exception:
                 current = None
             batch["switchReadback"] = current
-            batch["status"] = "unknown"
+            batch.setdefault('switch', {})['status'] = 'unknown'
+            _require_quota_review(batch, 'interrupted_switch')
             ledger.save()
             continue
         if status == "observed_only":
@@ -536,6 +530,10 @@ def reconcile(api, bridge, ledger, now=time.time):
             checked = batch.get("quotaCheckedAt")
             if type(checked) not in (int, float) or not 0 <= now() - checked <= MAX_AGE:
                 batch["quotaDecision"] = {"decision": "unknown"}
+                ledger.save()
+                continue
+            if kind == 'switch' and batch.get('quotaReviewRequired'):
+                _require_quota_review(batch, 'current_account_not_usable')
                 ledger.save()
                 continue
             if kind == "switch":
@@ -555,11 +553,15 @@ def reconcile(api, bridge, ledger, now=time.time):
                         batch["switch"]["readback"] = bridge.read_only("list", {"app": "codex"}).get("currentProviderId")
                     except Exception:
                         pass
-                    batch["status"] = "unknown"
+                    _require_quota_review(batch, 'switch_response_unknown')
                     ledger.save()
                     continue
             else:
-                batch["switch"] = {"status": "not_required", "provider": decision["provider"]}
+                batch.setdefault('switch', {"status": "not_required", "provider": decision["provider"]})
+            # A fresh usable current-account observation is not a receipt for
+            # any past switch. Never rewrite that command's unknown outcome.
+            batch['accountConfirmation'] = {'provider': decision['provider'], 'quotaCheckedAt': checked}
+            batch['quotaReviewRequired'] = False
             batch["status"] = "restarting"
             batch["provider"] = decision["provider"]
             ledger.save()
@@ -567,112 +569,133 @@ def reconcile(api, bridge, ledger, now=time.time):
             continue
         try:
             if bridge.read_only("list", {"app": "codex"}).get("currentProviderId") != batch.get("provider"):
-                batch["status"] = "unknown"
+                _require_quota_review(batch, 'current_account_changed')
                 ledger.save()
                 continue
         except Exception:
-            batch["status"] = "unknown"
+            _require_quota_review(batch, 'current_account_read_failed')
             ledger.save()
             continue
+        if batch.get('inventoryPending'):
+            try:
+                batch['workers'].update(api.inventory())
+                batch['inventoryPending'] = False
+                ledger.save()
+            except AuthDenied:
+                raise
+            except Exception:
+                pass
         for sid, worker in batch["workers"].items():
             record = worker.setdefault("restart", {"status": "ready"})
-            if record["status"] == "ready":
-                live = api.inventory().get(sid)
-                if not live:
-                    record["status"] = "skipped_changed"
+            try:
+                if record["status"] == "ready":
+                    live = api.inventory().get(sid)
+                    if not live:
+                        record["status"] = "skipped_changed"
+                        ledger.save()
+                        continue
+                    worker.update(live)
+                    # Worker labels/generations are runtime-local ownership facts,
+                    # not Session/terminal business identities. Original operations
+                    # retain their own dispatching/unknown latch in this ledger.
+                    prior = api.restart_state(sid)
+                    if isinstance(prior, dict) and (prior.get("sessionId") != sid
+                            or prior.get("status") in {"pending", "restarting"}):
+                        record["status"] = "unknown"
+                        ledger.save()
+                        continue
+                    record["status"] = "dispatching"
                     ledger.save()
-                    continue
-                worker.update(live)
-                # Worker labels/generations are runtime-local ownership facts,
-                # not Session/terminal business identities. Original operations
-                # retain their own dispatching/unknown latch in this ledger.
-                prior = api.restart_state(sid)
-                if isinstance(prior, dict) and (prior.get("sessionId") != sid
-                        or prior.get("status") in {"pending", "restarting"}):
-                    record["status"] = "unknown"
-                    ledger.save()
-                    continue
-                record["status"] = "dispatching"
-                ledger.save()
-                try:
-                    result = api.restart(sid)
-                except AuthDenied:
-                    record["status"] = "unknown"
-                    ledger.save()
-                    raise
-                except Exception:
-                    record["status"] = "unknown"
                     try:
-                        record["observedReceipt"] = api.restart_state(sid)
+                        result = api.restart(sid)
                     except AuthDenied:
+                        record["status"] = "unknown"
                         ledger.save()
                         raise
                     except Exception:
-                        pass
+                        record["status"] = "unknown"
+                        try:
+                            record["observedReceipt"] = api.restart_state(sid)
+                        except AuthDenied:
+                            ledger.save()
+                            raise
+                        except Exception:
+                            pass
+                        ledger.save()
+                        continue
+                    receipt = result.get("delayedRestart")
+                    if (not isinstance(receipt, dict) or receipt.get("sessionId") != sid
+                            or receipt.get("action") != "restart"
+                            or not isinstance(receipt.get("workerId"), str) or not receipt["workerId"]
+                            or type(receipt.get("generation")) is not int
+                            or type(receipt.get("revision")) is not int
+                            or receipt.get("status") not in {"pending", "restarting", "completed"}):
+                        record["status"] = "unknown"
+                    else:
+                        # Pan captures the current Worker when it accepts the Session request.
+                        worker.update(workerId=receipt["workerId"], generation=receipt["generation"])
+                        record.update(status="accepted", acceptedReceipt=receipt)
                     ledger.save()
-                    continue
-                receipt = result.get("delayedRestart")
-                if (not isinstance(receipt, dict) or receipt.get("sessionId") != sid
-                        or receipt.get("action") != "restart"
-                        or not isinstance(receipt.get("workerId"), str) or not receipt["workerId"]
-                        or type(receipt.get("generation")) is not int
-                        or type(receipt.get("revision")) is not int
-                        or receipt.get("status") not in {"pending", "restarting", "completed"}):
+                if record["status"] == "dispatching":
+                    # The response was lost before the original receipt was stored.
+                    record["observedReceipt"] = api.restart_state(sid)
                     record["status"] = "unknown"
-                else:
-                    # Pan captures the current Worker when it accepts the Session request.
-                    worker.update(workerId=receipt["workerId"], generation=receipt["generation"])
-                    record.update(status="accepted", acceptedReceipt=receipt)
-                ledger.save()
-            if record["status"] == "dispatching":
-                # The response was lost before the original receipt was stored.
-                record["observedReceipt"] = api.restart_state(sid)
-                record["status"] = "unknown"
+                    ledger.save()
+            except AuthDenied:
+                raise
+            except Exception:
+                record['status'] = 'unknown'
                 ledger.save()
         for target in batch["targets"]:
-            if target.get("continuation") is not None:
+            prior = target.get('continuation') or {}
+            if (prior.get('status') == 'queued' and prior.get('queueItemId')) or target.get('resolution') == 'superseded':
                 continue
-            sid = target["targetSessionId"]
-            worker = batch["workers"].get(sid, {})
-            restart = worker.get("restart", {})
-            if not target.get("incident") and restart.get("status") not in {"accepted", "completed"}:
-                continue
-            detail = api.session(sid)
-            if (not target.get("incident") and not _continuation_safe(detail, target)
-                    or target.get("incident") and (quota_incident(target["trigger"], detail) != target["incident"]
-                        or not _latest_limit_terminal(detail, target) or detail.get("queuePaused") is not False)):
-                target["continuation"] = {"status": "skipped_changed_or_blocked"}
+            sid = target['targetSessionId']
+            outcome = _target_outcome(api.session(sid), target)
+            if outcome == 'superseded':
+                # Keep any unknown original effect intact for reconciliation.
+                target['resolution'] = 'superseded'
                 ledger.save()
                 continue
-            identity = sid + "\0" + target["terminalKey"]
-            if target.get("continuationIdentityVersion") == 2:
-                identity = sid + "\0" + target["historyEpoch"] + "\0" + target["terminalKey"]
-            key = "codex-limit:" + hashlib.sha256(identity.encode()).hexdigest()
-            target["continuation"] = {"status": "dispatching", "clientMessageId": key}
+            if prior:
+                if prior.get('status') == 'dispatching':
+                    prior['status'] = 'unknown'
+                    ledger.save()
+                continue  # No existing restricted API can query this receipt.
+            if outcome != 'matched':
+                continue
+            detail = api.session(sid)
+            if _target_outcome(detail, target) != 'matched':
+                continue  # This re-read narrows, but cannot eliminate, the Wake race.
+            if target.get('incident'):
+                if quota_incident(target['trigger'], detail) != target['incident']:
+                    continue  # No authority over a restored/replaced incident.
+            elif detail.get('illegalOffline') is not False:
+                continue  # Ordinary Wake would authorize a different Illegal.
+            material = sid + "\0" + target['terminalKey']
+            if target.get('continuationIdentityVersion') == 2:
+                material = sid + "\0" + target['historyEpoch'] + "\0" + target['terminalKey']
+            key = 'codex-limit:' + hashlib.sha256(material.encode()).hexdigest()
+            target['continuation'] = {'status':'dispatching', 'clientMessageId':key}
             ledger.save()
             try:
-                result = (api.enqueue_continuation(sid, key, target["incident"]) if target.get("incident")
+                result = (api.enqueue_continuation(sid, key, target['incident']) if target.get('incident')
                           else api.enqueue_continuation(sid, key))
             except AuthDenied:
-                target["continuation"]["status"] = "unknown"
+                target['continuation']['status'] = 'unknown'
                 ledger.save()
                 raise
             except Exception:
-                target["continuation"]["status"] = "unknown"
+                target['continuation']['status'] = 'unknown'
                 ledger.save()
                 continue
-            target["continuation"]["status"] = "queued" if result.get("status") == "queued" and isinstance(result.get("queueItemId"), str) and bool(result["queueItemId"]) else "unknown"
-            if target["continuation"]["status"] == "queued":
-                target["continuation"]["queueItemId"] = result.get("queueItemId")
+            target['continuation']['status'] = 'queued' if result.get('status') == 'queued' and isinstance(result.get('queueItemId'), str) and result['queueItemId'] else 'unknown'
+            if target['continuation']['status'] == 'queued':
+                target['continuation']['queueItemId'] = result['queueItemId']
             ledger.save()
-        # A dispatching send is uncertain after a process crash. Never replay it.
-        for target in batch["targets"]:
-            if (target.get("continuation") or {}).get("status") == "dispatching":
-                target["continuation"]["status"] = "unknown"
-                ledger.save()
-        if all(w.get("restart", {}).get("status") not in {"ready", "dispatching"}
-               for w in batch["workers"].values()):
-            batch["status"] = "settled"
+        if all((t.get('continuation') or {}).get('status') == 'queued' and (t.get('continuation') or {}).get('queueItemId')
+               or t.get('resolution') == 'superseded' for t in batch['targets']):
+            batch['status'] = 'settled'
             ledger.save()
 
 
@@ -693,10 +716,12 @@ def preflight_ledger(state):
         restart = [w.get('restart', {}).get('status') for w in batch.get('workers', {}).values()]
         continuation = [t.get('continuation', {}).get('status') for t in batch.get('targets', [])
                         if isinstance(t.get('continuation'), dict)]
-        if (batch.get('status') in {'unknown', 'switching', 'identity_conflict'}
+        if (batch.get('status') in {'unknown', 'switching', 'quota_recheck', 'identity_conflict'}
+                or (batch.get('switch') or {}).get('status') == 'unknown'
                 or any(s in {'unknown', 'unknown_duplicate', 'dispatching'} for s in restart + continuation)):
             unresolved.append({'batchIndex': index, 'status': batch.get('status'),
-                               'restartStatuses': restart, 'continuationStatuses': continuation})
+                               'restartStatuses': restart, 'continuationStatuses': continuation,
+                               'switchStatus': (batch.get('switch') or {}).get('status')})
     return {'version': state['version'], 'cursor': state['cursor'],
             'pendingCount': len(state['pending']), 'batchCount': len(state['batches']),
             'pendingIssueIds': list(state['pending']), 'unresolvedBatches': unresolved,
@@ -712,6 +737,7 @@ def main(argv=None):
     parser.add_argument('--script-profile', help='named local IPC profile')
     parser.add_argument('--script-data-dir', type=Path, help='Pan data root for script profile and IPC locator')
     parser.add_argument("--preflight-ledger", action="store_true", help="read-only historical reconciliation list; no network or writes")
+    parser.add_argument('--start-after', type=int, help='explicit takeover Event cursor for a new ledger only')
     parser.add_argument("--execute", action="store_true", help="enable ledger and account/Worker effects")
     args = parser.parse_args(argv)
     if args.preflight_ledger:
@@ -731,7 +757,12 @@ def main(argv=None):
         parser.error('--script-profile requires --script-data-dir and excludes --api')
     try:
         with ledger_lock(args.ledger, args.execute):
+            if args.start_after is not None and (args.start_after < 0 or args.ledger.exists()):
+                raise Uncertain('--start-after requires a new ledger and nonnegative cursor')
             ledger = Ledger(args.ledger, args.execute)
+            if args.start_after is not None:
+                ledger.data['cursor'] = args.start_after
+                ledger.save()
             # Do not pass the user's Bearer to the cc-switch child process.
             bearer = os.environ.pop("PAN_ROTATION_BEARER", None)
             if args.script_profile:

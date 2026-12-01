@@ -10,6 +10,10 @@ def emit(obj):
 root = Path(os.getcwd())
 log = root / 'rotation-native-rpc.jsonl'
 marker = root / 'rotation-limit-emitted'
+provider_file = Path(os.environ['PAN_E2E_DATA_ROOT']) / 'synthetic-provider' / 'current.json'
+# Bind the synthetic account at process launch, so an old process cannot
+# falsely claim it adopted an account switched later.
+account_at_launch = json.loads(provider_file.read_text()) if provider_file.exists() else 'synthetic-a'
 for line in sys.stdin:
     msg = json.loads(line)
     method, req = msg.get('method'), msg.get('id')
@@ -20,7 +24,7 @@ for line in sys.stdin:
     elif method == 'turn/start':
         text = (msg.get('params',{}).get('input') or [{}])[0].get('text','')
         with log.open('a', encoding='utf-8') as out:
-            out.write(json.dumps({'pid':os.getpid(),'text':text})+'\n')
+            out.write(json.dumps({'pid':os.getpid(),'text':text,'syntheticAccount':account_at_launch})+'\n')
         emit({'id':req, 'result':{'turn':{'id':'owned-turn'}}})
         emit({'method':'turn/started','params':{'threadId':'owned-thread','turn':{'id':'owned-turn'}}})
         if not marker.exists():
