@@ -7,8 +7,17 @@ import type { Session, Workspace } from '@/types';
  */
 export type SpecialFilterId = 'subagent' | 'metaagent' | 'running' | 'idle' | 'held' | 'offline' | 'illegal' | 'unread' | 'queue';
 
+/**
+ * Display-only grouping of the special filters in the Session filter menu.
+ * Filtering semantics ignore this: every id keeps its original predicate and
+ * the selection set keeps the same ids, so persistence is unchanged.
+ */
+export type SpecialFilterGroupId = 'identity' | 'state' | 'queue';
+
 export interface SpecialFilterOption {
   id: SpecialFilterId;
+  /** Second-level menu group that renders this option. */
+  group: SpecialFilterGroupId;
   /** List-label shown in the filter menu (English UI, consistent with the app). */
   label: string;
   /** One-line hint rendered under the label. */
@@ -18,46 +27,55 @@ export interface SpecialFilterOption {
 export const SPECIAL_FILTERS: SpecialFilterOption[] = [
   {
     id: 'subagent',
+    group: 'identity',
     label: 'Has subagent',
     description: 'Session manages at least one other session',
   },
   {
     id: 'metaagent',
+    group: 'identity',
     label: 'Is MetaAgent',
     description: 'Session mounts the pan MCP server',
   },
   {
     id: 'running',
+    group: 'state',
     label: 'Running state',
     description: 'Actual Worker runtime status is running',
   },
   {
     id: 'idle',
+    group: 'state',
     label: 'Idle state',
     description: 'Actual Worker runtime status is idle',
   },
   {
     id: 'held',
+    group: 'state',
     label: 'Held state',
     description: 'Actual Worker runtime status is held',
   },
   {
     id: 'offline',
+    group: 'state',
     label: 'Offline state',
     description: 'No active Worker on the session',
   },
   {
     id: 'illegal',
+    group: 'state',
     label: 'Illegal state',
     description: 'Legal state is running, but actual Worker status is not',
   },
   {
     id: 'unread',
+    group: 'queue',
     label: 'Has unread',
     description: 'Unread done count is greater than zero',
   },
   {
     id: 'queue',
+    group: 'queue',
     label: 'Has queued messages',
     description: 'Pending queue count is greater than zero',
   },

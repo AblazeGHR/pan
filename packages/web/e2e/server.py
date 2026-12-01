@@ -12,6 +12,7 @@ import json
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 
 import uvicorn
@@ -280,6 +281,37 @@ def main() -> None:
             {"type": "session.updated", "sessionId": session_id}
         )
         return {"ok": True, "lastLegalWorkerState": target.last_legal_worker_state}
+
+    @server_module.app.post("/__e2e/illegal-operation")
+    async def e2e_illegal_operation(payload: dict = Body(...)):
+        """Put one durable illegal operation into the Session's v2 ledger.
+
+        ``illegalOffline`` is derived from ``execution_operations`` only; the
+        legacy ``last_legal_worker_state`` route cannot produce it. This writes
+        the same ledger shape a failed foreground run leaves behind, then
+        broadcasts the product's ``session.updated`` so the real projection,
+        refresh and card rendering paths stay under test.
+        """
+        session_id = str(payload["sessionId"])
+        target = session_store.get(session_id)
+        if target is None:
+            return {"ok": False, "error": "session not found"}
+        operation_id = "e2e-illegal-operation"
+        target.operation_revision = int(getattr(target, "operation_revision", 0) or 0) + 1
+        target.execution_operations[operation_id] = {
+            "id": operation_id,
+            "kind": "foreground",
+            "state": "illegal",
+            "safeTerminal": False,
+            "admittedRevision": target.operation_revision,
+            "startedAt": time.time(),
+            "reason": "e2e-illegal-fixture",
+        }
+        session_store.save(target)
+        await server_module.broadcast(
+            {"type": "session.updated", "sessionId": session_id}
+        )
+        return {"ok": True, "illegalOffline": True}
 
     RUNTIME.mkdir(parents=True, exist_ok=True)
     # Identity of THIS process, published both on disk and over the port it

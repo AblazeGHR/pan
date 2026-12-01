@@ -1,8 +1,10 @@
 /* global console, localStorage, process, document, innerWidth */
 // Real-browser E2E for the Session filter menu: viewport-constrained scrollable
-// window, collapsible Adapter/State second-level groups, multi-select with
-// OR-in-group / AND-across-groups semantics, clear, count, keyboard and
-// Escape/outside-click behavior, at desktop and 390px viewports.
+// window, four collapsible second-level groups (Adapter / Identity / State /
+// Queuing & unread), State status dots that mirror the Session card's
+// WorkerDot, multi-select with OR-in-group / AND-across-groups semantics,
+// clear, count, keyboard and Escape/outside-click behavior, at desktop and
+// 390px viewports.
 //
 // Runs against the isolated e2e/server.py instance: real FastAPI routes, real
 // /ws broadcast path, real React build, real product API fixtures. Adapter
@@ -13,6 +15,7 @@
 // assertion below judges the real product behavior.
 
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
@@ -21,6 +24,13 @@ const baseURL = process.env.PAN_E2E_BASE_URL || 'http://127.0.0.1:8765';
 const runtime = process.env.PAN_E2E_RUNTIME || path.resolve('test-results/pan-e2e-session-filter-menu');
 const artifacts = path.join(runtime, 'artifacts');
 await fs.mkdir(artifacts, { recursive: true });
+
+// The real server is default-deny: provision a disposable isolated
+// administrator key (never a bypass) and log every browser context in
+// through the product login route.
+const userKey = process.env.PAN_E2E_USER_KEY || randomBytes(24).toString('hex');
+await fs.mkdir(path.join(runtime, 'automation'), { recursive: true });
+await fs.writeFile(path.join(runtime, 'automation', 'user.key'), userKey, 'ascii');
 
 assert.ok(!/:8767|:8768/.test(baseURL), `refusing protected service ports: ${baseURL}`);
 
@@ -48,6 +58,13 @@ async function openPage(viewport) {
     }
   });
   await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
+  // Real login through the product route; the Cookie lands in this context's
+  // jar and authenticates both the page and page.request API calls.
+  const login = await context.request.post(`${baseURL}/api/automation/login`, {
+    headers: { Origin: baseURL },
+    data: { key: userKey },
+  });
+  assert.equal(login.ok(), true, `isolated login failed: ${login.status()} ${await login.text()}`);
   // panE2E exposes the read-only UI-store inspection seam for store-level
   // assertions (the same seam the workspace E2E family uses).
   await page.goto(`${baseURL}/react/?panE2E=1`);
@@ -86,6 +103,9 @@ async function runCase(name, viewport, body) {
 
 async function api(page, route, options = {}) {
   const response = await page.request[options.method ?? 'get'](`${baseURL}${route}`, {
+    // Authenticated writes on the real server require a same-origin request,
+    // exactly like the product UI's fetch calls.
+    headers: { Origin: baseURL },
     data: options.body,
   });
   assert.equal(response.ok(), true, `${options.method ?? 'GET'} ${route} failed: ${response.status()}`);
@@ -136,6 +156,16 @@ async function clearWorkerStatus(page, sessionId) {
   });
 }
 
+/** Build one real manager relation through the product claim route. */
+async function claimSession(page, managerName, managedName) {
+  const managerId = await sessionIdOf(page, managerName);
+  const managedId = await sessionIdOf(page, managedName);
+  await api(page, '/api/claim', {
+    method: 'post',
+    body: { managerId, sessionId: managedId },
+  });
+}
+
 // ── Fixtures: one session per adapter, created via the real product route ──
 // The API validates session names as ^\S+$ (no whitespace), so fixtures use
 // hyphenated names; the seeded server fixtures keep their spaced names.
@@ -164,6 +194,22 @@ async function seedAdapterFixtures(page) {
   // session.created broadcasts reach the live client; wait for the cards.
   await page.locator('[data-session-card-id]').filter({ hasText: 'Filter-Codex-One' }).first()
     .waitFor({ state: 'visible' });
+}
+
+/** Manager + managed fixtures through the real create/claim routes. */
+async function seedIdentityFixtures(page) {
+  for (const name of ['Filter-Manager', 'Filter-Managed']) {
+    const { sessions } = await api(page, '/api/sessions?summary=1');
+    if (sessions.some((item) => item.name === name)) continue;
+    const created = await api(page, '/api/sessions', {
+      method: 'post',
+      body: { name, adapter: 'cbc', mcpServers: [] },
+    });
+    assert.ok(created.id, `create ${name} failed: ${JSON.stringify(created)}`);
+  }
+  await claimSession(page, 'Filter-Manager', 'Filter-Managed');
+  await card(page, 'Filter-Manager').waitFor({ state: 'visible' });
+  await card(page, 'Filter-Managed').waitFor({ state: 'visible' });
 }
 
 // ── UI helpers ──
@@ -237,6 +283,46 @@ function uiStoreState(page) {
   });
 }
 
+function cardDot(page, name) {
+  return card(page, name).locator('span.inline-block.w-2.h-2.rounded-full').first();
+}
+
+function menuStateDot(page, id) {
+  return page.locator(`[data-testid="session-filter-dot-${id}"] span`).first();
+}
+
+async function dotFacts(locator) {
+  return locator.evaluate((el) => {
+    const style = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    return {
+      classes: el.className,
+      background: style.backgroundColor,
+      width: box.width,
+      height: box.height,
+      borderRadius: style.borderRadius,
+    };
+  });
+}
+
+/**
+ * The State option's dot must be the exact component/style/colour the Session
+ * card renders for the same worker state. Wait for the card to reflect the
+ * broadcast first, then compare computed facts (class list, colour, size).
+ */
+async function expectDotMatchesCard(page, name, stateId, expectedColorClass) {
+  await page.waitForFunction(
+    ({ name, expectedColorClass }) => {
+      const target = [...document.querySelectorAll('[data-session-card-id]')]
+        .find((el) => el.textContent?.includes(name));
+      const dot = target?.querySelector('span.inline-block.w-2.h-2.rounded-full');
+      return !!dot && dot.className.includes(expectedColorClass);
+    },
+    { name, expectedColorClass },
+  );
+  assert.deepEqual(await dotFacts(menuStateDot(page, stateId)), await dotFacts(cardDot(page, name)));
+}
+
 /** The menu panel must never leave the viewport (either axis). */
 async function assertMenuInsideViewport(page) {
   const viewport = page.viewportSize();
@@ -260,14 +346,22 @@ await runCase('desktop menu structure and viewport constraint', DESKTOP, async (
   await openFilterMenu(page);
   assert.equal(await filterTrigger(page).getAttribute('aria-expanded'), 'true');
 
-  // Two collapsible second-level groups: Adapter collapsed, State expanded
-  // (the pre-existing filters stay immediately available).
+  // Four collapsible second-level groups: Adapter collapsed, the pre-existing
+  // special filters expanded so they stay immediately available.
   assert.equal(await groupHeader(page, 'adapter').getAttribute('aria-expanded'), 'false');
+  assert.equal(await groupHeader(page, 'identity').getAttribute('aria-expanded'), 'true');
   assert.equal(await groupHeader(page, 'state').getAttribute('aria-expanded'), 'true');
+  assert.equal(await groupHeader(page, 'queue').getAttribute('aria-expanded'), 'true');
   assert.equal(await groupHeader(page, 'adapter').textContent(), 'Adapter');
+  assert.equal(await groupHeader(page, 'identity').textContent(), 'Identity');
   assert.equal(await groupHeader(page, 'state').textContent(), 'State');
+  assert.equal(await groupHeader(page, 'queue').textContent(), 'Queuing & unread');
   assert.equal(await page.locator('#session-filter-adapter-items').count(), 0);
-  assert.equal(await page.locator('#session-filter-state-items [role="menuitemcheckbox"]').count(), 6);
+  // Identity 2 + State 5 + Queuing & unread 2 — the original nine options,
+  // only regrouped; State keeps exclusively the five worker states.
+  assert.equal(await page.locator('#session-filter-identity-items [role="menuitemcheckbox"]').count(), 2);
+  assert.equal(await page.locator('#session-filter-state-items [role="menuitemcheckbox"]').count(), 5);
+  assert.equal(await page.locator('#session-filter-queue-items [role="menuitemcheckbox"]').count(), 2);
 
   await assertMenuInsideViewport(page);
   await closeFilterMenu(page);
@@ -288,8 +382,10 @@ await runCase('desktop adapter options derive from the live session list', DESKT
     await page.locator('#session-filter-adapter-items [role="menuitemcheckbox"]').count(),
     5,
   );
-  // The State group keeps its six pre-existing filters.
-  assert.equal(await page.locator('#session-filter-state-items [role="menuitemcheckbox"]').count(), 6);
+  // The special-filter groups keep their original nine options.
+  assert.equal(await page.locator('#session-filter-identity-items [role="menuitemcheckbox"]').count(), 2);
+  assert.equal(await page.locator('#session-filter-state-items [role="menuitemcheckbox"]').count(), 5);
+  assert.equal(await page.locator('#session-filter-queue-items [role="menuitemcheckbox"]').count(), 2);
   await closeFilterMenu(page);
 });
 
@@ -373,6 +469,80 @@ await runCase('desktop adapter and state filters combine with AND', DESKTOP, asy
   await closeFilterMenu(page);
 });
 
+// ── Case 4b: Identity / Queuing groups filter real fixture facts ──
+
+await runCase('desktop identity and queuing groups filter real fixture facts', DESKTOP, async (page) => {
+  await seedAdapterFixtures(page);
+  await seedIdentityFixtures(page);
+  await openFilterMenu(page);
+
+  // Identity: the real manager relation. The manager matches; its managed
+  // child and every unrelated session drop out.
+  await groupItem(page, 'Has subagent').click();
+  await card(page, 'Filter-Manager').waitFor({ state: 'visible' });
+  await expectHidden(card(page, 'Filter-Managed'));
+  await expectHidden(card(page, 'Alpha Session'));
+  assert.deepEqual((await uiStoreState(page)).specialFilters, ['subagent']);
+  await groupItem(page, 'Has subagent').click();
+
+  // No fixture mounts the pan MCP server: the real MetaAgent predicate matches
+  // nothing, and clearing restores the list.
+  await groupItem(page, 'Is MetaAgent').click();
+  await page.getByText('No matching sessions').waitFor({ state: 'visible' });
+  await groupItem(page, 'Is MetaAgent').click();
+  await card(page, 'Alpha Session').waitFor({ state: 'visible' });
+
+  // Queuing & unread: the same durable projections the cards consume.
+  const kimiId = await sessionIdOf(page, 'Filter-Kimi-One');
+  await api(page, '/__e2e/unread', { method: 'post', body: { sessionId: kimiId, advance: 1 } });
+  await groupItem(page, 'Has unread').click();
+  await card(page, 'Filter-Kimi-One').waitFor({ state: 'visible' });
+  await expectHidden(card(page, 'Alpha Session'));
+  assert.deepEqual((await uiStoreState(page)).specialFilters, ['unread']);
+  await groupItem(page, 'Has unread').click();
+
+  const opencodeId = await sessionIdOf(page, 'Filter-Opencode-One');
+  await api(page, '/__e2e/queue', { method: 'post', body: { sessionId: opencodeId, count: 1 } });
+  await groupItem(page, 'Has queued messages').click();
+  await card(page, 'Filter-Opencode-One').waitFor({ state: 'visible' });
+  await expectHidden(card(page, 'Alpha Session'));
+  assert.deepEqual((await uiStoreState(page)).specialFilters, ['queue']);
+  await groupItem(page, 'Has queued messages').click();
+  await closeFilterMenu(page);
+});
+
+// ── Case 4c: State dots are the Session card's own WorkerDot ──
+
+await runCase('desktop state dots mirror the session card WorkerDot', DESKTOP, async (page) => {
+  await seedAdapterFixtures(page);
+  const runningId = await sessionIdOf(page, 'Filter-Codex-One');
+  const idleId = await sessionIdOf(page, 'Filter-Kimi-One');
+  const heldId = await sessionIdOf(page, 'Filter-Opencode-One');
+
+  await broadcastWorkerStatus(page, runningId, 'running');
+  await broadcastWorkerStatus(page, idleId, 'idle');
+  await broadcastWorkerStatus(page, heldId, 'held');
+  // Claude keeps no worker (offline).
+
+  await openFilterMenu(page);
+  await expectDotMatchesCard(page, 'Filter-Codex-One', 'running', 'bg-accent');
+  await expectDotMatchesCard(page, 'Filter-Kimi-One', 'idle', 'bg-success');
+  await expectDotMatchesCard(page, 'Filter-Opencode-One', 'held', 'bg-warning');
+  await expectDotMatchesCard(page, 'Filter-Claude-One', 'offline', 'bg-text-tertiary');
+
+  // A durable illegal operation makes the real projection emit
+  // illegalOffline=true; the same running card must flip to the danger colour.
+  await api(page, '/__e2e/illegal-operation', {
+    method: 'post',
+    body: { sessionId: runningId },
+  });
+  await expectDotMatchesCard(page, 'Filter-Codex-One', 'illegal', 'bg-danger');
+
+  // Exactly the five State options carry a dot; Identity / Queuing do not.
+  assert.equal(await page.locator('[data-testid^="session-filter-dot-"]').count(), 5);
+  await closeFilterMenu(page);
+});
+
 // ── Case 5: count badge + clear filters ──
 
 await runCase('desktop count badge and clear filters', DESKTOP, async (page) => {
@@ -446,6 +616,13 @@ await runCase('mobile 390px menu stays inside the viewport and filters', MOBILE,
   await page.getByRole('button', { name: '打开侧边栏', exact: true }).click();
   await openFilterMenu(page);
   await assertMenuInsideViewport(page);
+
+  // All four groups and the five State dots survive the narrow viewport.
+  for (const group of ['adapter', 'identity', 'state', 'queue']) {
+    await groupHeader(page, group).waitFor({ state: 'visible' });
+  }
+  assert.equal(await page.locator('[data-testid^="session-filter-dot-"]').count(), 5);
+  assert.equal(await page.locator('[data-testid="session-filter-dot-illegal"] span.bg-danger').count(), 1);
 
   await toggleGroup(page, 'adapter');
   await groupItem(page, 'kimi').click();

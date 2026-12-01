@@ -99,7 +99,9 @@ try {
             } catch { $ready = $false }
         }
         if ($ready) {
-            try { $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/api/sessions?summary=1" -TimeoutSec 2; $ready = ($response.StatusCode -eq 200) } catch { $ready = $false }
+            # Public health route: /api/sessions is default-deny until the
+            # browser logs in through /api/automation/login.
+            try { $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/api/health" -TimeoutSec 2; $ready = ($response.StatusCode -eq 200) } catch { $ready = $false }
         }
     } while (-not $ready -and (Get-Date) -lt $deadline)
     if (-not $ready) { throw "isolated Pan server did not become ready on $port; see $log and $err" }
