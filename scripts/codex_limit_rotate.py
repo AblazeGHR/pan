@@ -216,7 +216,7 @@ def correlate(issue, detail):
             or any(type(last.get(k)) is not int for k in ("generation", "executionSeq"))
             or (last.get("taskSeq") is not None and type(last["taskSeq"]) is not int)):
         # The worker may still be finishing and lastResult can be the previous run.
-        if detail.get("workerId") == c["workerId"] and detail.get("workerStatus") == "running":
+        if detail.get("workerStatus") == "running":
             return "pending"
         return "stale"
     if last.get("status") != "error" or not isinstance(last.get("terminalKey"), str) or not last["terminalKey"]:
@@ -346,6 +346,20 @@ def page(api, cursor):
     return rows, next_cursor
 
 
+def _seen_epoch(state, issue_id, seen):
+    """Resolve legacy metadata only from the exact retained original issue."""
+    if isinstance(seen.get("historyEpoch"), str) and seen["historyEpoch"]:
+        return seen["historyEpoch"]
+    linked = [target for batch in state["batches"] for target in batch.get("targets", [])
+              if target.get("targetSessionId") == seen.get("sessionId")
+              and target.get("terminalKey") == seen.get("terminalKey")
+              and (target.get("trigger") or {}).get("issueId") == issue_id]
+    epochs = {target.get("historyEpoch") for target in linked}
+    if len(epochs) == 1 and all(isinstance(epoch, str) and epoch for epoch in epochs):
+        return next(iter(epochs))
+    return None  # No exact evidence or conflicting evidence: never infer an epoch.
+
+
 def observe(api, ledger):
     state = ledger.data
     if state["cursor"] is None:
@@ -385,8 +399,11 @@ def observe(api, ledger):
             terminal_key = last["terminalKey"]
             # Several issue samples belonging to the same terminal count once.
             seen_terminal = any(v.get("terminalKey") == terminal_key and v.get("sessionId") == detail["id"]
-                                and v.get("outcome") != "stale" for v in state["seen"].values())
+                                and v.get("outcome") != "stale"
+                                and _seen_epoch(state, old_id, v) in {None, last["historyEpoch"]}
+                                for old_id, v in state["seen"].items())
             batched_terminal = any(t.get("terminalKey") == terminal_key and t.get("targetSessionId") == detail["id"]
+                                   and t.get("historyEpoch", last["historyEpoch"]) == last["historyEpoch"]
                                    for batch in state["batches"] for t in batch.get("targets", []))
             if not seen_terminal and not batched_terminal:
                 inventory = api.inventory()
@@ -396,7 +413,7 @@ def observe(api, ledger):
                 if incident:
                     candidate = {"trigger": issue, "terminalKey": terminal_key,
                         "targetSessionId": detail["id"], "historyEpoch": last.get("historyEpoch"),
-                        "historyRevision": last.get("historyRevision"), "incident": incident}
+                        "historyRevision": last.get("historyRevision"), "incident": incident, "continuationIdentityVersion": 2}
                     active = next((b for b in reversed(state["batches"])
                         if b["status"] in {"observed_only", "waiting_reset", "restarting"}
                         and b.get("targets") and all(t.get("incident") for t in b["targets"])), None)
@@ -404,15 +421,20 @@ def observe(api, ledger):
                         state["batches"].append({"targets": [candidate], "workers": {}, "status": "observed_only"})
                     else:
                         active["targets"].append(candidate)
-                elif not target or target["workerId"] != c["workerId"] or target["generation"] != c["generation"]:
-                    outcome = "stale"
+                elif not target:
+                    # Ordinary recovery still needs the existing-worker restart
+                    # barrier. Offline is not proof that this terminal is stale.
+                    # Retain the issue; do not invent a new offline wake contract.
+                    continue
                 else:
                     candidate = {"trigger": issue, "terminalKey": terminal_key,
                         "targetSessionId": detail["id"], "historyEpoch": last.get("historyEpoch"),
-                        "historyRevision": last.get("historyRevision")}
+                        "historyRevision": last.get("historyRevision"), "continuationIdentityVersion": 2}
                     active = next((b for b in reversed(state["batches"])
                                    if b["status"] in {"observed_only", "waiting_reset", "restarting"}
                                    and not any(t.get("incident") for t in b.get("targets", []))), None)
+                    if active is not None and active["status"] == "restarting" and detail["id"] not in active["workers"]:
+                        active = None  # New Session needs its own captured restart operation.
                     if active is None:
                         state["batches"].append({"targets": [candidate], "workers": inventory,
                                                  "status": "observed_only"})
@@ -424,7 +446,8 @@ def observe(api, ledger):
                         else:
                             outcome = "stale"
         state["seen"][iid] = {"outcome": outcome, "sessionId": detail.get("id"),
-                              "terminalKey": (detail.get("lastResult") or {}).get("terminalKey")}
+                              "terminalKey": (detail.get("lastResult") or {}).get("terminalKey"),
+                              "historyEpoch": (detail.get("lastResult") or {}).get("historyEpoch")}
         if len(state["seen"]) > MAX_PENDING:
             raise Uncertain("terminal identity capacity reached")
         del state["pending"][iid]
@@ -621,7 +644,10 @@ def reconcile(api, bridge, ledger, now=time.time):
                 target["continuation"] = {"status": "skipped_changed_or_blocked"}
                 ledger.save()
                 continue
-            key = "codex-limit:" + hashlib.sha256((sid + "\0" + target["terminalKey"]).encode()).hexdigest()
+            identity = sid + "\0" + target["terminalKey"]
+            if target.get("continuationIdentityVersion") == 2:
+                identity = sid + "\0" + target["historyEpoch"] + "\0" + target["terminalKey"]
+            key = "codex-limit:" + hashlib.sha256(identity.encode()).hexdigest()
             target["continuation"] = {"status": "dispatching", "clientMessageId": key}
             ledger.save()
             try:

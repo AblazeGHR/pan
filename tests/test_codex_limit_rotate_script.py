@@ -65,7 +65,8 @@ def test_filtered_ipc_pagination_existing_and_new_ledger(tmp_path):
     ledger.data['cursor'] = 4696
     rotate.observe(api, ledger)
     assert api.calls == [4696, 4796, 4896, 4900]
-    assert ledger.data['cursor'] == 4900 and 'new' in ledger.data['seen']
+    assert ledger.data['cursor'] == 4900 and 'new' in ledger.data['pending']
+    assert 'new' not in ledger.data['seen']  # Offline is unresolved, not stale.
     fresh = rotate.Ledger(tmp_path / 'new.json', True)
     api = FilteredIPC({0: pages[4696], **pages})
     rotate.observe(api, fresh)
@@ -953,3 +954,113 @@ def test_session_restart_inflight_or_wrong_receipt_stays_unknown(service, tmp_pa
     assert not any(path == '/api/sessions/wake' for path, _ in before)
     run_reconcile(api, RecoveryBridge(10, 10), rotate.Ledger(ledger.path, True))
     assert state['posts'] == before
+
+
+def test_session_latest_terminal_admitted_after_worker_replacement(service, tmp_path):
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / 'replacement.json', True)
+    rotate.observe(api, ledger)
+    event = issue('persisted-before-replacement')
+    state['details']['s1'] = detail(event)
+    state['details']['s1'].update(workerId='successor', workerStatus='idle')
+    state['workers'][0].update(workerId='successor', generation=9)
+    state['events'].append({'seq': 1, 'event': event})
+    rotate.observe(api, ledger)
+    assert ledger.data['seen'][event['id']]['outcome'] == 'matched'
+    assert len(ledger.data['batches']) == 1
+    rotate.inspect_quota(ledger, RecoveryBridge(10, 10), now=lambda: 1000)
+    run_reconcile(api, RecoveryBridge(10, 10), ledger)
+    assert ledger.data['batches'][0]['targets'][0]['continuation']['status'] == 'queued'
+    assert ledger.data['batches'][0]['workers']['s1']['restart']['acceptedReceipt']['workerId'] == 'successor'
+
+
+def test_unresolved_event_survives_replaced_running_worker():
+    event = issue()
+    value = detail(event)
+    value.update(workerId='replacement', workerStatus='running')
+    value['lastResult']['workerId'] = 'previous'
+    assert rotate.correlate(rotate.valid_issue(event), value) == 'pending'
+
+
+def test_offline_ordinary_issue_is_retained_until_existing_worker_available(service, tmp_path):
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / 'offline-ordinary.json', True)
+    rotate.observe(api, ledger)
+    event = issue('offline-event')
+    state['details']['s1'] = detail(event)
+    state['workers'] = []
+    state['events'].append({'seq': 1, 'event': event})
+    rotate.observe(api, ledger)
+    assert event['id'] in ledger.data['pending'] and event['id'] not in ledger.data['seen']
+    assert not ledger.data['batches'] and not state['posts']
+    state['workers'] = [{'sessionId': 's1', 'workerId': 'replacement', 'generation': 8, 'status': 'idle'}]
+    rotate.observe(api, ledger)
+    assert event['id'] not in ledger.data['pending'] and len(ledger.data['batches']) == 1
+
+
+@pytest.mark.parametrize('legacy_seen', [False, True])
+def test_reused_terminal_key_in_new_epoch_has_distinct_session_operation(service, tmp_path, legacy_seen):
+    api, state = service
+    bridge = RecoveryBridge(10, 10)
+    ledger = begin_recovery(api, state, tmp_path / 'epochs.json', bridge)
+    original = copy.deepcopy(ledger.data['batches'][0]['targets'][0]['continuation'])
+    if legacy_seen:
+        for row in ledger.data['seen'].values(): row.pop('historyEpoch', None)
+    event = issue('next-epoch-issue')
+    state['details']['s1'] = detail(event)
+    state['details']['s1']['historyEpoch'] = state['details']['s1']['lastResult']['historyEpoch'] = 'new-epoch'
+    state['events'].append({'seq': 2, 'event': event})
+    state['receipts']['s1']['status'] = 'completed'
+    state['receipts']['s2']['status'] = 'completed'
+    rotate.observe(api, ledger)
+    assert len(ledger.data['batches']) == 2
+    rotate.inspect_quota(ledger, bridge, now=lambda: 1000)
+    run_reconcile(api, bridge, ledger)
+    new = ledger.data['batches'][1]['targets'][0]['continuation']
+    assert new['status'] == 'queued' and new['clientMessageId'] != original['clientMessageId']
+    before = copy.deepcopy(state['posts'])
+    rotate.observe(api, ledger)
+    run_reconcile(api, bridge, ledger)
+    assert state['posts'] == before
+
+
+def test_new_session_during_active_restart_gets_separate_batch(service, tmp_path):
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / 'active.json', True)
+    rotate.observe(api, ledger)
+    ledger.data['batches'].append({'status': 'restarting', 'workers': {'s2': {
+        'workerId': 'w2', 'generation': 2, 'restart': {'status': 'unknown'}}},
+        'targets': [{'targetSessionId': 's2', 'terminalKey': 'other', 'continuation': {'status': 'unknown'}}]})
+    event = issue('arrived-during-restart')
+    state['details']['s1'] = detail(event)
+    state['events'].append({'seq': 1, 'event': event})
+    rotate.observe(api, ledger)
+    assert ledger.data['seen'][event['id']]['outcome'] == 'matched'
+    assert len(ledger.data['batches']) == 2
+    assert ledger.data['batches'][1]['targets'][0]['targetSessionId'] == 's1'
+    old = copy.deepcopy(ledger.data['batches'][0])
+    rotate.observe(api, ledger)
+    assert len(ledger.data['batches']) == 2 and ledger.data['batches'][0] == old
+    bridge = RecoveryBridge(10, 10)
+    rotate.inspect_quota(ledger, bridge, now=lambda: 1000)
+    run_reconcile(api, bridge, ledger)
+    assert ledger.data['batches'][1]['targets'][0]['continuation']['status'] == 'queued'
+    before = copy.deepcopy(state['posts'])
+    rotate.observe(api, ledger)
+    run_reconcile(api, bridge, rotate.Ledger(ledger.path, True))
+    assert state['posts'] == before
+
+
+@pytest.mark.parametrize('evidence', ['none', 'different-issue', 'same-epoch', 'conflicting-epochs'])
+def test_legacy_seen_epoch_requires_exact_consistent_original_evidence(evidence):
+    seen = {'sessionId': 's1', 'terminalKey': 'term1', 'outcome': 'matched'}
+    target = {'targetSessionId': 's1', 'terminalKey': 'term1', 'historyEpoch': 'history1',
+              'trigger': {'issueId': 'old-issue'}, 'continuation': {'status': 'unknown'}}
+    targets = [] if evidence == 'none' else [target]
+    if evidence == 'different-issue': target['trigger']['issueId'] = 'unrelated'
+    if evidence == 'conflicting-epochs': targets.append(dict(target, historyEpoch='conflict'))
+    state = {'batches': [{'targets': targets}], 'seen': {'old-issue': seen}}
+    before = copy.deepcopy(state)
+    resolved = rotate._seen_epoch(state, 'old-issue', seen)
+    assert resolved == ('history1' if evidence == 'same-epoch' else None)
+    assert state == before  # No legacy migration or unknown receipt rewrite.

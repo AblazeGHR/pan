@@ -81,6 +81,14 @@ def test_quota_illegal_to_same_incident_wake_consumed_once(tmp_path, monkeypatch
         if fault == "ordinary":
             h._wait_for(lambda: (api.session(sid).get("lastResult") or {}).get("status") == "error", timeout=30, label="ordinary quota terminal")
             live = next(w for w in request("GET", "/api/list")["workers"] if w["sessionId"] == sid)
+            persisted_terminal = api.session(sid)["lastResult"]
+            request("POST", f"/api/sessions/{sid}/worker/delayed-restart?existing_worker_only=true", {})
+            previous_worker = (live["workerId"], live["generation"])
+            def replacement():
+                rows = request("GET", "/api/list")["workers"]
+                return next((w for w in rows if w["sessionId"] == sid and (w["workerId"], w["generation"]) != previous_worker and w["status"] == "idle"), None)
+            live = h._wait_for(replacement, timeout=20, label="current Session Worker replaced before watcher intake")
+            assert api.session(sid)["lastResult"] == persisted_terminal
             retained["batches"][0]["workers"]["other-synthetic-session"].update(workerId=live["workerId"], generation=live["generation"])
             ledger_path.write_text(json.dumps(retained), encoding="utf-8")
         else:
