@@ -6,6 +6,7 @@ import {
   Folder,
   Layers,
   MoreHorizontal,
+  ArrowLeftRight,
   PanelLeft,
   PanelLeftClose,
   Pencil,
@@ -13,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { Modal } from '@/components/ui/Modal';
+import { showWorkspaceTransfer } from './WorkspaceTransfer';
 import { SearchInput } from '@/components/ui/SearchInput';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useAppSettingsStore } from '@/stores/appSettingsStore';
@@ -769,6 +771,14 @@ export function WorkspaceRail({
             >
               <CheckCheck size={12} className="text-text-tertiary" />
               Read all
+            </button>
+            <button
+              type="button"
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-text-primary transition-colors hover:bg-accent/20"
+              onClick={() => { showWorkspaceTransfer(menuFor.workspace); setMenuFor(null); }}
+            >
+              <ArrowLeftRight size={12} className="text-text-tertiary" />
+              导入 / 导出
             </button>
             <button
               type="button"
