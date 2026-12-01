@@ -560,17 +560,12 @@ def reconcile(api, bridge, ledger, now=time.time):
                     ledger.save()
                     continue
                 worker.update(live)
-                duplicate = any(other is not batch and any(
-                    item.get("workerId") == worker["workerId"] and item.get("generation") == worker["generation"]
-                    and item.get("restart", {}).get("status") not in {None, "ready", "skipped_changed"}
-                    for item in other.get("workers", {}).values()) for other in ledger.data["batches"])
-                if duplicate:
-                    record["status"] = "unknown_duplicate"
-                    ledger.save()
-                    continue
+                # Worker labels/generations are runtime-local ownership facts,
+                # not Session/terminal business identities. Original operations
+                # retain their own dispatching/unknown latch in this ledger.
                 prior = api.restart_state(sid)
-                if isinstance(prior, dict) and (prior.get("status") in {"pending", "restarting"}
-                        or (prior.get("workerId"), prior.get("generation")) == (worker["workerId"], worker["generation"])):
+                if isinstance(prior, dict) and (prior.get("sessionId") != sid
+                        or prior.get("status") in {"pending", "restarting"}):
                     record["status"] = "unknown"
                     ledger.save()
                     continue

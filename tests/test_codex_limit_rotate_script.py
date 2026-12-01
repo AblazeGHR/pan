@@ -905,3 +905,51 @@ def test_watcher_accepts_consistent_delegated_target_identity():
     selected = rotate.valid_issue(event)
     assert selected['correlation']['sessionId'] == 's1'
     assert rotate.correlate(selected, detail(event)) == 'matched'
+
+
+@pytest.mark.parametrize('old_session', ['another-session', 's1'])
+@pytest.mark.parametrize('prior_receipt', [False, True])
+def test_new_terminal_ignores_reused_worker_business_identity(service, tmp_path, old_session, prior_receipt):
+    api, state = service
+    bridge = RecoveryBridge(10, 10)
+    ledger = rotate.Ledger(tmp_path / 'session-first.json', True)
+    rotate.observe(api, ledger)
+    # Historical, already settled operation. Worker labels are runtime local;
+    # neither another Session nor a previous terminal owns this new operation.
+    ledger.data['batches'].append({'status': 'settled', 'workers': {old_session: {
+        'workerId': 'w1', 'generation': 1, 'restart': {'status': 'unknown'}}},
+        'targets': [{'targetSessionId': old_session, 'terminalKey': 'old-terminal',
+                     'continuation': {'status': 'unknown', 'clientMessageId': 'original-unknown'}}]})
+    if prior_receipt:
+        ledger.data['batches'][0]['workers'] = {}  # isolate restart_state from cross-batch predicate
+        state['receipts']['s1'] = {'sessionId': 's1', 'workerId': 'w1', 'generation': 1,
+            'revision': 1, 'action': 'restart', 'status': 'completed'}
+    event = issue('new-session-terminal')
+    state['events'].append({'seq': 1, 'event': event})
+    state['details']['s1'] = detail(event)
+    rotate.observe(api, ledger)
+    rotate.inspect_quota(ledger, bridge, now=lambda: 1000)
+    run_reconcile(api, bridge, ledger)
+    target = ledger.data['batches'][-1]['targets'][0]
+    assert target['continuation']['status'] == 'queued'
+    assert target['continuation']['queueItemId'] == 'fixture-q-s1'
+    before = copy.deepcopy(state['posts'])
+    fresh = rotate.Ledger(ledger.path, True)
+    rotate.observe(api, fresh)
+    run_reconcile(api, bridge, fresh)
+    assert state['posts'] == before
+    assert len([p for p, _ in before if p == '/api/sessions/wake']) == 1
+    assert fresh.data['batches'][0]['targets'][0]['continuation']['status'] == 'unknown'
+
+
+@pytest.mark.parametrize('receipt_status,receipt_session', [('pending', 's1'), ('restarting', 's1'), ('completed', 'other')])
+def test_session_restart_inflight_or_wrong_receipt_stays_unknown(service, tmp_path, receipt_status, receipt_session):
+    api, state = service
+    state['receipts']['s1'] = {'sessionId': receipt_session, 'workerId': 'w1', 'generation': 1,
+        'revision': 1, 'action': 'restart', 'status': receipt_status}
+    ledger = begin_recovery(api, state, tmp_path / 'blocked.json', RecoveryBridge(10, 10))
+    before = copy.deepcopy(state['posts'])
+    assert ledger.data['batches'][0]['workers']['s1']['restart']['status'] == 'unknown'
+    assert not any(path == '/api/sessions/wake' for path, _ in before)
+    run_reconcile(api, RecoveryBridge(10, 10), rotate.Ledger(ledger.path, True))
+    assert state['posts'] == before
