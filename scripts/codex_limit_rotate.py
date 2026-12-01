@@ -434,8 +434,8 @@ def observe(api, ledger):
         state["seen"][iid] = {"outcome": outcome, "sessionId": detail.get("id"),
                               "terminalKey": (detail.get("lastResult") or {}).get("terminalKey"),
                               "historyEpoch": (detail.get("lastResult") or {}).get("historyEpoch")}
-        if len(state["seen"]) > MAX_PENDING:
-            raise Uncertain("terminal identity capacity reached")
+        # Retained deduplication evidence is lifetime history, not unresolved
+        # work. Keep it intact; only pending admission is capacity bounded.
         del state["pending"][iid]
         ledger.save()
 

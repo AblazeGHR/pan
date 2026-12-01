@@ -327,3 +327,68 @@ def test_new_batch_does_not_repeat_another_batches_unconfirmed_global_switch(tmp
     rotate.reconcile(api,bridge,ledger,now=lambda:1000)
     assert bridge.attempts==1 and not api.posts
     assert all(b['status']=='quota_recheck' for b in ledger.data['batches'])
+
+
+def test_processed_history_over_pending_limit_keeps_evidence_and_admits_new_limit(tmp_path):
+    api, ledger, bridge = begin(tmp_path)
+    historical_seen = {
+        f"processed-{n}": {"outcome": "matched", "sessionId": f"old-{n}",
+                            "terminalKey": f"terminal-{n}", "historyEpoch": "old-epoch"}
+        for n in range(rotate.MAX_PENDING + 1)
+    }
+    historical_batches = [
+        {"status": "settled", "targets": [{"targetSessionId": "old-sent", "terminalKey": "old-terminal",
+         "historyEpoch": "old-epoch", "continuation": {"status": "queued", "queueItemId": "old-q",
+                                                        "clientMessageId": "old-sent-id"}}]},
+        {"status": "unknown", "targets": [{"targetSessionId": "old-unknown", "terminalKey": "uncertain-terminal",
+         "historyEpoch": "old-epoch", "continuation": {"status": "unknown", "clientMessageId": "old-unknown-id"}}]},
+    ]
+    ledger.data['seen'] = copy.deepcopy(historical_seen)
+    ledger.data['batches'] = copy.deepcopy(historical_batches)
+    ledger.save()
+    rotate.observe(api, ledger)
+    rotate.inspect_quota(ledger, bridge, now=lambda: 1000)
+    rotate.reconcile(api, bridge, ledger, now=lambda: 1000)
+    assert len(api.posts) == 1
+    first = copy.deepcopy(ledger.data['batches'][-1]['targets'][0]['continuation'])
+    assert first['status'] == 'queued' and first['queueItemId'] == 'original-q'
+    assert not ledger.data['pending'] and ledger.data['cursor'] == api.seq
+    # A new row carrying the same original issue must keep the original send.
+    api.seq += 1
+    restored = rotate.Ledger(ledger.path, True)
+    rotate.observe(api, restored)
+    rotate.inspect_quota(restored, bridge, now=lambda: 1001)
+    rotate.reconcile(api, bridge, restored, now=lambda: 1001)
+    assert len(api.posts) == 1 and len(restored.data['batches']) == 3
+    assert restored.data['batches'][-1]['targets'][0]['continuation'] == first
+    assert restored.data['batches'][:2] == historical_batches
+    assert all(restored.data['seen'][key] == value for key, value in historical_seen.items())
+    assert len(restored.data['seen']) == rotate.MAX_PENDING + 2
+    assert restored.data['cursor'] == api.seq and not restored.data['pending']
+    # Another source sample for the same Session/epoch/terminal is also deduped.
+    api.event = issue('another-sample')
+    api.details = detail(api.event)
+    api.seq += 1
+    rotate.observe(api, restored)
+    rotate.inspect_quota(restored, bridge, now=lambda: 1002)
+    rotate.reconcile(api, bridge, restored, now=lambda: 1002)
+    final = rotate.Ledger(ledger.path, True)
+    assert len(api.posts) == 1 and final.data['batches'] == restored.data['batches']
+    assert len(final.data['batches']) == 3 and final.data['batches'][:2] == historical_batches
+    assert final.data['batches'][-1]['targets'][0]['continuation'] == first
+    assert len(final.data['seen']) == rotate.MAX_PENDING + 3
+    assert all(final.data['seen'][key] == value for key, value in historical_seen.items())
+    assert final.data['cursor'] == api.seq and not final.data['pending']
+
+
+def test_unresolved_capacity_still_signals_without_advancing_durable_cursor(tmp_path):
+    api, ledger, _ = begin(tmp_path)
+    ledger.data['pending'] = {f"unresolved-{n}": {"marker": n} for n in range(rotate.MAX_PENDING)}
+    original_pending = copy.deepcopy(ledger.data['pending'])
+    ledger.save()
+    with pytest.raises(rotate.Uncertain, match='pending issue capacity reached'):
+        rotate.observe(api, ledger)
+    restored = rotate.Ledger(ledger.path, True)
+    assert restored.data['cursor'] == 10
+    assert restored.data['pending'] == original_pending
+    assert not restored.data['seen'] and not restored.data['batches'] and not api.posts
