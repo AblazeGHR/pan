@@ -103,9 +103,17 @@ export async function commitWorkspaceTransfer() {
     if (!state.reviewed || !state.preview?.ok || !state.preview.preflightReady || !state.preview.plan?.packageDigest) return;
     // Capture exactly what was preflighted. Retry sends this same body, even
     // after a lost response; it must never invent another operation identity.
-    body = structuredClone({ package: state.pkg, choices: state.choices,
-      expectedDigest: state.preview.plan.packageDigest,
-      operationId: `wtx_${crypto.randomUUID().replace(/-/g, '')}`, confirm: true as const });
+    try {
+      // getRandomValues is available on ordinary HTTP as well as HTTPS;
+      // randomUUID is restricted to secure contexts. Keep 128 bits of entropy.
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const operationId = `wtx_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+      body = structuredClone({ package: state.pkg, choices: state.choices,
+        expectedDigest: state.preview.plan.packageDigest, operationId, confirm: true as const });
+    } catch (e) {
+      useWorkspaceTransfer.setState({ phase: 'idle', request: null, error: `无法准备导入操作：${message(e)}。尚未提交，请重试。` });
+      return;
+    }
   }
   if (!body) return;
   useWorkspaceTransfer.setState({ phase: 'committing', request: body, error: '' });
