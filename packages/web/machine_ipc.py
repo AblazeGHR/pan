@@ -91,6 +91,12 @@ def control_blocked(method, path, body, get_session):
         return False
     parsed = urlsplit(path)
     route = parsed.path
+    # Generic commands retain their existing Grant/lifecycle contract. A target
+    # here is routing/notification metadata, not a direct Session control call.
+    # Native Session-message Jobs still use their original source validation.
+    if (route == '/api/background-jobs' or route.startswith('/api/background-jobs/')
+            or route == '/api/scheduler/tasks' or route.startswith('/api/scheduler/tasks/')):
+        return False
     ids = targets(body, parse_qs(parsed.query))
     if isinstance(body.get('session_id'), str) and not route.endswith('/import'):
         ids.append(body['session_id'])

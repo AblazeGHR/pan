@@ -112,7 +112,19 @@ def test_block_agent_control_owned_http(tmp_path, monkeypatch):
                     value = result.structuredContent or json.loads(result.content[0].text)
                     assert value['error']['code'] == 'readonly_session', value
                     evidence['stdioMcpAgentDenied'] = True
+                    result = await mcp.call_tool('agent_background_start', {'name': 'BAC owned generic Job',
+                        'target_session_id': target, 'argv': [sys.executable, '-c', "print('owned generic Job')"],
+                        'cwd': str(root)})
+                    generic = result.structuredContent or json.loads(result.content[0].text)
+                    assert generic.get('jobId'), generic
+                    evidence['genericJobId'] = generic['jobId']
             asyncio.run(mcp_probe())
+            def generic_done():
+                value = ipc(other, '/api/background-jobs/' + evidence['genericJobId'], {}, 'GET')
+                return value if value.get('status') == 'completed' else None
+            generic_terminal = h._wait_for(generic_done, timeout=25, label='owned generic Job completes while protected')
+            assert generic_terminal.get('exitCode') == 0, generic_terminal
+            evidence['genericJobAllowedAndCompletedWhileProtected'] = True
             # User-only delivery configuration remains editable while protected.
             route = f'/api/sessions/{target}/qq-report'
             configured = client.put(route, json={'target': 'user:123@456', 'enabled': True, 'expectedEnabled': False}).json()

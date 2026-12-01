@@ -262,7 +262,7 @@ def _session_exists(session_id: str) -> bool:
 
 
 def _source_target_access_error(source_session_id: str | None,
-                                target_session_id: str) -> str | None:
+                                target_session_id: str, *, session_message=False) -> str | None:
     try:
         from packages.core import session as sess
 
@@ -274,9 +274,13 @@ def _source_target_access_error(source_session_id: str | None,
         return f"Session {target_session_id} not found"
     if source_session_id and not source:
         return f"source Session {source_session_id} not found"
-    from packages.core.agent_control import blocked
-    if blocked(target, agent_origin=bool(source_session_id)):
-        return "Block agent control prevents Agent operations on this Session"
+    if session_message:
+        from packages.core.agent_control import blocked
+        if blocked(target, agent_origin=bool(source_session_id)):
+            return "Block agent control prevents Agent operations on this Session"
+    elif (source_session_id and source_session_id != target.id
+            and target.readonly_session and target.managed_by == source_session_id):
+        return "source Session is not allowed to write to this managed read-only Session"
     return None
 
 
@@ -889,7 +893,7 @@ async def patch_job(job_id: str, data: dict):
                 if not _session_exists(sid):
                     return _err("session_not_found", f"Session {sid} not found")
                 access_error = _source_target_access_error(
-                    job.get("sourceSessionId"), sid)
+                    job.get("sourceSessionId"), sid, session_message=True)
                 if access_error:
                     return _err("readonly_session", access_error)
         if "schedule" in data:

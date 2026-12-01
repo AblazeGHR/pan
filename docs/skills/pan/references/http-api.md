@@ -659,3 +659,10 @@ Any protected target rejects an Agent operation before the first write. User
 operations retain existing permissions. Workspace/management mutations and the
 protection switch serialize through admission and saves, so a concurrent switch
 is ordered before preflight or after the admitted batch.
+
+BAC v1 is a direct Pan Session control boundary. User-authorized generic
+Action/Job commands and scheduler executions retain their existing Grant,
+lifecycle and recovery contracts; BAC does not add checks or initiator tracking
+to those executions. Ordinary native Session-message delivery retains its
+existing source validation, and authenticated human online operations remain
+available. A generic Job's notification target is not a direct Session control.
