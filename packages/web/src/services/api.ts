@@ -1483,6 +1483,64 @@ export async function reorderPinnedSessions(
 
 /* ── Workspaces: durable named session groups (sidebar rail) ── */
 
+export interface WorkspaceTransferChoices {
+  conflict?: 'preserve' | 'overwrite' | 'new_ids' | 'cancel';
+  dependencies?: Record<string, 'disable' | 'remove'>;
+  omitExternalReferences?: boolean;
+  names?: { workspace?: string; sessions?: Record<string, string> };
+}
+
+export interface WorkspaceTransferIssue {
+  code: string;
+  path: string;
+  message: string;
+  resolved?: boolean;
+  [key: string]: unknown;
+}
+
+export interface WorkspaceTransferResponse {
+  ok: boolean;
+  package?: unknown;
+  issues?: WorkspaceTransferIssue[];
+  coordinationIssues?: WorkspaceTransferIssue[];
+  preflightReady?: boolean;
+  canCommit?: boolean;
+  plan?: { packageDigest?: string; mode?: string; [key: string]: unknown } | null;
+  error?: WorkspaceTransferIssue;
+  preflight?: WorkspaceTransferResponse;
+  status?: string;
+  workspaceId?: string;
+  operationId?: string;
+}
+
+export interface WorkspaceTransferCommit {
+  package: unknown;
+  choices: WorkspaceTransferChoices;
+  expectedDigest: string;
+  operationId: string;
+  confirm: true;
+}
+
+// These can be long requests. Do not hold the frontend foreground-request
+// gate while the server coordinates the transfer; unrelated reads must run.
+export function exportWorkspacePackage(workspaceId: string, omitExternalReferences = false) {
+  return request<WorkspaceTransferResponse>(`${BASE}/workspace-transfer/export`, {
+    method: 'POST', body: JSON.stringify({ workspaceId, omitExternalReferences }),
+  }, true);
+}
+
+export function preflightWorkspacePackage(pkg: unknown, choices: WorkspaceTransferChoices) {
+  return request<WorkspaceTransferResponse>(`${BASE}/workspace-transfer/preflight`, {
+    method: 'POST', body: JSON.stringify({ package: pkg, choices }),
+  }, true);
+}
+
+export function commitWorkspacePackage(body: WorkspaceTransferCommit) {
+  return request<WorkspaceTransferResponse>(`${BASE}/workspace-transfer/commit`, {
+    method: 'POST', body: JSON.stringify(body),
+  }, true);
+}
+
 export async function fetchWorkspaces(): Promise<Workspace[]> {
   const data = await request<ApiWorkspacesResponse>(`${BASE}/workspaces`);
   if (data.error) throw new Error(data.error);
