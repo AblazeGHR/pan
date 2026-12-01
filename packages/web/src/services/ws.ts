@@ -1,6 +1,17 @@
 // WebSocket singleton — handles connection, reconnection, and message routing
 
 import type { StreamEvent } from '@/types';
+import { useAutomationAuth } from '@/stores/automationStore';
+
+// Cookie renewal changes expiry metadata, not the login owning a socket.
+// A logout/login or Bearer change does replace that authority.
+let authenticationGeneration = 0;
+useAutomationAuth.subscribe((state, previous) => {
+  if (state.authenticated !== previous.authenticated || state.token !== previous.token
+      || state.loginGeneration !== previous.loginGeneration) {
+    authenticationGeneration++;
+  }
+});
 
 const MAX_RETRY_DELAY = 30_000;
 const BASE_RETRY_DELAY = 1_000;
@@ -42,13 +53,24 @@ class WsClient {
   constructor(url?: string) {
     const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
     this.url = url || `${protocol}${location.host}/ws`;
+    useAutomationAuth.subscribe((state, previous) => {
+      if (state.loginGeneration !== previous.loginGeneration && this.ws) {
+        // Successful login replaces the HttpOnly Cookie even when true/null
+        // stays true/null. Reuse the connection entry with the new Cookie.
+        this.disconnect();
+        this.connect();
+      }
+    });
   }
 
   connect(): void {
     if (this.ws?.readyState === WebSocket.OPEN) return;
     if (this.ws?.readyState === WebSocket.CONNECTING) return;
 
-    this.ws = new WebSocket(this.url);
+    const socket = new WebSocket(this.url);
+    const socketAuthenticationGeneration = authenticationGeneration;
+    let closed = false;
+    this.ws = socket;
 
     this.ws.onopen = () => {
       // A generation is a real opened physical connection.  Increment here,
@@ -140,9 +162,15 @@ class WsClient {
     };
 
     this.ws.onclose = (event) => {
+      if (this.ws !== socket || closed) return;
+      closed = true;
       this.stopHeartbeat();
       if (event?.code === 4401 || event?.code === 4403) {
-        void import('../stores/automationStore').then(({ useAutomationAuth }) => useAutomationAuth.getState().clear());
+        // A queued close belongs to this socket's login, never its successor.
+        // Clear synchronously so module loading cannot outlive a new login.
+        if (authenticationGeneration === socketAuthenticationGeneration) {
+          useAutomationAuth.getState().clear();
+        }
         return;
       }
       this.scheduleReconnect();

@@ -9,8 +9,8 @@ export class AutomationError extends Error {
 
 // This module deliberately has no persistence middleware. Neither credentials
 // nor keys enter the general API cache, URL, storage or diagnostic logging.
-export const useAutomationAuth = create<{ token: string | null; authenticated: boolean; sessionDays: number; expiresAt: number; clear: () => void }>((set) => ({
-  token: null, authenticated: false, sessionDays: 0, expiresAt: 0,
+export const useAutomationAuth = create<{ token: string | null; authenticated: boolean; sessionDays: number; expiresAt: number; loginGeneration: number; clear: () => void }>((set) => ({
+  token: null, authenticated: false, sessionDays: 0, expiresAt: 0, loginGeneration: 0,
   clear: () => set({ token: null, authenticated: false, expiresAt: 0 }),
 }));
 
@@ -49,7 +49,8 @@ export async function automationLogin(key: string) {
   const response = await fetch('/api/automation/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) });
   if (!response.ok) throw new Error(response.status === 429 ? '登录尝试过多，请稍后重试。' : '登录失败，请检查管理员密码。管理员尚未设置时，请先在 Pan 所在电脑完成初始化。');
   const { expiresIn } = await response.json() as { expiresIn: number };
-  useAutomationAuth.setState({ token: null, authenticated: true, expiresAt: Date.now() + expiresIn * 1000 });
+  useAutomationAuth.setState((state) => ({ token: null, authenticated: true,
+    expiresAt: Date.now() + expiresIn * 1000, loginGeneration: state.loginGeneration + 1 }));
 }
 export async function automationLogout() {
   try { await automationRequest('automation/logout', 'POST'); }
