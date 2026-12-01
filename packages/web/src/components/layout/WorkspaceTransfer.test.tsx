@@ -26,9 +26,41 @@ beforeEach(() => {
   vi.mocked(api.commitWorkspacePackage).mockResolvedValue({ ok: true, status: 'committed', workspaceId: 'ws-package' });
   openWorkspaceTransfer(workspace);
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('Workspace metadata transfer', () => {
+  it('generates a 16-byte hex operation identity without randomUUID and reuses it on original retry', async () => {
+    const getRandomValues = vi.fn((bytes: Uint8Array) => {
+      expect(bytes).toHaveLength(16);
+      bytes.set(Array.from({ length: 16 }, (_, i) => i));
+      return bytes;
+    });
+    vi.stubGlobal('crypto', { getRandomValues });
+    await readWorkspacePackage(file(pkg));
+    vi.mocked(api.commitWorkspacePackage).mockRejectedValueOnce(new Error('lost response'));
+    await expect(commitWorkspaceTransfer()).resolves.toBeUndefined();
+    const original = structuredClone(store.getState().request);
+    expect(original?.operationId).toBe('wtx_000102030405060708090a0b0c0d0e0f');
+    expect(store.getState().phase).toBe('unknown');
+    await commitWorkspaceTransfer();
+    expect(getRandomValues).toHaveBeenCalledTimes(1);
+    expect(api.commitWorkspacePackage).toHaveBeenNthCalledWith(2, original);
+    expect(store.getState().phase).toBe('done');
+  });
+
+  it('shows identity generation failure without submitting or losing the reviewed plan', async () => {
+    vi.stubGlobal('crypto', { getRandomValues: () => { throw new Error('random source unavailable'); } });
+    store.setState({ mode: 'import' });
+    await readWorkspacePackage(file(pkg));
+    render(<WorkspaceTransfer />);
+    await act(async () => { await expect(commitWorkspaceTransfer()).resolves.toBeUndefined(); });
+    expect(screen.getByRole('alert').textContent).toContain('无法准备导入操作');
+    expect(api.commitWorkspacePackage).not.toHaveBeenCalled();
+    expect(store.getState().phase).toBe('idle');
+    expect(store.getState().request).toBeNull();
+    expect(store.getState().reviewed).toBe(true);
+  });
+
   it('uses backend defaults, exact package/digest, and read-only preflightReady convention', async () => {
     await readWorkspacePackage(file(pkg));
     expect(api.preflightWorkspacePackage).toHaveBeenCalledWith(pkg, {});

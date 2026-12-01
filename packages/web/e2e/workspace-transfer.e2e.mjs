@@ -19,6 +19,11 @@ const commits = [];
 const refreshes = [];
 try {
   context = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
+  // Exercise the API availability of ordinary HTTP/Tailscale entry points,
+  // even though Chromium treats the owned loopback origin as secure.
+  await context.addInitScript(() => {
+    Object.defineProperty(globalThis.crypto, 'randomUUID', { value: undefined, configurable: true });
+  });
   await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
   // Login through the real endpoint before opening the UI, avoiding any
   // shared-auth socket race and never injecting a frontend credential store.
@@ -37,6 +42,8 @@ try {
   await page.goto(`${base}/react/`);
   await page.evaluate(() => { localStorage.setItem('pan:railExpanded', '1'); });
   await page.reload();
+  assert.equal(await page.evaluate(() => typeof globalThis.crypto.randomUUID), 'undefined');
+  assert.equal(await page.evaluate(() => typeof globalThis.crypto.getRandomValues), 'function');
   const dialog = page.getByRole('dialog', { name: '工作区导入 / 导出' });
   const menu = async (name, id) => {
     const row = page.getByTestId(`workspace-tab-${id}`);
