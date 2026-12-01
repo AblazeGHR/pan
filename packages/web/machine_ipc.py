@@ -84,7 +84,7 @@ def control_blocked(method, path, body, get_session):
     """Readonly fence on the existing Agent transport's reachable mutations.
 
     This does not grant access or change the transport allowlist. Resolve
-    implicit targets (reimport, scheduled records, Worker IDs) as well as IDs
+    implicit targets (reimport, Worker IDs) as well as IDs
     in the body/path; source/role labels never decide whether this is an Agent.
     """
     if method in {'GET', 'HEAD'}:
@@ -118,14 +118,6 @@ def control_blocked(method, path, body, get_session):
         adapter = imported[1]
         ids.extend(s.id for s in session.list_all(load_history=False)
                    if s.adapter == adapter and s.cli_session_id == body.get('session_id'))
-    scheduled = re.fullmatch(r'/api/scheduler/tasks/([^/]+)(?:/(?:pause|resume|run-now))?', route)
-    if scheduled:
-        from packages.scheduler import store
-        ids.extend(targets(store.get_task(scheduled[1]) or {}, {}))
-    job = re.fullmatch(r'/api/background-jobs/(job_[a-zA-Z0-9_-]+)(?:/(?:cancel|retry))?', route)
-    if job:
-        from packages.core import background_jobs
-        ids.extend(targets(background_jobs.get(job[1]) or {}, {}))
     return any((s := get_session(sid)) is not None and s.readonly_session
                for sid in ids if isinstance(sid, str))
 
