@@ -6813,19 +6813,26 @@ async def api_delete_workspace(workspace_id: str):
 async def _api_delete_workspace_admitted(workspace_id: str):
     if workspaces.get(workspace_id) is None:
         return {"ok": False, "error": {"code": "workspace_not_found", "message": "Workspace not found"}}
-    from packages.core.workspace_transfer import _GATE_WRITER, _GATE_FAILURE
-    candidates = (list(sess._cache.values())
-                  if _GATE_WRITER is not None and not _GATE_FAILURE
-                  else sess.list_all(load_history=False))
-    denied = _workspace_control_error([
-        s for s in candidates if workspace_id in sess.effective_workspace_ids(s)])
-    if denied:
-        return denied
-    for session in candidates:
-        # Only roots persist membership. Children follow automatically.
-        if not session.managed_by and workspace_id in session.workspace_ids:
-            session.workspace_ids.remove(workspace_id)
-            await sess.save_async(session)
+    from packages.core.workspace_transfer import published_read_view, session_mutation
+    # Pin one complete relationship generation, including cold published rows.
+    # Only roots persist membership; expand their affected subtrees using that
+    # same candidate set. Resolving every unrelated row through Session.get()
+    # would enter the transfer read gate for the tree currently being imported.
+    with published_read_view():
+        candidates = sess.list_all(load_history=False)
+        roots = [s for s in candidates if not s.managed_by and workspace_id in s.workspace_ids]
+        denied = _workspace_roots_control_error([s.id for s in roots], candidates)
+        if denied:
+            return denied
+        # Reserve all roots before the first write. A transfer owning any of
+        # them rejects the operation; a later transfer waits for these saves.
+        async with AsyncExitStack() as admission:
+            for root in roots:
+                admission.enter_context(session_mutation(root.id))
+            for session in roots:
+                # Published rows outside an admitted transfer retain live identity.
+                session.workspace_ids.remove(workspace_id)
+                await sess.save_async(session)
     workspaces.delete(workspace_id)
     await broadcast({"type": "workspace.deleted", "workspaceId": workspace_id})
     return {"ok": True, "workspaceId": workspace_id}

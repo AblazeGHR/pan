@@ -1,6 +1,7 @@
 """Indirect workspace writes must admit the whole affected set before effects."""
 import asyncio
 import copy
+import threading
 
 import pytest
 
@@ -158,3 +159,53 @@ def test_management_paths_cannot_change_protected_descendant_membership(operatio
             return await server.api_session_handoff(root.id, {'targetSessionId': a.id})
     assert asyncio.run(run()).get('error', {}).get('code') == 'readonly_session'
     assert snapshot(w) == before
+
+
+@pytest.mark.parametrize('cold', [False, True])
+@pytest.mark.parametrize('who', ['agent', 'user'])
+def test_unrelated_transfer_keeps_complete_protected_delete_preflight(cold, who):
+    from packages.core import workspace_transfer as transfer
+    w, other, a, root, child = setup_tree()
+    a.workspace_ids = [other.id]
+    session.save(a)
+    before = snapshot(w)
+    entered, release = threading.Event(), threading.Event()
+    errors = []
+    def migrate():
+        try:
+            with transfer.commit_admission({a.id}, other.id), transfer.migration_write():
+                transfer.publish_transfer_read_view({a.id})
+                entered.set()
+                assert release.wait(10)
+        except BaseException as exc:
+            errors.append(exc)
+            entered.set()
+    thread = threading.Thread(target=migrate)
+    thread.start()
+    try:
+        assert entered.wait(5) and not errors
+        if cold:
+            # The protected descendant must be read from the pinned complete
+            # generation, even if it is absent from the live cache.
+            session._cache.pop(child.id)
+        async def run():
+            with actor(who):
+                return await server.api_delete_workspace(w.id)
+        result = asyncio.run(run())
+        if who == 'agent':
+            assert result.get('error', {}).get('code') == 'readonly_session', result
+        else:
+            assert result.get('ok'), result
+    finally:
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive() and not errors
+    if cold:
+        session._cache[child.id] = session.get(child.id, load_history=False)
+    if who == 'agent':
+        assert snapshot(w) == before
+    else:
+        assert workspace.get(w.id) is None
+        assert root.workspace_ids == []
+        assert session.effective_workspace_ids(child) == []
+        assert a.workspace_ids == [other.id]
