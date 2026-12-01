@@ -1,23 +1,65 @@
 // Production frontend against an owned real service. No API interception.
-import { chromium, expect } from '@playwright/test';
+import { chromium, expect, request } from '@playwright/test';
 import fs from 'node:fs/promises';
 const [base, out, fixturePath, phase] = process.argv.slice(2);
 if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base) || /:(8767|8768)$/.test(base)) throw Error('Owned random-port runtime required');
 const f = JSON.parse(await fs.readFile(fixturePath, 'utf8'));
 const browser = await chromium.launch({headless: true});
 const page = await browser.newPage({viewport: {width:1440,height:960}});
+const gateClient = await request.newContext();
 const errors = [], api = [], checks = [];
+// Deliberately bounded metadata only: no URLs, IDs, headers or bodies.
+const timeline = [];
+let sequence = 0;
+const record = (kind, fields = {}) => {
+  if (timeline.length < 1024) timeline.push({ sequence: ++sequence, kind, ...fields });
+};
+const observe = page => {
+  const requests = new WeakMap();
+  const category = url => {
+    const pathname = new URL(url).pathname;
+    return ['/api/automation/login', '/api/automation/logout', '/api/automation/session'].includes(pathname)
+      ? pathname.split('/').at(-1) : pathname.startsWith('/api/') ? 'protected-api' : null;
+  };
+  page.on('request', request => {
+    const endpoint = category(request.url());
+    if (!endpoint) return;
+    const order = ++sequence;
+    requests.set(request, order);
+    record('request', { request: order, endpoint, method: request.method() });
+  });
+  page.on('response', response => {
+    const order = requests.get(response.request());
+    if (order !== undefined) record('response', { request: order, status: response.status() });
+  });
+  page.on('requestfailed', request => {
+    const order = requests.get(request);
+    if (order !== undefined) record('request-failed', { request: order });
+  });
+  page.on('websocket', socket => {
+    record('socket-created');
+    socket.on('close', () => record('socket-closed'));
+  });
+};
+record('phase', { phase });
+observe(page);
+const sockets = new Set();
+page.on('websocket', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
+await page.route('https://fonts.googleapis.com/**', route => route.abort());
+await page.route('https://fonts.gstatic.com/**', route => route.abort());
 page.on('pageerror', error => errors.push(error.message));
 page.on('request', req => {const u = new URL(req.url()); if (u.pathname.startsWith('/api/')) api.push({method:req.method(),path:u.pathname});});
 const card = id => page.locator(`[data-card-id="${id}"]`);
 const msg = id => page.locator(`[data-locker-message-id="${id}"]`);
 const fixtureHeaders = {'x-locker-fixture': f.nonce};
 const login = async () => {
+  record('login-start');
   const response = page.waitForResponse(response => response.url() === base+'/api/automation/login' && response.request().method() === 'POST');
   await page.getByLabel('Local user key',{exact:true}).fill(process.env.PAN_TEST_JOB_KEY);
   await page.getByRole('button',{name:'Log in',exact:true}).click();
   const token = (await (await response).json()).token;
   await expect(msg(f.ordinary)).toBeVisible();
+  record('login-visible');
   return {Authorization:`Bearer ${token}`};
 };
 const refresh = async () => {
@@ -140,8 +182,14 @@ try {
     auth = await login();
     // Expire the server token without modifying frontend memory. The next
     // real protected GET must return 401 and clear all old-user display data.
-    expect((await page.request.post(base+'/api/automation/logout',{headers:auth})).ok()).toBe(true);
+    // Revoke the UI token from a separate client, leaving the browser's
+    // stale Cookie in place so the next protected request exercises 401.
+    record('external-revocation-start');
+    expect((await gateClient.post(base+'/api/automation/logout',{headers:auth})).ok()).toBe(true);
+    record('external-revocation-complete');
+    record('refresh-click-start');
     await page.getByRole('button',{name:'Refresh Locker'}).click();
+    record('refresh-click-complete');
     await expect(page.getByRole('button',{name:'Log in',exact:true})).toBeVisible();
     await expect(page.locator('.locker-timeline article')).toHaveCount(0);
     await expect(page.locator('[data-testid^="locker-source-"]')).toHaveCount(0);
@@ -165,8 +213,10 @@ try {
   expect(errors).toEqual([]);
   console.log(JSON.stringify({phase,passed:checks.length,checks,errors},null,2));
 } catch (error) {
+  console.error(JSON.stringify({ phase, diagnosticTimeline: timeline }));
   await page.screenshot({path:`${out}/failure-${phase}.png`}); throw error;
 } finally {
-  await fs.writeFile(`${out}/browser-${phase}.json`,JSON.stringify({phase,checks,errors,api,coreApiInterception:false},null,2));
+  await fs.writeFile(`${out}/browser-${phase}.json`,JSON.stringify({phase,checks,errors,api,diagnosticTimeline:timeline,coreApiInterception:false},null,2));
+  await gateClient.dispose();
   await browser.close();
 }
