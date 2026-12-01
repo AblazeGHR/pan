@@ -81,7 +81,7 @@ def test_off_on_cancels_pending_epoch(env):
     assert len(drain(store)) == 1
 
 
-@pytest.mark.parametrize('change', ['disabled', 'report_off', 'removed', 'locked', 'missing'])
+@pytest.mark.parametrize('change', ['disabled', 'report_off', 'removed', 'missing'])
 def test_claim_rechecks_policy_and_source_permission(env, monkeypatch, change):
     store, cfg = env
     message(store)
@@ -94,13 +94,20 @@ def test_claim_rechecks_policy_and_source_permission(env, monkeypatch, change):
     assert rows(store)[0]['state'] == 'cancelled'
 
 
-def test_other_recipient_and_locked_admission_store_no_content(env, monkeypatch):
+def test_other_recipient_and_missing_source_store_no_content(env, monkeypatch):
     store, cfg = env
     message(store, recipient='other')
-    monkeypatch.setattr(n.session, 'get', lambda *a, **kw: SimpleNamespace(readonly_session=True))
+    monkeypatch.setattr(n.session, 'get', lambda *a, **kw: None)
     message(store, 'locked')
     assert drain(store) == []
     assert all(not r['text'] and json.loads(r['targets']) == {} for r in rows(store, 'source_notification_events'))
+
+
+def test_block_agent_control_preserves_user_enabled_notifications(env, monkeypatch):
+    store, _ = env
+    monkeypatch.setattr(n.session, 'get', lambda *a, **kw: SimpleNamespace(readonly_session=True))
+    message(store)
+    assert len(drain(store)) == 1
 
 
 @pytest.mark.parametrize('response,state', [({'ok': True, 'delivery': 'queued'}, 'queued'), ({'ok': True, 'queued': True}, 'queued'),

@@ -66,16 +66,16 @@ describe('selected Session shortcut toggles', () => {
     expect(setReportsToManager).not.toHaveBeenCalled();
   });
 
-  it('reuses the card notification semantics and blocks readonly', async () => {
+  it('preserves user notification controls when Agent control is blocked', async () => {
     installSession(session({ msgBridgeEnabled: false }));
     await expect(runSessionToggleShortcut('s1', 'notification')).resolves.toBe('ok');
     expect(setSessionMsgBridge).toHaveBeenCalledWith('s1', true);
 
     const readonly = session({ readonlySession: true, msgBridgeEnabled: true });
     installSession(readonly);
-    expect(notificationDisabled(readonly)).toBe(true);
-    await expect(runSessionToggleShortcut('s1', 'notification')).resolves.toBe('disabled');
-    expect(setSessionMsgBridge).toHaveBeenCalledTimes(1);
+    expect(notificationDisabled(readonly)).toBe(false);
+    await expect(runSessionToggleShortcut('s1', 'notification')).resolves.toBe('ok');
+    expect(setSessionMsgBridge).toHaveBeenLastCalledWith('s1', false);
   });
 
   it('does not retry a failed write and reports it once', async () => {

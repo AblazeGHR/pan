@@ -27,7 +27,7 @@ export function notificationEnabled(session: Session): boolean {
 }
 
 export function notificationDisabled(session: Session): boolean {
-  return session.readonlySession === true || typeof session.msgBridgeEnabled !== 'boolean';
+  return typeof session.msgBridgeEnabled !== 'boolean';
 }
 
 export type SessionToggleOutcome = 'ok' | 'disabled' | 'failed';

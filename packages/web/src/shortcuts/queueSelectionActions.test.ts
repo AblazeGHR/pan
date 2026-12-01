@@ -171,13 +171,13 @@ describe('queue.editSelected', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
-  it('is disabled for a readonly Session', () => {
+  it('lets the user edit when Agent control is blocked', () => {
     unregisterEdit = registerQueueSelectedEditHandler(() => true);
     useQueueStore.getState().setQueueSelection('s1', 'q1');
     useSessionStore.setState({
       sessions: [{ id: 's1', name: 's1', readonlySession: true }] as never,
     });
-    expect(action('queue.editSelected').isEnabled?.()).toBe(false);
+    expect(action('queue.editSelected').isEnabled?.()).toBe(true);
   });
 });
 

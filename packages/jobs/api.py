@@ -274,9 +274,9 @@ def _source_target_access_error(source_session_id: str | None,
         return f"Session {target_session_id} not found"
     if source_session_id and not source:
         return f"source Session {source_session_id} not found"
-    if (source_session_id and source_session_id != target.id
-            and target.readonly_session and target.managed_by == source_session_id):
-        return "source Session is not allowed to write to this managed read-only Session"
+    from packages.core.agent_control import blocked
+    if blocked(target, agent_origin=bool(source_session_id)):
+        return "Block agent control prevents Agent operations on this Session"
     return None
 
 

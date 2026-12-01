@@ -214,7 +214,8 @@ def recovery_ready(action,params):
     from packages.core import session,worker,legal_offline
     target=session.get(params.get('sessionId'))
     if target is None:return False
-    return not (getattr(target,'queue_paused',False) or getattr(target,'readonly_session',False)
+    from packages.core.agent_control import blocked
+    return not (getattr(target,'queue_paused',False) or blocked(target)
                 or legal_offline.is_illegal(target) or worker._native_handoff_blocked(target))
 
 

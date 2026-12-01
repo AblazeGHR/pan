@@ -708,7 +708,7 @@ export const useQueueStore = create<QueueStore>((set, get) => {
 
   startEdit: (id) => {
     const sid = useSessionStore.getState().currentSessionId;
-    if (!sid || useSessionStore.getState().sessions.find((session) => session.id === sid)?.readonlySession) return;
+    if (!sid) return;
     // Preserve the first edit transaction, including an in-flight PATCH.
     // Repeated clicks must not replace its draft or token.
     if (get().edits[sid]) return;
@@ -864,8 +864,7 @@ export const useQueueStore = create<QueueStore>((set, get) => {
       ? (get().queues[sid] ?? []).find((candidate) => edit && queueIdMatches(candidate.id, edit.id))
       : null;
     if (!sid || !edit || edit.saving || edit.acquiring || edit.releasing || !item
-        || !edit.serverToken || edit.error || item.meta?.dispatchState !== 'queued'
-        || useSessionStore.getState().sessions.find((session) => session.id === sid)?.readonlySession) return;
+        || !edit.serverToken || edit.error || item.meta?.dispatchState !== 'queued') return;
     // An unfinished upload/registration must never be committed, and a 'ready'
     // chip without a server attachment id is an invariant break that must block
     // saving rather than be silently dropped.

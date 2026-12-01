@@ -1238,7 +1238,10 @@ def session_unclaim_many(session_ids: list[str]) -> dict:
 
 @mcp.tool()
 def session_readonly(session_id: str, enabled: bool = True) -> dict:
-    """Set or clear persistent readonly on a session already managed by caller.
+    """Set or clear Block agent control (legacy readonlySession) on a managed Session.
+
+    Once enabled, all Agent control is blocked, including this tool clearing it;
+    an authenticated user can toggle it online. Source labels cannot bypass it.
 
     This operation never claims a session: the caller must be its current
     manager. Use ``enabled=False`` to unreadonly it.

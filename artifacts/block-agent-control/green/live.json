@@ -1,0 +1,117 @@
+{
+  "sourceSha": "5245e62c1f381a331014132a86e463159e9fcfb4",
+  "port": 51071,
+  "userQueueEdit": {
+    "ok": true,
+    "editToken": "owned-edit-token",
+    "expiresAt": 1796127154.587385,
+    "text": "owned-user-queued",
+    "bodyFormat": "text",
+    "revision": 1
+  },
+  "agentSourceSpoof": [
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    },
+    {
+      "ok": false,
+      "error": {
+        "code": "readonly_session",
+        "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+      }
+    }
+  ],
+  "agentPatch": {
+    "ok": false,
+    "error": {
+      "code": "readonly_session",
+      "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+    }
+  },
+  "agentToggleOff": {
+    "ok": false,
+    "error": {
+      "code": "readonly_session",
+      "message": "Block agent control is enabled for this Session; Agent operations are prohibited"
+    }
+  },
+  "stdioMcpAgentDenied": true,
+  "userReportSettingsChangedAndRestored": true,
+  "browserExit": 0,
+  "onlineIdleRunningToggleAndUserConsumption": true,
+  "portReleased": true
+}

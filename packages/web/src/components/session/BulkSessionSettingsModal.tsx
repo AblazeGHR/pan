@@ -484,12 +484,12 @@ export function BulkSessionSettingsModal({
           <label className="flex items-center gap-2 text-xs text-text-primary">
             <input
               type="checkbox"
-              aria-label="Readonly"
+              aria-label="Block agent control"
               checked={draft.readonly}
               disabled={busy || loading || !draft.managerId}
               onChange={(event) => setDraft((current) => ({ ...current, readonly: event.target.checked }))}
             />
-            Readonly (requires a manager)
+            Block agent control (requires a manager)
           </label>
           <label className="flex items-center gap-2 text-xs text-text-primary">
             <input

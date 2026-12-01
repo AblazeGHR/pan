@@ -1,0 +1,230 @@
+{
+  "sourceSha": "5245e62c1f381a331014132a86e463159e9fcfb4",
+  "port": 63065,
+  "userQueueEdit": {
+    "ok": false,
+    "error": {
+      "code": "readonly_session",
+      "message": "Readonly Session cannot be edited"
+    },
+    "items": [
+      {
+        "id": "q_ae8cd92483e64d2a81a59bcf59a33be4",
+        "queueItemId": "q_ae8cd92483e64d2a81a59bcf59a33be4",
+        "kind": "task",
+        "text": "owned-user-queued",
+        "createdAt": 1796125345.2132428,
+        "source": "user",
+        "meta": {
+          "seq": 1,
+          "taskId": null,
+          "revision": 1,
+          "dispatchState": "queued",
+          "locked": false,
+          "lockManual": false,
+          "lockSource": null,
+          "illegalBatchId": null,
+          "lockAutoReport": false,
+          "steerPending": false,
+          "steerError": null
+        }
+      }
+    ],
+    "queueRevision": 2,
+    "agentReportsPaused": false,
+    "queuePaused": true
+  },
+  "agentSourceSpoof": [
+    {
+      "status": "queued",
+      "workerId": null,
+      "sessionId": "ses_60a14bff9e83ff3a",
+      "queuePaused": true,
+      "pendingSpawn": false
+    },
+    {
+      "status": "queued",
+      "workerId": null,
+      "sessionId": "ses_60a14bff9e83ff3a",
+      "queuePaused": true,
+      "pendingSpawn": false
+    },
+    {
+      "status": "queued",
+      "workerId": null,
+      "sessionId": "ses_60a14bff9e83ff3a",
+      "queuePaused": true,
+      "pendingSpawn": false
+    },
+    {
+      "error": "Unknown task source: qq"
+    },
+    {
+      "status": "queued",
+      "workerId": null,
+      "sessionId": "ses_60a14bff9e83ff3a",
+      "queuePaused": true,
+      "pendingSpawn": false
+    },
+    {
+      "status": "queued",
+      "workerId": null,
+      "sessionId": "ses_60a14bff9e83ff3a",
+      "queuePaused": true,
+      "pendingSpawn": false
+    },
+    {
+      "status": "queued",
+      "workerId": null,
+      "sessionId": "ses_60a14bff9e83ff3a",
+      "queuePaused": true,
+      "pendingSpawn": false
+    },
+    {
+      "error": "Unknown task source: qq"
+    },
+    {
+      "status": "queued",
+      "workerId": null,
+      "sessionId": "ses_60a14bff9e83ff3a",
+      "queuePaused": true,
+      "pendingSpawn": false
+    },
+    {
+      "status": "queued",
+      "workerId": null,
+      "sessionId": "ses_60a14bff9e83ff3a",
+      "queuePaused": true,
+      "pendingSpawn": false
+    },
+    {
+      "status": "queued",
+      "workerId": null,
+      "sessionId": "ses_60a14bff9e83ff3a",
+      "queuePaused": true,
+      "pendingSpawn": false
+    },
+    {
+      "error": "Unknown task source: qq"
+    }
+  ],
+  "agentPatch": {
+    "id": "ses_60a14bff9e83ff3a",
+    "name": "Block-control-target",
+    "adapter": "cbc",
+    "cliSessionId": null,
+    "nativeControl": false,
+    "nativeControlCapable": true,
+    "model": "deepseek-v4-flash",
+    "permissionMode": "bypassPermissions",
+    "panAccess": {
+      "restrictToManaged": false,
+      "canClaimUnmanaged": false,
+      "autoClaimCreated": false
+    },
+    "restrictToManaged": false,
+    "canClaimUnmanaged": false,
+    "autoClaimCreated": false,
+    "sessionTemplate": null,
+    "originalPrompt": "",
+    "handoffPrompt": null,
+    "handoffReceipt": null,
+    "systemPrompt": "",
+    "alwaysThinkingEnabled": false,
+    "effort": "",
+    "maxThinkingTokens": null,
+    "modelContextWindow": null,
+    "modelAutoCompactTokenLimit": null,
+    "workdir": "D:\\project\\pan-worktrees\\practical-block-agent-control-20261201\\artifacts\\block-agent-control\\tmp-red-ui\\test_block_agent_control_owned0\\owned-profile\\workdirs\\Block-control-target",
+    "queuePendingCount": 10,
+    "queueAllLocked": false,
+    "queueRevision": 11,
+    "queuePaused": true,
+    "behavior": {
+      "syncWithGlobal": true,
+      "autoLockIllegalQueue": true,
+      "globalAutoLockIllegalQueue": true,
+      "revision": 0
+    },
+    "history": [],
+    "lastResult": null,
+    "currentIncident": null,
+    "activeTaskId": null,
+    "lastLegalWorkerState": null,
+    "legalOffline": true,
+    "illegalOffline": false,
+    "legalityDiagnostics": {
+      "migrationUncertainty": null,
+      "coverage": "pan-managed",
+      "revision": 0,
+      "outstanding": []
+    },
+    "rawUsage": null,
+    "totalUsage": null,
+    "usageEnrichmentPending": [],
+    "unreadDoneCount": 0,
+    "unreadDoneGeneration": 0,
+    "unreadDoneReadGeneration": 0,
+    "unreadTracking": true,
+    "unreadRecordingOverride": null,
+    "createdAt": "2026-12-01T19:42:25.159020",
+    "updatedAt": "2026-12-01T19:42:25.292369",
+    "order": null,
+    "pinned": false,
+    "pinOrder": null,
+    "pinRevision": 0,
+    "workspaceIds": [],
+    "managed": [],
+    "managedBy": "ses_d8935ed2e02714d2",
+    "readonlySession": true,
+    "reportsToManager": true,
+    "agentLevel": 2,
+    "reportSubscriptions": [],
+    "qqSubscriptions": [],
+    "qqReportTargets": [],
+    "wechatSubscriptions": [],
+    "notificationSettings": {
+      "browser": false,
+      "system": false
+    },
+    "msgBridgeEnabled": false,
+    "workerStatus": null,
+    "workerId": null,
+    "mcpEnabled": true,
+    "mcpLocked": false,
+    "mcpLockReason": null,
+    "mcpServers": [
+      "pan"
+    ],
+    "pluginBindings": [
+      {
+        "plugin_id": "pan",
+        "enabled": true,
+        "mode": "standalone"
+      }
+    ],
+    "pluginSelectionRevision": 1,
+    "pluginRestart": null,
+    "pluginConfigVersion": 2,
+    "outputMode": null,
+    "executionModes": [
+      "stream"
+    ],
+    "gameId": null,
+    "summaryRevision": 2,
+    "lastUserPreview": "",
+    "lastAssistantPreview": "",
+    "lastDisplayPreview": "",
+    "historyTotal": 0,
+    "historyEpoch": "d4292cd9a69742fc804947847da35335",
+    "historyRevision": 0
+  },
+  "agentToggleOff": {
+    "ok": true,
+    "managerId": "ses_d8935ed2e02714d2",
+    "sessionId": "ses_60a14bff9e83ff3a",
+    "readonlySession": false
+  },
+  "browserExit": 0,
+  "portReleased": true
+}
