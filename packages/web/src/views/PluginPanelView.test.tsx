@@ -809,7 +809,7 @@ describe('compact rotation order', () => {
     expect(handleFor('Main').getAttribute('aria-label')).toContain('第 1 位，共 2 位');
     expect(screen.getByRole('heading', { name: 'Main' }).getAttribute('title')).toContain('Main');
     // Long names stay readable through wrapping plus the full-name tooltip.
-    expect(screen.getByRole('heading', { name: 'Main' }).className).toContain('truncate');
+    expect(screen.getByRole('heading', { name: 'Main' }).className).not.toContain('truncate');
   });
 
   it('reorders with the mouse as a draft and saves exactly one atomic request', async () => {
@@ -977,16 +977,14 @@ describe('compact rotation order', () => {
     expect(screen.queryByText('0%')).toBe(null);
   });
 
-  it('keeps the query time in a focusable hint instead of a per-row line', async () => {
+  it('shows the actual last quota refresh on the account row', async () => {
+    const queriedAt = Date.now() - 60_000;
+    states.codex = snapshot('codex', ['p-a'], { 'p-a': quotaAt(queriedAt) });
     render(<AccountSwitcher panel={panel} />);
-    await screen.findByText('Secondary');
-    expect(screen.queryByText(/刚刚查询/)).toBe(null);
-    expect(screen.queryByText(/查询于 /)).toBe(null);
-    const row = screen.getAllByRole('listitem')[0]!;
-    const hint = within(row).getByTitle(/查询时间：/);
-    expect(hint.getAttribute('tabindex')).toBe('0');
-    expect(hint.getAttribute('aria-label')).toContain('查询时间：');
-    expect(within(row).queryByText(/刚刚查询/)).toBe(null);
+    const row = await screen.findByRole('listitem');
+    expect(within(row).getByText(/上次刷新：/)).toBeTruthy();
+    const time = within(row).getByText(new Date(queriedAt).toLocaleString());
+    expect(time.getAttribute('datetime')).toBe(new Date(queriedAt).toISOString());
   });
 
   it('keeps only a short order caption and moves long help into titles', async () => {
@@ -1003,13 +1001,14 @@ describe('compact rotation order', () => {
     expect(gate.getAttribute('aria-describedby')).toBe('cc-switch-gate-hint');
   });
 
-  it('keeps a long name on one truncated line with the full name available', async () => {
+  it('lets a long account name wrap without truncation', async () => {
     const longName = 'Synthetic A · 超长账号名称用于窄屏单行省略与完整名称读取';
     states.codex = snapshot('codex', ['p-a'], { 'p-a': quotaAt(Date.now()) });
     states.codex.providers[0]!.name = longName;
     render(<AccountSwitcher panel={panel} />);
     const heading = await screen.findByRole('heading', { name: /超长账号名称/ });
-    expect(heading.className).toContain('truncate');
+    expect(heading.className).toContain('[overflow-wrap:anywhere]');
+    expect(heading.className).not.toContain('truncate');
     expect(heading.getAttribute('title')).toContain(longName);
     expect(heading.getAttribute('aria-label')).toBe(longName);
   });

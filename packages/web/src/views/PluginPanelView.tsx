@@ -694,7 +694,7 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
               const refreshingQuota = refreshing.includes(gateKey);
               return <li key={provider.id}
                 ref={(element) => { if (element) rowRefs.current.set(provider.id, element); else rowRefs.current.delete(provider.id); }}
-                className={'flex items-center gap-2 rounded-xl border bg-bg-secondary px-2 py-1.5 '
+                className={'grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2 gap-y-1 rounded-xl border bg-bg-secondary px-2 py-1.5 '
                   + (provider.isCurrent ? 'border-accent' : 'border-border-default')
                   + (draggingId === provider.id ? ' opacity-70 ring-2 ring-accent/40' : '')}>
                 {canReorder && <button type="button"
@@ -709,30 +709,22 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
                   onPointerUp={(event) => endDrag(event, false)}
                   onPointerCancel={(event) => endDrag(event, true)}
                   onKeyDown={(event) => handleOrderKeyDown(event, provider.id)}
-                  className={'inline-flex h-9 w-7 shrink-0 touch-none select-none items-center justify-center rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-30 '
+                  className={'col-start-1 row-start-1 inline-flex h-9 w-7 shrink-0 touch-none select-none items-center justify-center rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-30 '
                     + (grabbedId === provider.id ? 'cursor-grabbing bg-accent/10 text-accent' : 'cursor-grab text-text-tertiary hover:text-text-primary')}>
                   <GripVertical size={16} aria-hidden="true" />
                 </button>}
-                <div className="min-w-0 flex-1">
-                  <div className="flex min-w-0 flex-col sm:flex-row sm:items-center sm:gap-3">
-                    <div className="flex min-w-0 items-center gap-2 sm:flex-1">
-                      <h2 className="min-w-0 truncate text-sm font-semibold"
-                        title={[provider.name, provider.notes, provider.origin].filter(Boolean).join(' · ')}
-                        aria-label={provider.name}>{provider.name}</h2>
-                      {provider.isCurrent && <span className="inline-flex shrink-0 items-center gap-1 text-xs text-accent">
-                        <Check size={13} aria-hidden="true" />当前</span>}
-                      {provider.category && <span className="hidden shrink-0 rounded bg-bg-primary px-1.5 text-[11px] text-text-tertiary sm:inline">{provider.category}</span>}
-                      {gated && <span className="shrink-0 rounded bg-amber-500/10 px-1.5 text-[11px] text-amber-500">Agent 已隐藏</span>}
-                    </div>
-                    <QuotaSummary quota={provider.quota} now={now} />
+                <div className="col-start-2 row-start-1 min-w-0 self-center">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                    <h2 className="min-w-0 [overflow-wrap:anywhere] text-sm font-semibold"
+                      title={[provider.name, provider.notes, provider.origin].filter(Boolean).join(' · ')}
+                      aria-label={provider.name}>{provider.name}</h2>
+                    {provider.isCurrent && <span className="inline-flex items-center gap-1 text-xs text-accent">
+                      <Check size={13} aria-hidden="true" />当前</span>}
+                    {provider.category && <span className="rounded bg-bg-primary px-1.5 text-[11px] text-text-tertiary [overflow-wrap:anywhere]">{provider.category}</span>}
+                    {gated && <span className="rounded bg-amber-500/10 px-1.5 text-[11px] text-amber-500">Agent 已隐藏</span>}
                   </div>
-                  {gateErrors[gateKey] && <p role="alert" className="mt-0.5 text-xs text-amber-500">
-                    保存设置失败：{gateErrors[gateKey]?.message}
-                    {gateErrors[gateKey]?.code === 'settings_conflict' ? '（已重新读取列表，请核对后再试）' : '（可重试）'}
-                  </p>}
-                  <QuotaError failure={quotaErrors[gateKey]} />
                 </div>
-                <div className="flex shrink-0 items-center gap-1">
+                <div className="col-start-3 row-start-1 flex items-center gap-1 self-center">
                   {provider.isCurrent
                     ? <span role="img" aria-label={`${provider.name}：当前配置`} title="当前配置"
                       className="inline-flex h-8 w-8 items-center justify-center text-accent"><Check size={16} aria-hidden="true" /></span>
@@ -757,6 +749,14 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
                         + (gated ? 'translate-x-4' : 'translate-x-0.5')} />
                     </span>
                   </button>}
+                </div>
+                <div className="col-span-2 col-start-2 row-start-2 min-w-0">
+                  <QuotaSummary quota={provider.quota} now={now} />
+                  {gateErrors[gateKey] && <p role="alert" className="mt-0.5 text-xs text-amber-500">
+                    保存设置失败：{gateErrors[gateKey]?.message}
+                    {gateErrors[gateKey]?.code === 'settings_conflict' ? '（已重新读取列表，请核对后再试）' : '（可重试）'}
+                  </p>}
+                  <QuotaError failure={quotaErrors[gateKey]} />
                 </div>
               </li>;
             })}
@@ -820,12 +820,6 @@ function resetShort(resetsAt: string | null, now: number): string {
 
 /** Short window label for narrow rows; the full label stays in the accessible
  *  name and in the desktop text. */
-function shortTierLabel(name: string): string {
-  if (/5\s*(小时|h)|five.?hour/i.test(name)) return '5h';
-  if (/7\s*天|周|week|seven.?day/i.test(name)) return '周';
-  return name;
-}
-
 /** The console reports consumption; the Panel reads "剩余" so an exhausted
  *  account is an explicit 0% remaining instead of a red 100% used. */
 function tierRemaining(tier: { usedPercent: number }): number {
@@ -848,33 +842,31 @@ function quotaHint(quota: AccountQuota, now: number): string {
   return parts.join('；');
 }
 
-/** One compact line per account: remaining window values, reset countdown on
- *  desktop and query details only in the focusable hint. No progress bars, no
- *  repeated query text. */
 function QuotaSummary({ quota, now }: { quota: AccountQuota | null; now: number }) {
-  const base = 'mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded text-xs text-text-secondary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:mt-0';
-  if (!quota) return <div className={base + ' text-text-tertiary'} tabIndex={0}
-    title="额度未查询" aria-label="额度未查询">额度未查询</div>;
+  const base = 'flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 rounded text-xs text-text-secondary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent';
+  if (!quota) return <div className={base + ' text-text-tertiary'}>
+    <span>额度未查询</span><span>上次刷新：暂无记录</span></div>;
   const hint = quotaHint(quota, now);
   return <div className={base} tabIndex={0} title={hint} aria-label={hint}>
     {quota.tiers.map((tier, index) => {
       const remaining = tierRemaining(tier);
-      return <span key={index} className="inline-flex items-center gap-1 whitespace-nowrap"
+      return <span key={index} className="inline-flex min-w-0 flex-wrap items-center gap-x-1 [overflow-wrap:anywhere]"
         title={resetLabel(tier.resetsAt, now)} aria-label={`${tierLabel(tier.name)}：剩余 ${remaining}%`}>
-        <span className="text-text-tertiary">
-          <span className="sm:hidden">{shortTierLabel(tier.name)}</span>
-          <span className="hidden sm:inline">{tierLabel(tier.name)}</span>
-        </span>
+        <span className="text-text-tertiary">{tierLabel(tier.name)}</span>
         <span className={remaining <= 0 ? 'text-red-400' : 'text-accent'}>剩余 <strong>{remaining}%</strong></span>
-        {/* Reset detail is desktop-only; the focusable hint keeps it available. */}
-        <Clock size={11} className="hidden text-text-tertiary sm:inline" aria-hidden="true" />
-        <span className="hidden text-text-tertiary sm:inline">{resetShort(tier.resetsAt, now)}</span>
+        <span className="inline-flex items-center gap-1 text-text-tertiary">
+          <Clock size={11} aria-hidden="true" />{resetShort(tier.resetsAt, now)}</span>
       </span>;
     })}
-    {quota.balances.map((balance, index) => <span key={index} className="whitespace-nowrap">
+    {quota.balances.map((balance, index) => <span key={index} className="min-w-0 [overflow-wrap:anywhere]">
       {balance.planName || '余额'} 剩余 {balance.remaining ?? '未知'} / {balance.total ?? '未知'} {balance.unit || ''}</span>)}
     {quota.tiers.length === 0 && quota.balances.length === 0 && <span className="text-text-tertiary">
       {quota.message || (quota.available ? '未返回额度明细' : '此配置暂无可用额度数据')}</span>}
+    <span className="text-text-tertiary">
+      上次刷新：{quota.queriedAt != null && Number.isFinite(quota.queriedAt)
+        ? <time dateTime={new Date(quota.queriedAt).toISOString()}>{new Date(quota.queriedAt).toLocaleString()}</time>
+        : '时间未知'}
+    </span>
   </div>;
 }
 

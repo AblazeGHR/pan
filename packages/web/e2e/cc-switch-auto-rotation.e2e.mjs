@@ -51,10 +51,11 @@ try {
   await expect(rows.filter({ hasText: 'Synthetic A' })).toContainText('剩余 0%');
   await expect(rows.filter({ hasText: 'Synthetic B' })).toContainText('剩余 80%');
   await expect(page.getByText('刚刚查询')).toHaveCount(0);
-  // Query details stay available from the focusable hint, not a row line.
+  // Refresh time is visible as well as available in the focusable quota details.
   await expect(page.getByTitle(/查询时间：/)).toHaveCount(2);
   await expect(page.getByTitle(/查询时间：/).first()).toHaveAttribute('tabindex', '0');
-  outcomes.push('remaining quota 0%/80% and focusable query hint');
+  await expect(rows.first().getByText(/上次刷新：/)).toBeVisible();
+  outcomes.push('remaining quota 0%/80% and visible refresh time');
   interactions.push({ step: 'remaining', exhausted: '0%', healthy: '80%' });
   await sourceHandle.scrollIntoViewIfNeeded();
   const sourceBox = await sourceHandle.boundingBox();
@@ -89,12 +90,37 @@ try {
   interactions.push({ step: 'keyboard-save', first: await rows.first().getByRole('heading').textContent(),
     focused: await page.evaluate(() => document.activeElement?.getAttribute('aria-label')) });
   await writeFile(path.join(evidence, 'accounts-interaction.json'), JSON.stringify(interactions, null, 2));
-  for (const width of [1440, 390]) {
+  for (const width of [1440, 1024, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 950 });
+    for (const row of await rows.all()) {
+      await expect(row.getByRole('heading')).toBeVisible();
+      await expect(row.getByText('official', { exact: true })).toBeVisible();
+      await expect(row.getByText('5 小时', { exact: true })).toBeVisible();
+      await expect(row.getByText('每周', { exact: true })).toBeVisible();
+      await expect(row.getByText(/上次刷新：/)).toBeVisible();
+      const time = row.locator('time');
+      await expect(time).toBeVisible();
+      assert.ok(Number.isFinite(Date.parse(await time.getAttribute('datetime'))), 'real refresh time exposed');
+      await expect(row.getByRole('button', { name: /^刷新 .* 额度$/ })).toBeVisible();
+      for (const tier of await row.getByTitle(/^重置于/).all()) {
+        await expect(tier.locator('svg')).toBeVisible();
+      }
+      const textFits = await row.getByRole('heading').evaluate((heading) => {
+        const style = getComputedStyle(heading);
+        const range = document.createRange();
+        range.selectNodeContents(heading);
+        const bounds = heading.closest('li').getBoundingClientRect();
+        return style.textOverflow !== 'ellipsis' && [...range.getClientRects()].every(
+          (rect) => rect.left >= bounds.left && rect.right <= bounds.right + 1 &&
+            rect.top >= bounds.top && rect.bottom <= bounds.bottom + 1,
+        );
+      });
+      assert.ok(textFits, `account name fully rendered at ${width}px`);
+    }
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.screenshot({ path: path.join(evidence, `accounts-${width}.png`), fullPage: true });
   }
-  outcomes.push('compact rows, mouse+keyboard order save and desktop/narrow screenshots');
+  outcomes.push('complete account details at 1440/1024/768/390/320 px and mouse+keyboard order save');
   await page.getByRole('button', { name: 'Auto Rotation', exact: true }).click();
   const channels = page.getByTestId('notification-source-cc-switch-recovery');
   await channels.getByLabel('System', { exact: true }).check();
