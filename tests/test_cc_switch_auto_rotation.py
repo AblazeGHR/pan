@@ -303,18 +303,45 @@ def test_priority_preserves_ties_current_and_wait_contract():
     assert rotation.choose(snapshot, 100, {'c': 100}) == {'decision': 'wait', 'until': 600}
 
 
-def test_priority_write_keeps_gate_and_revision(tmp_path):
+def test_saved_rotation_order_decides_the_next_switch_and_keeps_current():
+    def row(pid, used, reset):
+        return {'id': pid, 'fiveHour': {'usedPercent': used, 'resetsAt': reset},
+                'week': {'usedPercent': 50, 'resetsAt': reset + 100}}
+    snapshot = {'status': 'known', 'observedAt': 100, 'currentAccountId': 'a',
+                'accounts': [row('a', 100, 200), row('b', 20, 250), row('c', 30, 300)]}
+    # The Panel order saved through the bridge is the only input the rotation
+    # needs; no per-profile priority number is typed anywhere.
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        bridge = Bridge(directory, FakeCli(['a', 'b', 'c']))
+        bridge.invoke('panel_order', {'app': 'codex', 'expectedRevision': 0,
+                                      'ids': ['c', 'b', 'a']})
+        priorities = bridge.settings.priorities('codex')
+        assert rotation.choose(snapshot, 100, priorities)['provider'] == 'c'
+        # A still-usable current account stays selected even when the saved
+        # order ranks another usable account above it.
+        assert rotation.choose({**snapshot, 'accounts': [row('a', 10, 200),
+            row('b', 20, 250), row('c', 30, 300)]}, 100, priorities)['decision'] == 'current'
+
+
+def test_gate_write_keeps_rotation_order_and_refuses_a_priority_field(tmp_path):
     b = Bridge(tmp_path, FakeCli())
-    args = {'app': 'codex', 'id': 'p-b', 'nonManualDisabled': True, 'priority': 9, 'expectedRevision': 0}
-    b.invoke('panel_config', args)
-    assert b.settings.priorities('codex')['p-b'] == 9
+    b.invoke('panel_order', {'app': 'codex', 'expectedRevision': 0,
+                             'ids': ['p-b', 'p-a', 'p-c']})
+    priorities = b.settings.priorities('codex')
+    b.invoke('panel_config', {'app': 'codex', 'id': 'p-b', 'nonManualDisabled': True,
+                              'expectedRevision': 1})
+    # A gate write never moves rotation order; only the full-order operation does.
+    assert b.settings.priorities('codex') == priorities
     assert b.settings.gated('codex', 'p-b')
     with pytest.raises(BridgeError):
         b.invoke('auto_switch', {'app': 'codex', 'id': 'p-b', 'expectedCurrentId': 'p-a'})
-    args.update(expectedRevision=1, nonManualDisabled=False)
-    args.pop('priority')
-    b.invoke('panel_config', args)
-    assert b.settings.priorities('codex')['p-b'] == 9
+    with pytest.raises(ValueError, match='未知设置参数'):
+        b.invoke('panel_config', {'app': 'codex', 'id': 'p-b', 'nonManualDisabled': False,
+                                  'expectedRevision': 2, 'priority': 9})
+    b.invoke('panel_config', {'app': 'codex', 'id': 'p-b', 'nonManualDisabled': False,
+                              'expectedRevision': 2})
+    assert b.settings.priorities('codex') == priorities
 
 
 def test_other_replica_cannot_acknowledge_disable(tmp_path):

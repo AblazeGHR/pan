@@ -44,11 +44,13 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
             return {'currentProviderId': current[0], 'providers': [
                 {'id': pid, 'name': 'Synthetic ' + pid.upper(), 'category': 'official'} for pid in quotas]}
         if args[3] == 'quota':
+            import datetime
             import time
             now = time.time()
             return {'app': 'codex', 'providerId': args[4], 'status': 'ok', 'available': True,
                     'queriedAt': int(now * 1000), 'result': {'type': 'subscription', 'quota': {'success': True,
-                    'tiers': [{'name': name, 'utilization': used, 'resetsAt': now + seconds}
+                    'tiers': [{'name': name, 'utilization': used, 'resetsAt': datetime.datetime.fromtimestamp(
+                        now + seconds, datetime.timezone.utc).isoformat().replace('+00:00', 'Z')}
                               for name, used, seconds in zip(['five_hour', 'seven_day'], quotas[args[4]], [3600, 7200])]}}}
         if args[3] == 'switch':
             current[0] = args[4]
@@ -85,7 +87,8 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
                 async with runtime.lifespan(server) as plugin:
                     runtime_box.append(plugin)
                     bridge = plugin.controller.bridge
-                    for action, operation in [('list', 'panel_list'), ('quota', 'panel_quota'), ('config', 'panel_config')]:
+                    for action, operation in [('list', 'panel_list'), ('quota', 'panel_quota'),
+                                              ('config', 'panel_config'), ('order', 'panel_order')]:
                         async def execute(arguments, operation=operation):
                             return await asyncio.to_thread(bridge.invoke, operation, arguments)
                         host.local_executors[('cc-switch-bridge', 'accounts', 'cc-switch-bridge.' + operation)] = execute
