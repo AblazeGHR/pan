@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import PluginPanelView, { AccountSwitcher, formatClockDuration } from './PluginPanelView';
 import { invokePluginPanel } from '@/services/api';
-import { resetPluginPanelRuntime } from './pluginPanelRuntime';
+import { resetPluginPanelRuntime, startListRequest } from './pluginPanelRuntime';
 import { ViewEntryRail } from '@/components/layout/ViewEntryRail';
 import { ViewEntryGroups } from '@/components/layout/ViewEntryGroups';
 import { usePluginPanelStore } from '@/stores/pluginPanelStore';
@@ -125,6 +125,23 @@ const callsOf = (action: string) => vi.mocked(invokePluginPanel).mock.calls
 const quotaIds = () => callsOf('quota').map((call) => String(call[3].id)).sort();
 
 describe('plugin account panel', () => {
+  it('reuses a preloaded list that completed before the panel mounted in StrictMode', async () => {
+    const scope = { pluginId: panel.pluginId, panelId: panel.id };
+    let ticket: ReturnType<typeof startListRequest> | null = startListRequest(scope, 'codex', () =>
+      invokePluginPanel<AccountSnapshot>(scope.pluginId, scope.panelId, 'list', { app: 'codex' }));
+    await ticket.promise;
+    render(<StrictMode><AccountSwitcher panel={panel} takeInitialList={() => {
+      const result = ticket;
+      ticket = null;
+      return result;
+    }} /></StrictMode>);
+    await screen.findByRole('heading', { name: 'Main' });
+    expect(callsOf('list')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
+    await flushAll();
+    expect(callsOf('list')).toHaveLength(2);
+  });
+
   it('shows reauthentication requirements and prevents selecting an incomplete account', async () => {
     states.codex.accounts = states.codex.accounts.map((account) => ({ ...account, reauthRequired: !account.isDefault }));
     render(<AccountSwitcher panel={panel} />);

@@ -9,7 +9,7 @@ import {
   QUOTA_REFRESH_CONCURRENCY, bumpSnapshotVersion, captureQuotaVersions, currentQuotaVersion,
   currentSnapshotVersion, dedupeQuotaRequest, markQuotaVersion, mergeSnapshots, needsQuotaRefresh,
   readCachedSnapshot, runLimited, startListRequest, writeCachedSnapshot,
-  type PanelScope, type QuotaResult,
+  type ListTicket, type PanelScope, type QuotaResult,
 } from './pluginPanelRuntime';
 
 const button = 'inline-flex items-center justify-center gap-2 rounded-lg border border-border-default px-3 py-2 text-sm disabled:opacity-40 hover:bg-bg-hover';
@@ -42,7 +42,9 @@ export function formatClockDuration(milliseconds: number): string | null {
   return hours > 0 ? `${hours}h ${minutes % 60}min` : `${minutes}min`;
 }
 
-export default function PluginPanelView() {
+type InitialList = () => ListTicket | null;
+
+export default function PluginPanelView({ takeInitialList }: { takeInitialList?: InitialList }) {
   const { pluginId, panelId } = useParams();
   const [search, setSearch] = useSearchParams();
   const { panels, error, loaded, load } = usePluginPanelStore();
@@ -54,7 +56,7 @@ export default function PluginPanelView() {
   </div>;
   if (panel.renderer === 'web-app/v1') return <WebAppPanel panel={panel} />;
   if (panel.renderer !== 'account-switcher/v1') return <div className="p-6">此版本不支持该面板</div>;
-  if (!panel.actions.rotation_status) return <AccountSwitcher key={panel.pluginId + '/' + panel.id} panel={panel} />;
+  if (!panel.actions.rotation_status) return <AccountSwitcher key={panel.pluginId + '/' + panel.id} panel={panel} takeInitialList={takeInitialList} />;
   const rotation = search.get('page') === 'auto-rotation';
   return <div className="h-full min-h-0 flex flex-col">
     <nav aria-label="CC Switch 子页" className="flex flex-wrap gap-2 border-b border-border-default p-3 pl-14 sm:pl-3">
@@ -62,7 +64,7 @@ export default function PluginPanelView() {
       <button type="button" className={button} aria-current={rotation ? 'page' : undefined} onClick={() => setSearch({ page: 'auto-rotation' })}>Auto Rotation</button>
     </nav>
     <div className="min-h-0 flex-1">{rotation ? <AutoRotationPanel key={panel.path} panel={panel} />
-      : <AccountSwitcher key={panel.path} panel={panel} />}</div>
+      : <AccountSwitcher key={panel.path} panel={panel} takeInitialList={takeInitialList} />}</div>
   </div>;
 }
 
@@ -99,7 +101,7 @@ function hasCliCode(failure: PanelFailure | null | undefined): failure is PanelF
   return !!failure?.code && CLI_GUIDANCE_CODES.has(failure.code);
 }
 
-export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
+export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel; takeInitialList?: InitialList }) {
   const scope: PanelScope = useMemo(() => ({ pluginId: panel.pluginId, panelId: panel.id }),
     [panel.pluginId, panel.id]);
   const [app, setApp] = useState('codex');
@@ -264,13 +266,18 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
       QUOTA_REFRESH_CONCURRENCY);
   }, [refreshQuota]);
 
+  const initialList = useRef<ListTicket | null>(null);
   const loadSnapshot = useCallback(async (targetApp: string, refreshQuotaAfter: boolean) => {
     viewTokens.current[targetApp] = (viewTokens.current[targetApp] ?? 0) + 1;
     const token = viewTokens.current[targetApp];
     setListLoading((current) => ({ ...current, [targetApp]: true }));
     setListErrors((current) => ({ ...current, [targetApp]: null }));
     try {
-      const ticket = startListRequest(scope, targetApp, () =>
+      const useInitial = refreshQuotaAfter && targetApp === 'codex';
+      if (useInitial) initialList.current ??= takeInitialList?.() ?? null;
+      const initial = useInitial ? initialList.current : null;
+      const ticket = (initial?.snapshotVersion === currentSnapshotVersion(scope, targetApp) ? initial : null)
+        ?? startListRequest(scope, targetApp, () =>
         invokePluginPanel<AccountSnapshot>(panel.pluginId, panel.id, 'list', { app: targetApp }));
       const value = await ticket.promise;
       if (!mounted.current || viewTokens.current[targetApp] !== token) return;
@@ -289,10 +296,11 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
         [targetApp]: failureOf(reason, '读取失败') }));
     } finally {
       if (mounted.current && viewTokens.current[targetApp] === token) {
+        if (targetApp === 'codex') initialList.current = null;
         setListLoading((current) => ({ ...current, [targetApp]: false }));
       }
     }
-  }, [scope, panel.pluginId, panel.id, mergeInto, autoRefresh, clearCliGuidance]);
+  }, [scope, panel.pluginId, panel.id, mergeInto, autoRefresh, clearCliGuidance, takeInitialList]);
 
   const sourceProviders = snapshot?.providers ?? EMPTY_PROVIDERS;
   const displayProviders = useMemo(() => {

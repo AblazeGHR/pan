@@ -2,6 +2,7 @@ import { lazy, Suspense } from 'react';
 import { createBrowserRouter, Navigate } from 'react-router-dom';
 import App from './App';
 import ChatRoute from './views/ChatRoute';
+import PluginPanelRoute from './views/PluginPanelRoute';
 import { deferredView } from './views/deferredView';
 
 const EditorView = deferredView(() => import('./views/EditorView'));
@@ -9,7 +10,6 @@ const EditorView = deferredView(() => import('./views/EditorView'));
 const ManageView = lazy(() => import('./views/ManageView'));
 const JobsView = lazy(() => import('./views/JobsView'));
 const TerminalPanel = lazy(() => import('./views/TerminalPanel'));
-const PluginPanelView = lazy(() => import('./views/PluginPanelView'));
 const LockerView = lazy(() => import('./views/LockerView'));
 const ActionsView = lazy(() => import('./views/ActionsView'));
 const AutomationView = lazy(() => import('./views/AutomationView'));
@@ -52,7 +52,7 @@ export const router = createBrowserRouter(
         },
         {
           path: 'plugins/:pluginId/:panelId',
-          element: deferredRoute(<PluginPanelView />),
+          element: <PluginPanelRoute />,
         },
         {
           path: 'schedules',

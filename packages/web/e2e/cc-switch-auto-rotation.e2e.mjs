@@ -19,6 +19,56 @@ try {
     headers: { Origin: base }, data: { key: process.env.PAN_TEST_PASSWORD },
   });
   assert.equal(response.status(), 200);
+  const weakPage = await context.newPage();
+  weakPage.on('pageerror', error => errors.push(error.message));
+  const accountPath = `${base}/react/plugins/cc-switch-bridge/accounts`;
+  const delays = { chunk: 700, list: 850 };
+  const timeline = {};
+  let coldListCalls = 0;
+  const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  await weakPage.route('**/assets/PluginPanelView-*.js', async route => {
+    timeline.chunkStart ??= performance.now();
+    await delay(delays.chunk);
+    timeline.chunkRelease ??= performance.now();
+    await route.continue();
+  });
+  await weakPage.route('**/api/plugins/cc-switch-bridge/panels/accounts/actions/list', async route => {
+    coldListCalls += 1;
+    timeline.listStart ??= performance.now();
+    await delay(delays.list);
+    await route.continue();
+  });
+  const start = performance.now();
+  await weakPage.goto(accountPath, { waitUntil: 'domcontentloaded' });
+  await expect(weakPage.getByRole('heading', { name: /^Synthetic A/ })).toBeVisible();
+  const firstAccountMs = performance.now() - start;
+  assert.ok(timeline.listStart && timeline.chunkRelease, 'both cold-path delays were applied');
+  assert.ok(timeline.listStart < timeline.chunkRelease, 'list starts while the panel chunk is still held');
+  assert.equal(coldListCalls, 1, 'the mounted panel consumes the already-started list');
+  await weakPage.getByRole('button', { name: 'Auto Rotation', exact: true }).click();
+  await expect(weakPage.getByRole('heading', { name: 'Auto Rotation', exact: true })).toBeVisible();
+  let releaseRefresh;
+  const refreshHeld = new Promise(resolve => { releaseRefresh = resolve; });
+  let refreshStarted = false;
+  await weakPage.route('**/api/plugins/cc-switch-bridge/panels/accounts/actions/list', async route => {
+    refreshStarted = true;
+    await refreshHeld;
+    await route.continue();
+  });
+  const revisit = performance.now();
+  try {
+    await weakPage.getByRole('button', { name: '账号配置', exact: true }).click();
+    await expect(weakPage.getByRole('heading', { name: /^Synthetic A/ })).toBeVisible();
+    await expect.poll(() => refreshStarted).toBe(true);
+    await writeFile(path.join(evidence, 'weak-network.json'), JSON.stringify({
+      delays, firstAccountMs, listStartBeforeChunkReleaseMs: timeline.chunkRelease - timeline.listStart,
+      cachedRevisitMs: performance.now() - revisit,
+    }, null, 2));
+  } finally {
+    releaseRefresh();
+    await weakPage.close();
+  }
+  outcomes.push('weak network cold account list and cached revisit before background refresh');
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${base}/react/plugins/cc-switch-bridge/accounts?page=auto-rotation`);
