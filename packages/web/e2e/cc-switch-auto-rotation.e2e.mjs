@@ -12,6 +12,7 @@ await mkdir(evidence, { recursive: true });
 const browser = await chromium.launch({ headless: true });
 const errors = [];
 const outcomes = [];
+const interactions = [];
 try {
   const context = await browser.newContext();
   const response = await context.request.post(`${base}/api/automation/login`, {
@@ -35,12 +36,65 @@ try {
   await page.getByRole('button', { name: '停用自动轮换', exact: true }).click();
   outcomes.push('explicit new/resume and disable use production HTTP Panel');
   await page.getByRole('button', { name: '账号配置', exact: true }).click();
-  const priority = page.getByRole('spinbutton', { name: 'Synthetic A 轮换优先级' });
-  await expect(priority).toBeVisible();
-  await priority.fill('8');
-  await page.getByRole('article').filter({ has: priority }).getByRole('button', { name: '保存优先级' }).click();
-  await expect(priority).toHaveValue('8');
-  outcomes.push('priority editing persisted by production Panel config');
+  // Compact rows: the numeric priority input is gone; order is the priority.
+  await expect(page.getByRole('spinbutton')).toHaveCount(0);
+  await expect(page.getByText('越靠上越优先', { exact: false })).toBeVisible();
+  const rows = page.getByRole('listitem');
+  await expect(rows).toHaveCount(2);
+  const sourceRow = rows.filter({ hasText: 'Synthetic B' }).first();
+  const targetRow = rows.filter({ hasText: 'Synthetic A' }).first();
+  const sourceHandle = sourceRow.getByRole('button', { name: /^调整 Synthetic B 顺序/ });
+  // Let the entry quota refreshes finish first; their text can reflow rows.
+  await expect(page.getByText('额度未查询')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '刷新 Synthetic B 额度' })).toBeEnabled();
+  // The row reads remaining quota: the exhausted account is an explicit 0%.
+  await expect(rows.filter({ hasText: 'Synthetic A' })).toContainText('剩余 0%');
+  await expect(rows.filter({ hasText: 'Synthetic B' })).toContainText('剩余 80%');
+  await expect(page.getByText('刚刚查询')).toHaveCount(0);
+  // Query details stay available from the focusable hint, not a row line.
+  await expect(page.getByTitle(/查询时间：/)).toHaveCount(2);
+  await expect(page.getByTitle(/查询时间：/).first()).toHaveAttribute('tabindex', '0');
+  outcomes.push('remaining quota 0%/80% and focusable query hint');
+  interactions.push({ step: 'remaining', exhausted: '0%', healthy: '80%' });
+  await sourceHandle.scrollIntoViewIfNeeded();
+  const sourceBox = await sourceHandle.boundingBox();
+  const targetBox = await targetRow.boundingBox();
+  assert.ok(sourceBox && targetBox);
+  await page.mouse.move(sourceBox.x + sourceBox.width / 2, sourceBox.y + sourceBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(sourceBox.x + sourceBox.width / 2, targetBox.y + 2, { steps: 8 });
+  await page.mouse.up();
+  await expect(page.getByText('顺序未保存')).toBeVisible();
+  assert.equal(await rows.first().getByRole('heading').textContent(), 'Synthetic B');
+  interactions.push({ step: 'mouse-drag', first: await rows.first().getByRole('heading').textContent(),
+    draft: await page.getByText('顺序未保存').isVisible() });
+  await page.screenshot({ path: path.join(evidence, 'accounts-order-draft.png'), fullPage: true });
+  await page.getByRole('button', { name: '保存顺序', exact: true }).click();
+  await expect(page.getByText('顺序已保存。').first()).toBeVisible();
+  // The full order is persisted as one revision and rendered back top-first.
+  await expect(rows.first().getByRole('heading')).toHaveText('Synthetic B');
+  await page.getByRole('button', { name: '刷新列表', exact: true }).click();
+  await expect(rows.first().getByRole('heading')).toHaveText('Synthetic B');
+  // Right-side actions never start a drag or a pending order.
+  await page.getByRole('button', { name: /^刷新 Synthetic A/ }).click();
+  await expect(page.getByText('顺序未保存')).toHaveCount(0);
+  // Keyboard reorder: pick up, move, save with Enter.
+  const keyboardHandle = page.getByRole('button', { name: /^调整 Synthetic A/ });
+  await keyboardHandle.focus();
+  await page.keyboard.press('Space');
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('顺序已保存。').first()).toBeVisible();
+  await expect(rows.first().getByRole('heading')).toContainText('Synthetic A');
+  interactions.push({ step: 'keyboard-save', first: await rows.first().getByRole('heading').textContent(),
+    focused: await page.evaluate(() => document.activeElement?.getAttribute('aria-label')) });
+  await writeFile(path.join(evidence, 'accounts-interaction.json'), JSON.stringify(interactions, null, 2));
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 950 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.screenshot({ path: path.join(evidence, `accounts-${width}.png`), fullPage: true });
+  }
+  outcomes.push('compact rows, mouse+keyboard order save and desktop/narrow screenshots');
   await page.getByRole('button', { name: 'Auto Rotation', exact: true }).click();
   const channels = page.getByTestId('notification-source-cc-switch-recovery');
   await channels.getByLabel('System', { exact: true }).check();

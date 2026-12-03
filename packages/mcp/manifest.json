@@ -153,6 +153,10 @@
               "capability": "cc-switch-bridge.default_account",
               "effect": "write_external"
             },
+            "order": {
+              "capability": "cc-switch-bridge.panel_order",
+              "effect": "write_external"
+            },
             "rotation_status": {
               "capability": "cc-switch-bridge.rotation_status",
               "effect": "read"

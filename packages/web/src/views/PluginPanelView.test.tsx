@@ -12,12 +12,30 @@ import { usePluginPanelStore } from '@/stores/pluginPanelStore';
 import type { AccountQuota, AccountSnapshot, PluginPanel } from '@/types/pluginPanels';
 
 vi.mock('@/services/api', () => ({ invokePluginPanel: vi.fn(), fetchPluginPanels: vi.fn() }));
+
+/** jsdom has no PointerEvent; the drag tests need pointerId/pointerType plus
+ *  the MouseEvent coordinates, so a minimal MouseEvent-backed stand-in is
+ *  installed only for this file. */
+if (!('PointerEvent' in window)) {
+  class PointerEventPolyfill extends MouseEvent {
+    readonly pointerId: number;
+    readonly pointerType: string;
+    constructor(type: string, init: PointerEventInit = {}) {
+      super(type, init);
+      this.pointerId = init.pointerId ?? 0;
+      this.pointerType = init.pointerType ?? 'mouse';
+    }
+  }
+  Object.defineProperty(window, 'PointerEvent', { value: PointerEventPolyfill, configurable: true });
+}
+
 const panel: PluginPanel = { id: 'accounts', pluginId: 'cc-switch-bridge', title: 'CC Switch',
   renderer: 'account-switcher/v1', path: '/plugins/cc-switch-bridge/accounts', actions: {
     list: { capability: 'cc-switch-bridge.panel_list', effect: 'read' },
     quota: { capability: 'cc-switch-bridge.panel_quota', effect: 'read' },
     switch: { capability: 'cc-switch-bridge.panel_switch', effect: 'write_external' },
     config: { capability: 'cc-switch-bridge.panel_config', effect: 'write_external' },
+    order: { capability: 'cc-switch-bridge.panel_order', effect: 'write_external' },
     default_account: { capability: 'cc-switch-bridge.default_account', effect: 'write_external' },
   } };
 
@@ -67,7 +85,13 @@ beforeEach(() => {
       return { id, app: targetApp, quota: value };
     }
     if (!target) throw new Error('missing app state');
-    if (action === 'config') {
+    if (action === 'order') {
+      const ids = args.ids as string[];
+      const byId = new Map(target.providers.map((provider) => [provider.id, provider]));
+      states[targetApp] = { ...target, revision: (target.revision ?? 0) + 1, updatedAt: Date.now(),
+        providers: ids.map((id) => byId.get(id))
+          .filter((provider): provider is AccountSnapshot['providers'][number] => provider !== undefined) };
+    } else if (action === 'config') {
       const id = String(args.id);
       states[targetApp] = { ...target, revision: (target.revision ?? 0) + 1, updatedAt: Date.now(),
         providers: target.providers.map((provider) => provider.id === id
@@ -119,22 +143,22 @@ describe('plugin account panel', () => {
       tiers: [{ name: '5小时', usedPercent: 70, resetsAt: new Date(NOW + 90 * 60_000 + 30_000).toISOString() }], balances: [],
     } });
     fireEvent.click(screen.getByRole('button', { name: '刷新 Main 额度' }));
-    await screen.findByText('70%');
+    await screen.findByText('30%');
     expect(invokePluginPanel).toHaveBeenLastCalledWith('cc-switch-bridge', 'accounts', 'quota', { app: 'codex', id: 'p-a' });
   });
 
   it('switches a provider directly from one click, sends the observed current ID and admits only once', async () => {
     render(<AccountSwitcher panel={panel} />);
     await screen.findByText('Secondary');
-    fireEvent.click(screen.getByRole('button', { name: '启用配置' }));
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     expect(invokePluginPanel).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('alertdialog')).toBe(null);
     await flush();
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
     let finish: (value: AccountSnapshot) => void = () => {};
     vi.mocked(invokePluginPanel).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    fireEvent.click(screen.getByRole('button', { name: '启用配置' }));
-    fireEvent.click(screen.getByRole('button', { name: '启用配置' }));
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     expect(invokePluginPanel).toHaveBeenCalledTimes(3);
     expect(invokePluginPanel).toHaveBeenLastCalledWith('cc-switch-bridge', 'accounts', 'switch',
       { app: 'codex', id: 'p-a', expectedCurrentId: 'p-b' }, expect.any(String));
@@ -147,11 +171,11 @@ describe('plugin account panel', () => {
     render(<AccountSwitcher panel={panel} />);
     await screen.findByText('Secondary');
     vi.mocked(invokePluginPanel).mockRejectedValueOnce(new Error('连接中断，结果不确定'));
-    fireEvent.click(screen.getByRole('button', { name: '启用配置' }));
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     await screen.findByText(/切换结果尚未确认/);
-    expect(screen.getByRole('button', { name: '启用配置' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: /^启用配置/ }).hasAttribute('disabled')).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '启用配置' }).hasAttribute('disabled')).toBe(false));
+    await waitFor(() => expect(screen.getByRole('button', { name: /^启用配置/ }).hasAttribute('disabled')).toBe(false));
   });
 
   it('keeps default-account switching separate from provider selection', async () => {
@@ -204,9 +228,9 @@ describe('non-manual gate', () => {
     await screen.findByText('Secondary');
     expect(gate('Secondary').getAttribute('aria-checked')).toBe('true');
     expect(gate('Main').getAttribute('aria-checked')).toBe('false');
-    expect(screen.getByText('已对 Agent 隐藏')).toBeTruthy();
+    expect(screen.getByText('Agent 已隐藏')).toBeTruthy();
     // Manual switching is the explicit user path: the gated row stays enabled.
-    expect(screen.getByRole('button', { name: '启用配置' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: /^启用配置/ }).hasAttribute('disabled')).toBe(false);
   });
 
   it('saves the gate with the observed revision, both flags absent, and a request id', async () => {
@@ -302,7 +326,7 @@ describe('CLI availability guidance', () => {
     await flushAll();
     expect(screen.queryByRole('link', { name: /AblazeGHR\/cc-switch-pan/ })).toBe(null);
     expect(screen.queryByText(/额度刷新失败/)).toBe(null);
-    expect(screen.getByText('80%')).toBeTruthy();
+    expect(screen.getByText('20%')).toBeTruthy();
   });
 
   it('does not leak a quota CLI issue to another app and clears guidance after recovery', async () => {
@@ -327,18 +351,18 @@ describe('CLI availability guidance', () => {
     render(<AccountSwitcher panel={panel} />);
     await screen.findByText('Secondary');
     vi.mocked(invokePluginPanel).mockRejectedValueOnce(withCode('无法启动已配置的 cc-switch CLI', 'cli_unavailable'));
-    fireEvent.click(screen.getByRole('button', { name: '启用配置' }));
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     await flushAll();
     expect(screen.getByRole('heading', { name: '无法启动 cc-switch CLI' })).toBeTruthy();
     expect(screen.getByRole('link', { name: /AblazeGHR\/cc-switch-pan/ })).toBeTruthy();
     expect(screen.getByText(/切换结果尚未确认/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: '启用配置' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: /^启用配置/ }).hasAttribute('disabled')).toBe(true);
 
     fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
     await flushAll();
     expect(screen.queryByRole('link', { name: /AblazeGHR\/cc-switch-pan/ })).toBe(null);
     expect(screen.getByText('无法启动已配置的 cc-switch CLI')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '启用配置' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: /^启用配置/ }).hasAttribute('disabled')).toBe(false);
   });
 
   it('shows the same guidance when default-account selection cannot start the CLI', async () => {
@@ -356,7 +380,7 @@ describe('CLI availability guidance', () => {
     render(<AccountSwitcher panel={panel} />);
     await screen.findByText('Secondary');
     vi.mocked(invokePluginPanel).mockRejectedValueOnce(withCode('cc-switch 执行失败（退出码 1）', 'cli_failed'));
-    fireEvent.click(screen.getByRole('button', { name: '启用配置' }));
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     await flushAll();
     expect(screen.getByText('cc-switch 执行失败（退出码 1）')).toBeTruthy();
     expect(screen.queryByRole('link', { name: /AblazeGHR\/cc-switch-pan/ })).toBe(null);
@@ -404,39 +428,40 @@ describe('quota relative times on a controlled clock', () => {
       { name: 'weekly', usedPercent: 30, resetsAt: new Date(NOW + 96 * 3600_000).toISOString() },
       { name: 'monthly', usedPercent: 10, resetsAt: new Date(NOW + 59 * 60_000).toISOString() },
       { name: 'long', usedPercent: 40, resetsAt: new Date(NOW + (130 * 3600_000 + 41 * 60_000)).toISOString() }] }));
-    expect(screen.getByText(/距现在剩余 1h 30min/)).toBeTruthy();
-    expect(screen.getByText(/距现在剩余 4d 0h 0min/)).toBeTruthy();
-    expect(screen.getByText(/距现在剩余 59min/)).toBeTruthy();
-    expect(screen.getByText(/距现在剩余 5d 10h 41min/)).toBeTruthy();
-    expect(screen.getByText(/距现在已过去 15min/)).toBeTruthy();
-    const article = screen.getByRole('heading', { name: 'Main' }).closest('article');
-    expect(article).toBeTruthy();
-    const raw = within(article as HTMLElement).getAllByText(/重置于 /);
+    expect(screen.getByText('重置 1h 30min')).toBeTruthy();
+    expect(screen.getByText('重置 4d 0h 0min')).toBeTruthy();
+    expect(screen.getByText('重置 59min')).toBeTruthy();
+    expect(screen.getByText('重置 5d 10h 41min')).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 15min/)).toBeTruthy();
+    const row = screen.getByRole('heading', { name: 'Main' }).closest('li');
+    expect(row).toBeTruthy();
+    // The absolute reset time stays available as the tooltip of each window.
+    const raw = within(row as HTMLElement).getAllByTitle(/^重置于 /);
     expect(raw).toHaveLength(4);
-    for (const line of raw) expect(line.textContent).toMatch(/重置于 \d/);
+    for (const line of raw) expect(line.getAttribute('title')).toMatch(/重置于 \d/);
   });
 
   it('advances the relative times from the local clock alone, without new requests', async () => {
     await showQuota(quota({ queriedAt: NOW - 135 * 60_000, tiers: [
       { name: 'five_hour', usedPercent: 70, resetsAt: new Date(NOW + 90 * 60_000).toISOString() }] }));
-    expect(screen.getByText(/距现在剩余 1h 30min/)).toBeTruthy();
-    expect(screen.getByText(/距现在已过去 2h 15min/)).toBeTruthy();
+    expect(screen.getByText('重置 1h 30min')).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 2h 15min/)).toBeTruthy();
     const calls = vi.mocked(invokePluginPanel).mock.calls.length;
     tick(90_000);
-    expect(screen.getByText(/距现在剩余 1h 28min/)).toBeTruthy();
-    expect(screen.getByText(/距现在已过去 2h 16min/)).toBeTruthy();
+    expect(screen.getByText('重置 1h 28min')).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 2h 16min/)).toBeTruthy();
     expect(vi.mocked(invokePluginPanel).mock.calls.length).toBe(calls);
   });
 
   it('ticks across the day boundary without new requests', async () => {
     await showQuota(quota({ queriedAt: NOW - 25 * 3600_000, tiers: [
       { name: 'weekly', usedPercent: 70, resetsAt: new Date(NOW + 24 * 3600_000).toISOString() }] }));
-    expect(screen.getByText(/距现在剩余 1d 0h 0min/)).toBeTruthy();
-    expect(screen.getByText(/距现在已过去 1d 1h 0min/)).toBeTruthy();
+    expect(screen.getByText('重置 1d 0h 0min')).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 1d 1h 0min/)).toBeTruthy();
     const calls = vi.mocked(invokePluginPanel).mock.calls.length;
     tick(60_000);
-    expect(screen.getByText(/距现在剩余 23h 59min/)).toBeTruthy();
-    expect(screen.getByText(/距现在已过去 1d 1h 1min/)).toBeTruthy();
+    expect(screen.getByText('重置 23h 59min')).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 1d 1h 1min/)).toBeTruthy();
     expect(vi.mocked(invokePluginPanel).mock.calls.length).toBe(calls);
   });
 
@@ -446,9 +471,9 @@ describe('quota relative times on a controlled clock', () => {
       { name: 'weekly', usedPercent: 5, resetsAt: null },
       { name: 'monthly', usedPercent: 5, resetsAt: 'not-a-timestamp' }] }));
     tick(90 * 60_000);
-    expect(screen.getByText(/距现在剩余 0min/)).toBeTruthy();
+    expect(screen.getByText('重置 0min')).toBeTruthy();
     tick(30_000);
-    expect(screen.getByText(/重置于 .+ · 已到期/)).toBeTruthy();
+    expect(screen.getByText('已到期')).toBeTruthy();
     expect(screen.getAllByText('重置时间未知')).toHaveLength(2);
   });
 
@@ -466,10 +491,10 @@ describe('quota relative times on a controlled clock', () => {
     render(<AccountSwitcher panel={panel} />);
     await flush();
     expect(callsOf('list')).toHaveLength(1);
-    expect(screen.getByText(/距现在已过去 3h 0min/)).toBeTruthy();
-    expect(screen.getByText(/距现在已过去 25min/)).toBeTruthy();
-    expect(screen.getByText(/距现在剩余 5h 0min/)).toBeTruthy();
-    expect(screen.getByText(/距现在剩余 4d 4h 0min/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 3h 0min/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 25min/)).toBeTruthy();
+    expect(screen.getByText('重置 5h 0min')).toBeTruthy();
+    expect(screen.getByText('重置 4d 4h 0min')).toBeTruthy();
   });
 
   it('keeps the last quota visible and stays retryable when a refresh fails', async () => {
@@ -479,15 +504,15 @@ describe('quota relative times on a controlled clock', () => {
     fireEvent.click(screen.getByRole('button', { name: '刷新 Main 额度' }));
     await flush();
     expect(screen.getByText(/额度查询失败/)).toBeTruthy();
-    expect(screen.getByText(/距现在剩余 1h 30min/)).toBeTruthy();
-    expect(screen.getByText(/距现在已过去 45min/)).toBeTruthy();
+    expect(screen.getByText('重置 1h 30min')).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 45min/)).toBeTruthy();
     expect(screen.queryByText(/切换结果尚未确认/)).toBe(null);
-    expect(screen.getByRole('button', { name: '启用配置' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: /^启用配置/ }).hasAttribute('disabled')).toBe(false);
   });
 
   it('states an unknown query time instead of inventing an elapsed duration', async () => {
     await showQuota(quota({ queriedAt: null, tiers: [{ name: 'five_hour', usedPercent: 70, resetsAt: null }] }));
-    expect(screen.getByText(/查询时间：未知 · ok/)).toBeTruthy();
+    expect(screen.getByTitle(/查询时间：未知 · ok/)).toBeTruthy();
     expect(screen.getByText('重置时间未知')).toBeTruthy();
   });
 });
@@ -525,17 +550,17 @@ describe('automatic quota refresh on a controlled clock', () => {
     states.codex = snapshot('codex', ['p-a'], { 'p-a': quotaAt(NOW - 10 * 60_000, 40) });
     const view = render(<AccountSwitcher panel={panel} />);
     await flushAll();
-    expect(screen.getByText('40%')).toBeTruthy();
+    expect(screen.getByText('60%')).toBeTruthy();
     expect(callsOf('quota')).toHaveLength(1);
     view.unmount(); cleanup();
     vi.mocked(invokePluginPanel).mockClear();
     render(<AccountSwitcher panel={panel} />);
     // The cached value is rendered by the first pass, before the list responds.
-    expect(screen.getByText('40%')).toBeTruthy();
+    expect(screen.getByText('60%')).toBeTruthy();
     expect(screen.queryByText('正在读取账号信息…')).toBe(null);
     expect(callsOf('list')).toHaveLength(1);
     await flushAll();
-    expect(screen.getByText('40%')).toBeTruthy();
+    expect(screen.getByText('60%')).toBeTruthy();
     expect(callsOf('quota')).toHaveLength(0);
   });
 
@@ -573,7 +598,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     expect(screen.queryByText('66%')).toBe(null);
     fireEvent.click(screen.getByRole('button', { name: 'Codex' }));
     await flushAll();
-    expect(screen.getByText('66%')).toBeTruthy();
+    expect(screen.getByText('34%')).toBeTruthy();
   });
 
   it('does not let a late list response roll back a newer provider switch', async () => {
@@ -584,7 +609,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     let releaseList: (value: AccountSnapshot) => void = () => {};
     vi.mocked(invokePluginPanel).mockImplementationOnce(() => new Promise<AccountSnapshot>((resolve) => { releaseList = resolve; }));
     fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
-    fireEvent.click(screen.getByRole('button', { name: '启用配置' }));
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     await flushAll();
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
     releaseList(stale);
@@ -609,12 +634,12 @@ describe('automatic quota refresh on a controlled clock', () => {
     });
     render(<AccountSwitcher panel={panel} />);
     await flushAll();
-    expect(screen.getByText('70%')).toBeTruthy();
+    expect(screen.getByText('30%')).toBeTruthy();
     expect(screen.getByText(/额度刷新失败：额度查询失败（可重试）/)).toBeTruthy();
     expect(callsOf('quota')).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: '刷新 Main 额度' }));
     await flushAll();
-    expect(screen.getByText('80%')).toBeTruthy();
+    expect(screen.getByText('20%')).toBeTruthy();
     expect(screen.queryByText(/额度刷新失败/)).toBe(null);
     expect(callsOf('quota')).toHaveLength(2);
   });
@@ -702,7 +727,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     // promise; it switches to p-b and writes the shared cache.
     const second = render(<AccountSwitcher panel={panel} />);
     await flushAll();
-    fireEvent.click(screen.getByRole('button', { name: '启用配置' }));
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     await flushAll();
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
 
@@ -719,7 +744,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
     await flushAll();
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
-    expect(screen.getByText('77%')).toBeTruthy();
+    expect(screen.getByText('23%')).toBeTruthy();
   });
 
   it('does not let a shared list started before a switch overwrite it on later re-entry', async () => {
@@ -740,7 +765,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     middle.unmount();
     const switching = render(<AccountSwitcher panel={panel} />);
     await flushAll();
-    fireEvent.click(screen.getByRole('button', { name: '启用配置' }));
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     await flushAll();
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
     switching.unmount();
@@ -756,5 +781,246 @@ describe('automatic quota refresh on a controlled clock', () => {
     render(<AccountSwitcher panel={panel} />);
     await flushAll();
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
+  });
+});
+
+describe('compact rotation order', () => {
+  const rowNames = () => screen.getAllByRole('listitem')
+    .map((row) => within(row).getByRole('heading').textContent);
+  const handles = () => screen.getAllByRole('button', { name: /^调整 .* 顺序/ });
+  const handleFor = (name: string) => screen.getByRole('button', { name: new RegExp(`^调整 ${name} 顺序`) });
+
+  it('renders one dense row per account without a priority number input or progress bar', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    expect(document.querySelector('input[type="number"]')).toBe(null);
+    expect(screen.queryByText(/轮换优先级（越大越优先）/)).toBe(null);
+    // Both accounts show the 5-hour window value and its reset countdown.
+    expect(screen.getAllByText('5 小时')).toHaveLength(2);
+    expect(screen.getAllByText('50%')).toHaveLength(2);
+    expect(screen.getAllByText(/^(重置 |已到期)/)).toHaveLength(2);
+    // The row actions stay: switch, quota refresh and the non-manual gate.
+    expect(screen.getByRole('button', { name: /^启用配置/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '刷新 Main 额度' })).toBeTruthy();
+    expect(screen.getByRole('switch', { name: 'Main：禁止非手动切换' })).toBeTruthy();
+    const rows = screen.getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0]!).getByRole('button', { name: handles()[0]!.getAttribute('aria-label')! })).toBeTruthy();
+    expect(handleFor('Main').getAttribute('aria-label')).toContain('第 1 位，共 2 位');
+    expect(screen.getByRole('heading', { name: 'Main' }).getAttribute('title')).toContain('Main');
+    // Long names stay readable through wrapping plus the full-name tooltip.
+    expect(screen.getByRole('heading', { name: 'Main' }).className).toContain('truncate');
+  });
+
+  it('reorders with the mouse as a draft and saves exactly one atomic request', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    const handle = handleFor('Main');
+    fireEvent.pointerDown(handle, { pointerId: 1, pointerType: 'mouse', button: 0, clientY: 0 });
+    fireEvent.pointerMove(handle, { pointerId: 1, pointerType: 'mouse', clientY: 100 });
+    fireEvent.pointerUp(handle, { pointerId: 1, pointerType: 'mouse', clientY: 100 });
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+    expect(callsOf('order')).toHaveLength(0);
+    expect(screen.getByText('顺序未保存')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '保存顺序' }));
+    await flushAll();
+    expect(callsOf('order')).toHaveLength(1);
+    expect(invokePluginPanel).toHaveBeenLastCalledWith('cc-switch-bridge', 'accounts', 'order',
+      { app: 'codex', ids: ['p-b', 'p-a'], expectedRevision: 1 }, expect.any(String));
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+    expect(screen.queryByText('顺序未保存')).toBe(null);
+    expect(screen.getAllByText('顺序已保存。').length).toBeGreaterThan(0);
+  });
+
+  it('cancels a draft without writing anything', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    const handle = handleFor('Main');
+    fireEvent.pointerDown(handle, { pointerId: 2, pointerType: 'mouse', button: 0, clientY: 0 });
+    fireEvent.pointerMove(handle, { pointerId: 2, pointerType: 'mouse', clientY: 100 });
+    fireEvent.pointerUp(handle, { pointerId: 2, pointerType: 'mouse', clientY: 100 });
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    await flushAll();
+    expect(rowNames()).toEqual(['Main', 'Secondary']);
+    expect(callsOf('order')).toHaveLength(0);
+    expect(screen.getByText('已取消，顺序未保存。')).toBeTruthy();
+  });
+
+  it('supports keyboard pickup, arrow movement, save and Escape cancel', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    const handle = handleFor('Secondary');
+    fireEvent.keyDown(handle, { key: ' ' });
+    expect(handle.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.keyDown(handle, { key: 'ArrowUp' });
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+    fireEvent.keyDown(handle, { key: 'Enter' });
+    await flushAll();
+    expect(callsOf('order')).toHaveLength(1);
+    expect(callsOf('order')[0]![3]).toMatchObject({ app: 'codex', ids: ['p-b', 'p-a'], expectedRevision: 1 });
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+
+    // Escape after moving restores the persisted order and writes nothing.
+    fireEvent.keyDown(handle, { key: ' ' });
+    fireEvent.keyDown(handle, { key: 'ArrowDown' });
+    expect(rowNames()).toEqual(['Main', 'Secondary']);
+    fireEvent.keyDown(handle, { key: 'Escape' });
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+    expect(callsOf('order')).toHaveLength(1);
+    expect(screen.getByText('已取消，顺序未保存。')).toBeTruthy();
+  });
+
+  it('disables reordering while a search hides rows and says why', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    fireEvent.change(screen.getByLabelText('搜索配置或账号'), { target: { value: 'Main' } });
+    await flushAll();
+    expect(handleFor('Main').hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText(/搜索时无法调整完整顺序/)).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Secondary' })).toBe(null);
+  });
+
+  it('drops an unsaved draft when a refresh changes the account set', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    const handle = handleFor('Main');
+    fireEvent.pointerDown(handle, { pointerId: 3, pointerType: 'mouse', button: 0, clientY: 0 });
+    fireEvent.pointerMove(handle, { pointerId: 3, pointerType: 'mouse', clientY: 100 });
+    fireEvent.pointerUp(handle, { pointerId: 3, pointerType: 'mouse', clientY: 100 });
+    expect(screen.getByText('顺序未保存')).toBeTruthy();
+
+    states.codex = snapshot('codex', ['p-a', 'p-b', 'p-c'],
+      { 'p-a': quotaAt(NOW), 'p-b': quotaAt(NOW), 'p-c': quotaAt(NOW) });
+    fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
+    await flushAll();
+    expect(screen.queryByText('顺序未保存')).toBe(null);
+    expect(screen.getByText(/账号列表已变化，未保存的顺序已丢弃/)).toBeTruthy();
+    expect(screen.getAllByRole('listitem')).toHaveLength(3);
+  });
+
+  it('reports a stale revision, drops the draft and reloads the list', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    const handle = handleFor('Main');
+    fireEvent.pointerDown(handle, { pointerId: 4, pointerType: 'mouse', button: 0, clientY: 0 });
+    fireEvent.pointerMove(handle, { pointerId: 4, pointerType: 'mouse', clientY: 100 });
+    fireEvent.pointerUp(handle, { pointerId: 4, pointerType: 'mouse', clientY: 100 });
+    vi.mocked(invokePluginPanel).mockRejectedValueOnce(Object.assign(
+      new Error('设置已被其他窗口修改；请刷新后再操作'), { code: 'settings_conflict' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存顺序' }));
+    await flushAll();
+    expect(screen.getByRole('alert').textContent).toContain('保存顺序失败');
+    expect(screen.queryByText('顺序未保存')).toBe(null);
+    expect(callsOf('list')).toHaveLength(2);
+    expect(rowNames()).toEqual(['Main', 'Secondary']);
+  });
+
+  it('keeps the draft when a refresh returns the same accounts', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    const handle = handleFor('Main');
+    fireEvent.pointerDown(handle, { pointerId: 6, pointerType: 'mouse', button: 0, clientY: 0 });
+    fireEvent.pointerMove(handle, { pointerId: 6, pointerType: 'mouse', clientY: 100 });
+    fireEvent.pointerUp(handle, { pointerId: 6, pointerType: 'mouse', clientY: 100 });
+    fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
+    await flushAll();
+    expect(screen.getByText('顺序未保存')).toBeTruthy();
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+    fireEvent.click(screen.getByRole('button', { name: '保存顺序' }));
+    await flushAll();
+    expect(callsOf('order')).toHaveLength(1);
+    expect(callsOf('order')[0]![3]).toMatchObject({ ids: ['p-b', 'p-a'] });
+  });
+
+  it('keeps the draft retryable when saving the order fails without a revision conflict', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    const handle = handleFor('Main');
+    fireEvent.pointerDown(handle, { pointerId: 5, pointerType: 'mouse', button: 0, clientY: 0 });
+    fireEvent.pointerMove(handle, { pointerId: 5, pointerType: 'mouse', clientY: 100 });
+    fireEvent.pointerUp(handle, { pointerId: 5, pointerType: 'mouse', clientY: 100 });
+    vi.mocked(invokePluginPanel).mockRejectedValueOnce(new Error('无法写入插件设置'));
+    fireEvent.click(screen.getByRole('button', { name: '保存顺序' }));
+    await flushAll();
+    expect(screen.getByText(/保存顺序失败：无法写入插件设置/)).toBeTruthy();
+    expect(screen.getByText('顺序未保存')).toBeTruthy();
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+    expect(callsOf('list')).toHaveLength(1);
+  });
+
+  it('reads quota as remaining: exhausted is 0%, 20% used is 80%, unknown is not 0%', async () => {
+    states.codex = snapshot('codex', ['p-a', 'p-b'],
+      { 'p-a': quotaAt(NOW, 100), 'p-b': quotaAt(NOW, 20) });
+    render(<AccountSwitcher panel={panel} />);
+    await flushAll();
+    expect(screen.getByText('0%')).toBeTruthy();
+    expect(screen.getByText('80%')).toBeTruthy();
+    // Accessible names state the window and the remaining share explicitly.
+    expect(screen.getByLabelText('5 小时：剩余 0%')).toBeTruthy();
+    expect(screen.getByLabelText('5 小时：剩余 80%')).toBeTruthy();
+    // A fully exhausted window is 0% remaining, never a red 100% used.
+    expect(screen.queryByText('100%')).toBe(null);
+    expect(screen.getByText('0%').parentElement?.className).toContain('text-red-400');
+    expect(screen.getByText('80%').parentElement?.className).toContain('text-accent');
+  });
+
+  it('does not turn an unknown quota into 0% remaining', async () => {
+    states.codex = snapshot('codex', ['p-a'], { 'p-a': null });
+    const base = vi.mocked(invokePluginPanel).getMockImplementation();
+    vi.mocked(invokePluginPanel).mockImplementation((plugin, panelId, action, args, requestId) =>
+      action === 'quota' ? new Promise(() => {}) : base!(plugin, panelId, action, args, requestId));
+    render(<AccountSwitcher panel={panel} />);
+    await flushAll();
+    expect(screen.getByText('额度未查询')).toBeTruthy();
+    expect(screen.queryByText('0%')).toBe(null);
+  });
+
+  it('keeps the query time in a focusable hint instead of a per-row line', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    expect(screen.queryByText(/刚刚查询/)).toBe(null);
+    expect(screen.queryByText(/查询于 /)).toBe(null);
+    const row = screen.getAllByRole('listitem')[0]!;
+    const hint = within(row).getByTitle(/查询时间：/);
+    expect(hint.getAttribute('tabindex')).toBe('0');
+    expect(hint.getAttribute('aria-label')).toContain('查询时间：');
+    expect(within(row).queryByText(/刚刚查询/)).toBe(null);
+  });
+
+  it('keeps only a short order caption and moves long help into titles', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    expect(screen.getByText('越靠上越优先；拖动把手调整顺序。')).toBeTruthy();
+    expect(screen.queryByText(/顺序即轮换优先级/)).toBe(null);
+    expect(screen.queryByText(/只影响 Agent 与自动轮换/)).toBe(null);
+    const handle = handleFor('Main');
+    expect(handle.getAttribute('title')).toContain('空格');
+    expect(handle.getAttribute('aria-describedby')).toBe('cc-switch-order-keys');
+    const gate = screen.getByRole('switch', { name: 'Main：禁止非手动切换' });
+    expect(gate.getAttribute('title')).toContain('Agent 与自动轮换');
+    expect(gate.getAttribute('aria-describedby')).toBe('cc-switch-gate-hint');
+  });
+
+  it('keeps a long name on one truncated line with the full name available', async () => {
+    const longName = 'Synthetic A · 超长账号名称用于窄屏单行省略与完整名称读取';
+    states.codex = snapshot('codex', ['p-a'], { 'p-a': quotaAt(Date.now()) });
+    states.codex.providers[0]!.name = longName;
+    render(<AccountSwitcher panel={panel} />);
+    const heading = await screen.findByRole('heading', { name: /超长账号名称/ });
+    expect(heading.className).toContain('truncate');
+    expect(heading.getAttribute('title')).toContain(longName);
+    expect(heading.getAttribute('aria-label')).toBe(longName);
+  });
+
+  it('keeps row actions independent from the drag handle', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
+    await flushAll();
+    expect(callsOf('switch')).toHaveLength(1);
+    expect(callsOf('order')).toHaveLength(0);
+    expect(screen.queryByText('顺序未保存')).toBe(null);
   });
 });

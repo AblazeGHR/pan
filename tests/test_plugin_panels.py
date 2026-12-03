@@ -37,7 +37,8 @@ def test_bridge_is_distinct_plugin_and_helper_is_hidden(manifest):
                                          'cc-switch-bridge.quota', 'cc-switch-bridge.auto_switch')
     assert plugin.panels[0]['renderer'] == 'account-switcher/v1'
     actions = plugin.panels[0]['actions']
-    assert set(actions) == {'list', 'quota', 'switch', 'config', 'default_account'}
+    assert set(actions) == {'list', 'quota', 'switch', 'config', 'default_account',
+                            'order', 'rotation_status', 'rotation_config', 'recovery_config'}
     # The Panel is the manual path; automatic switching is never a Panel action.
     assert 'auto_switch' not in actions
 
@@ -297,6 +298,35 @@ def test_panels_work_with_plugins_restricted_to_one_agent_mode(manifest, tmp_pat
         try:
             result = await host.invoke('cc-switch-bridge', 'accounts', 'list', {'app': 'codex'})
             assert result['structuredContent']['currentProviderId'] == 'p-a'
+        finally:
+            await host.close()
+    asyncio.run(run())
+
+
+def test_panel_order_round_trips_through_the_real_helper(manifest, tmp_path):
+    async def run():
+        host = PanelHost(lambda: manifest, tmp_path)
+        try:
+            listed = await host.invoke('cc-switch-bridge', 'accounts', 'list', {'app': 'codex'})
+            revision = listed['structuredContent']['revision']
+            saved = await host.invoke('cc-switch-bridge', 'accounts', 'order',
+                {'app': 'codex', 'ids': ['p-b', 'p-a'], 'expectedRevision': revision},
+                'fixture-order-request-0001')
+            data = saved['structuredContent']
+            assert [p['id'] for p in data['providers']] == ['p-b', 'p-a']
+            assert data['revision'] == revision + 1
+            # Agents never receive the panel-only ordering capability.
+            runtime = Runtime(lambda: manifest, lambda _: SimpleNamespace(
+                id='ses_order', name='fixture', adapter_config={'plugin_bindings': [
+                    {'plugin_id': 'cc-switch-bridge', 'enabled': True, 'mode': 'gateway'}]}),
+                data_root=tmp_path)
+            try:
+                refused = await runtime.invoke('ses_order', 'gateway', 'cc-switch-bridge.panel_order',
+                                               {'app': 'codex', 'expectedRevision': revision,
+                                                'ids': ['p-b', 'p-a']}, plugin_id='cc-switch-bridge')
+                assert refused['isError']
+            finally:
+                await runtime.close()
         finally:
             await host.close()
     asyncio.run(run())
