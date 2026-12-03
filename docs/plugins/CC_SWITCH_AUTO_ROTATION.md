@@ -30,12 +30,35 @@ is a thin entry into the same plugin module; its import alias preserves existing
 Python integrations. There is no second copy of the rotation algorithm.
 
 An active legacy external rotation Job detected in the Job registry blocks
-enable and every scan. The plugin queries identity only: it does not cancel,
-restart or alter that Job or its ledger. Historical launchers or pinned script
-copies that predate this owner fence cannot be retroactively locked by new code;
-an administrator must retire them before enabling the plugin. Arbitrary external
-processes not represented by the Job registry are outside that detection boundary.
-There is no automatic takeover of a production watcher, script profile or ledger.
+enable and every scan. The published launcher family is recognized by its argv:
+`.workflow/practical-rotation-event-continuation-YYYYMMDD/run-codex-watcher-{clean,restart}-*.ps1`.
+Its display name and cwd are not ownership proof. Another profile's active
+launcher is also refused because it may target the same installed account domain.
+Known direct rotation scripts remain conflicts. Unrelated scripts are negative
+controls, and terminal registry records do not block enable.
+
+The plugin additionally holds the published legacy launcher's exact fence,
+`<Pan profile root>/.workflow/practical-script-api-20261123/codex-watcher.lock`.
+The host derives this root from its owned `DATA_DIR.parent`; it never follows a
+Job argv to open another profile's files. Lock order is legacy fence, plugin
+owner, then generation ledger, with reverse release. Both owner handles remain
+held between scans and through scan drain; disable commits before release.
+The old Windows launcher's `FileShare.None` handle blocks the plugin, and the
+plugin's open handle blocks that launcher's later exclusive open. Existing fence
+contents are not written, truncated, unlinked or replaced. A script-version/hash
+check causing an old launcher to exit is not part of the exclusion proof.
+
+The plugin does not cancel/restart a Job or alter a ledger. Another profile's
+legacy fence is not opened. Arbitrary unregistered processes using a different
+fence remain outside this compatibility boundary. There is no automatic takeover
+of a production watcher, script profile or ledger.
+
+| Compatibility boundary | Windows | POSIX |
+| --- | --- | --- |
+| Plugin/compatibility CLI owner | Existing nonblocking byte lock | Existing nonblocking flock |
+| Exact legacy fence | Retained handle interoperates with published .NET FileShare.None | Nonblocking flock; Windows launcher is not a POSIX entry point |
+| Legacy registry admission | Same argv family and terminal-state rules | Same argv family and terminal-state rules |
+| Lock conflict | Explicit rotation_owner_busy; no scan or effects | Explicit rotation_owner_busy; no scan or effects |
 
 ## Account selection and permissions
 
@@ -106,3 +129,12 @@ each saved revision (real browser verifies save feedback); all control mutations
 acquire the same owner fence (replica-disable regression). Original failing Job
 logs and JUnit remain in ignored evidence. These fixes are enforced by typecheck,
 the browser scenario and direct concurrency contracts rather than a manual rule.
+
+MA then found a missed legacy owner: the original name heuristic did not match
+`Codex 换号 watcher · 续跑` or the published PowerShell argv. Synthetic exact
+clean/restart records reproduced two failures before repair. The durable repair
+adds argv-family admission and the exact legacy fence held across scans, with
+real OS exclusion tests, cross-profile boundaries and non-watcher negatives.
+`legacy-owner-red.xml` and `legacy-owner-green.xml` retain the red/green evidence.
+This corrects the original task's requirement to reject/cooperate with the active
+external watcher; no live watcher was inspected or stopped during verification.

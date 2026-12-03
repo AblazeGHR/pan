@@ -3,10 +3,11 @@
 The host supplies the established Pan operations and authoritative event tip.
 All configuration transitions and scans serialize on the same owner fence.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import asyncio
 import copy
 import json
+import os
 from pathlib import Path
 import threading
 import uuid
@@ -15,12 +16,41 @@ from . import rotation
 from .provider import Bridge, BridgeError
 
 
+@contextmanager
+def legacy_owner(profile_root):
+    """Interoperate with the published launcher's FileShare.None fence.
+
+    Hold the exact existing filename; never truncate, unlink or replace it.
+    Opening an active .NET exclusive handle fails, and our retained handle
+    prevents a later exclusive launcher open. No script/hash exit is assumed.
+    """
+    path = Path(profile_root) / '.workflow' / 'practical-script-api-20261123' / 'codex-watcher.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as stream:
+        if os.name == 'nt':
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            if os.name == 'nt':
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
 class Controller:
-    def __init__(self, directory, api, tip, external_jobs, *, bridge=None):
+    def __init__(self, directory, api, tip, external_jobs, *, bridge=None, legacy_root=None):
         self.directory = Path(directory)
         self.path = self.directory / 'auto-rotation.json'
         self.api, self.tip, self.external_jobs = api, tip, external_jobs
         self.bridge = bridge or Bridge(directory)
+        self.legacy_root = legacy_root
         self.mutex = threading.RLock()
         self.owner = None
         self.error = None
@@ -56,6 +86,10 @@ class Controller:
         if self.owner is None:
             owner = ExitStack()
             try:
+                # Fixed global order: legacy fence -> plugin owner -> ledger.
+                # Retain both owner handles across scans and until disable/drain.
+                if self.legacy_root is not None:
+                    owner.enter_context(legacy_owner(self.legacy_root))
                 owner.enter_context(rotation.ledger_lock(self.directory / '.rotation-owner', True))
             except OSError as exc:
                 owner.close()

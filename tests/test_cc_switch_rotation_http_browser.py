@@ -29,7 +29,7 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
 
     evidence = REPO_ROOT / 'evidence/cc-switch-auto-rotation-20261203'
     evidence.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(server, 'DATA_DIR', tmp_path)
+    monkeypatch.setattr(server, 'DATA_DIR', tmp_path / 'data')
     monkeypatch.setattr(server, 'WORKDIRS_DIR', tmp_path / 'workdirs')
     monkeypatch.setattr(server, 'ATTACHMENTS_DIR', tmp_path / 'attachments')
     config.CONFIG_FILE.write_text(json.dumps({'plugin_manifests': ['packages/mcp/manifest.json']}), encoding='utf-8')
@@ -81,7 +81,7 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
             svc.auth.path.parent.mkdir(parents=True, exist_ok=True)
             svc.auth.path.write_text(password, encoding='ascii')
             await svc.start()
-            async with panel_lifespan(app, lambda: manifest, tmp_path) as host:
+            async with panel_lifespan(app, lambda: manifest, tmp_path / 'data') as host:
                 async with runtime.lifespan(server) as plugin:
                     runtime_box.append(plugin)
                     bridge = plugin.controller.bridge

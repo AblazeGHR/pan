@@ -1,6 +1,9 @@
 """No installed CLI, production registry, ledger or account is accessed."""
 import copy
 import threading
+import os
+from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
@@ -106,6 +109,144 @@ def test_registry_conflict_recognizes_legacy_launcher_but_not_terminal_jobs():
         {'jobId': 'other', 'status': 'running', 'argv': ['python', 'unrelated.py']},
     ]
     assert external_owners(jobs) == ['legacy', 'script']
+
+
+@pytest.mark.parametrize('variant', ['clean', 'restart'])
+def test_actual_legacy_launcher_identity_without_display_name(variant):
+    from packages.cc_switch_bridge.runtime import external_owners
+    record = {'jobId': 'synthetic-legacy', 'status': 'running',
+        'name': 'Codex 换号 watcher · 续跑' if variant == 'clean' else 'renamed',
+        'cwd': 'D:/unrelated-profile',
+        'argv': ['powershell.exe', '-NoProfile', '-File',
+            f'D:/project/Pan/.workflow/practical-rotation-event-continuation-20261202/run-codex-watcher-{variant}-20261202-191834-854.ps1']}
+    assert external_owners([record]) == ['synthetic-legacy']
+
+
+@pytest.mark.parametrize('path', [
+    'E:/other-profile/.workflow/practical-rotation-event-continuation-20261202/run-codex-watcher-clean-20261202-191834-854.ps1',
+    r'D:\project\Pan\.workflow\practical-rotation-event-continuation-20261202\run-codex-watcher-restart-20261202-191834-854.ps1',
+])
+def test_legacy_launcher_cross_profile_and_separator_boundaries(path):
+    from packages.cc_switch_bridge.runtime import external_owners
+    record = {'jobId': 'other-profile', 'name': 'unrelated display', 'cwd': 'Z:/not-the-target',
+              'argv': ['powershell', '-File', path], 'status': 'starting'}
+    assert external_owners([record]) == ['other-profile']
+    record['status'] = 'completed'
+    assert external_owners([record]) == []
+
+
+@pytest.mark.parametrize('path', [
+    'D:/project/Pan/.workflow/unrelated/run-codex-watcher-clean-20261202.ps1',
+    'D:/project/Pan/.workflow/practical-rotation-event-continuation-20261202/report-clean-20261202.ps1',
+    'D:/project/Pan/docs/run-codex-watcher-clean-20261202.ps1',
+    'D:/project/Pan/.workflow/practical-rotation-event-continuation-20261202/run-codex-watcher-clean-20261202.ps1.bak',
+])
+def test_non_watcher_argv_negative_controls(path):
+    from packages.cc_switch_bridge.runtime import external_owners
+    assert external_owners([{'jobId': 'not-watcher', 'status': 'running',
+                            'name': 'report', 'argv': ['powershell', path]}]) == []
+
+
+@contextmanager
+def old_launcher_fence(root):
+    """Owned exact FileShare.None equivalent; never a real launcher or path."""
+    from packages.cc_switch_bridge.auto_rotation import legacy_owner
+    if os.name != 'nt':
+        with legacy_owner(root):
+            yield
+        return
+    import ctypes
+    from ctypes import wintypes
+    path = Path(root) / '.workflow/practical-script-api-20261123/codex-watcher.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.CreateFileW(str(path), 0xC0000000, 0, None, 4, 0x80, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise OSError(ctypes.get_last_error(), 'owned legacy fence busy')
+    try:
+        yield
+    finally:
+        assert kernel.CloseHandle(handle)
+
+
+def test_legacy_fence_blocks_enable_and_does_not_change_old_evidence(tmp_path):
+    c = controller(tmp_path / 'data/plugins/cc-switch-bridge')
+    c.legacy_root = tmp_path
+    path = tmp_path / '.workflow/practical-script-api-20261123/codex-watcher.lock'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'synthetic legacy owner evidence')
+    with old_launcher_fence(tmp_path):
+        with pytest.raises(BridgeError, match='owner'):
+            c.configure({'enabled': True, 'mode': 'new', 'expectedRevision': 0})
+        assert c.owner is None and not c.path.exists()
+        # The old handle is still held after refusal. A second open is refused.
+        with pytest.raises(OSError):
+            with old_launcher_fence(tmp_path): pass
+    assert path.read_bytes() == b'synthetic legacy owner evidence'
+
+
+def test_plugin_holds_legacy_fence_between_scans_and_releases_on_disable(tmp_path):
+    c = controller(tmp_path / 'data/plugins/cc-switch-bridge')
+    c.legacy_root = tmp_path
+    c.configure({'enabled': True, 'mode': 'new', 'expectedRevision': 0})
+    try:
+        for _ in range(2):
+            with pytest.raises(OSError):
+                with old_launcher_fence(tmp_path): pass
+            c.scan()
+        c.configure({'enabled': False, 'expectedRevision': 1})
+        with old_launcher_fence(tmp_path):
+            with pytest.raises(BridgeError, match='owner'):
+                c.configure({'enabled': True, 'mode': 'resume', 'expectedRevision': 2})
+    finally:
+        c._release()
+
+
+def test_different_profile_fence_does_not_lock_other_profile_files(tmp_path):
+    one, two = tmp_path / 'one', tmp_path / 'two'
+    c = controller(one / 'data/plugins/cc-switch-bridge')
+    c.legacy_root = one
+    with old_launcher_fence(two):
+        c.configure({'enabled': True, 'mode': 'new', 'expectedRevision': 0})
+        c._release()
+
+
+def test_new_owner_conflict_releases_legacy_fence_in_reverse_order(tmp_path):
+    directory = tmp_path / 'data/plugins/cc-switch-bridge'
+    c = controller(directory)
+    c.legacy_root = tmp_path
+    with rotation.cli_owner(directory, True):
+        with pytest.raises(BridgeError, match='owner'):
+            c.configure({'enabled': True, 'mode': 'new', 'expectedRevision': 0})
+        assert c.owner is None
+        with old_launcher_fence(tmp_path): pass
+
+
+def test_legacy_job_appears_after_enable_no_scan_effect(tmp_path):
+    from packages.cc_switch_bridge.runtime import external_owners
+    jobs = []
+    c = controller(tmp_path / 'data/plugins/cc-switch-bridge', jobs=lambda: external_owners(jobs))
+    c.legacy_root = tmp_path
+    c.configure({'enabled': True, 'mode': 'new', 'expectedRevision': 0})
+    before = c.ledger_path(c.read()).read_bytes()
+    jobs.append({'jobId': 'other-profile', 'status': 'running', 'name': 'renamed', 'argv': [
+        'E:/other/.workflow/practical-rotation-event-continuation-20261202/run-codex-watcher-clean-20261202-191834-854.ps1']})
+    try:
+        with pytest.raises(BridgeError, match='外部'):
+            c.scan()
+        assert c.api.reads == []
+        assert c.ledger_path(c.read()).read_bytes() == before
+        with pytest.raises(OSError):
+            with old_launcher_fence(tmp_path): pass
+        c.configure({'enabled': False, 'expectedRevision': 1})
+        with old_launcher_fence(tmp_path): pass
+    finally:
+        c._release()
 
 
 def test_replicas_and_stale_revision_fail_closed(tmp_path):

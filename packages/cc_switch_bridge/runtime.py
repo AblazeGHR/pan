@@ -70,16 +70,32 @@ def external_owners(jobs):
         text = ' '.join(str(v) for v in job.get('argv', []))
         name = str(job.get('name', '')).lower()
         if ('codex_limit_rotate.py' in text or 'codex_auto_rotate' in text
+                or any(legacy_launcher(value) for value in job.get('argv', []))
                 or 'codex' in name and ('rotat' in name or '轮换' in name)):
             found.append(job.get('jobId'))
     return found
+
+
+def legacy_launcher(value):
+    """Known owned launcher family, independently of display name/cwd.
+
+    Do not open a launcher or infer its target from cwd. Another profile's
+    launcher can still target the same installed CLI/account domain; its active
+    registry fact therefore blocks until an administrator reconciles it.
+    """
+    if not isinstance(value, str):
+        return False
+    path = value.replace('\\', '/').strip('\"\'').lower()
+    return re.search(r'(?:^|/)\.workflow/practical-rotation-event-continuation-\d{8}/'
+                     r'run-codex-watcher-(?:clean|restart)-[a-z0-9-]+\.ps1$', path) is not None
 
 
 class PluginRuntime:
     def __init__(self, server, host, directory):
         self.server, self.host, self.directory = server, host, directory
         self.api = LocalPan(server, asyncio.get_running_loop())
-        self.controller = Controller(directory, self.api, self.tip, self.external_jobs)
+        self.controller = Controller(directory, self.api, self.tip, self.external_jobs,
+                                     legacy_root=server.DATA_DIR.parent)
         self.routes_path = directory / 'recovery-routes.json'
         self.task = None
         self.recovery_error = None
