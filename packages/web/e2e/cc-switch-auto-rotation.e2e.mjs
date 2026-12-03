@@ -67,16 +67,16 @@ try {
   await page.getByRole('button', { name: '刷新列表', exact: true }).click();
   await expect(rows.first().getByRole('heading')).toHaveText('Synthetic B');
   // Right-side actions never start a drag or a pending order.
-  await page.getByRole('button', { name: '刷新 Synthetic A 额度' }).click();
+  await page.getByRole('button', { name: /^刷新 Synthetic A/ }).click();
   await expect(page.getByText('顺序未保存')).toHaveCount(0);
   // Keyboard reorder: pick up, move, save with Enter.
-  const keyboardHandle = page.getByRole('button', { name: /^调整 Synthetic A 顺序/ });
+  const keyboardHandle = page.getByRole('button', { name: /^调整 Synthetic A/ });
   await keyboardHandle.focus();
   await page.keyboard.press('Space');
   await page.keyboard.press('ArrowUp');
   await page.keyboard.press('Enter');
   await expect(page.getByText('顺序已保存。').first()).toBeVisible();
-  await expect(rows.first().getByRole('heading')).toHaveText('Synthetic A');
+  await expect(rows.first().getByRole('heading')).toContainText('Synthetic A');
   interactions.push({ step: 'keyboard-save', first: await rows.first().getByRole('heading').textContent(),
     focused: await page.evaluate(() => document.activeElement?.getAttribute('aria-label')) });
   await writeFile(path.join(evidence, 'accounts-interaction.json'), JSON.stringify(interactions, null, 2));

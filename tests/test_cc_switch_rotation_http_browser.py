@@ -41,8 +41,10 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
         if args[:2] == ['auth', 'status']:
             return {'accounts': [], 'default_account_id': None}
         if args[3] == 'list':
+            names = {'a': 'Synthetic A · 超长账号名称用于窄屏换行与标题可读性验证', 'b': 'Synthetic B'}
             return {'currentProviderId': current[0], 'providers': [
-                {'id': pid, 'name': 'Synthetic ' + pid.upper(), 'category': 'official'} for pid in quotas]}
+                {'id': pid, 'name': names.get(pid, 'Synthetic ' + pid.upper()), 'category': 'official'}
+                for pid in quotas]}
         if args[3] == 'quota':
             import datetime
             import time
