@@ -22,6 +22,8 @@ it('tracks overlapping foreground work and idempotent completion', () => {
 
 it('retains foreground priority through body parsing and releases it on failure', async () => {
   let reject!: (error: Error) => void;
+  let bodyStarted!: () => void;
+  const parsing = new Promise<void>((resolve) => { bodyStarted = resolve; });
   vi.stubGlobal(
     'fetch',
     vi.fn(async () => ({
@@ -29,12 +31,12 @@ it('retains foreground priority through body parsing and releases it on failure'
       json: () =>
         new Promise((_r, j) => {
           reject = j;
+          bodyStarted();
         }),
     })),
   );
   const result = fetchSessionHistory('a', 100);
-  await Promise.resolve();
-  await Promise.resolve();
+  await parsing;
   expect(foregroundActivity().requests).toBe(1);
   reject(new Error('body failed'));
   await expect(result).rejects.toThrow('body failed');

@@ -43,7 +43,7 @@ beforeEach(async () => {
     }
     const body = JSON.parse(init.body as string || '{}') as Record<string, unknown>;
     writes.push({ url, init, body });
-    if (url.endsWith('/login')) return response({ token: 'private-token', expiresIn: 43200 });
+    if (url.endsWith('/login')) return response({ expiresIn: 43200 });
     if (rejectStatus) return response({ detail: 'rejected' }, rejectStatus);
     if (url.endsWith('/triggers')) {
       const item = { ...saved, ...body.item as object, revision: Number(body.expectedRevision) + 1 };
@@ -82,6 +82,7 @@ it('creates a disabled serial draft with user Bearer, OR Events and typed parame
 it('requires an explicit Action/parameter review before enable and clears auth on 401 without losing draft', async () => {
   await openNew();
   await act(() => automationLogin('local-secret'));
+  expect(useAutomationAuth.getState()).toMatchObject({ token: null, authenticated: true });
   expect(localStorage.length).toBe(0); expect(sessionStorage.length).toBe(0);
   fireEvent.click(screen.getByRole('button', { name: 'Review and enable' }));
   expect(writes.filter((w) => w.url.endsWith('/triggers'))).toHaveLength(0);
@@ -91,7 +92,11 @@ it('requires an explicit Action/parameter review before enable and clears auth o
   await screen.findByText('User login required. Your draft is preserved.');
   expect(useAutomationAuth.getState().token).toBeNull();
   expect((screen.getByLabelText('Trigger name') as HTMLInputElement).value).toBe('Idle pause');
-  expect(writes.at(-1)?.init.headers).toHaveProperty('Authorization', 'Bearer private-token');
+  const enableWrite = writes.find((write) => write.url.endsWith('/triggers'));
+  expect(enableWrite).toBeDefined();
+  expect(enableWrite!.init.credentials).toBe('same-origin');
+  expect(new Headers(enableWrite!.init.headers).has('Authorization')).toBe(false);
+  expect(useAutomationAuth.getState().authenticated).toBe(false);
 });
 it('preserves a conflicting draft and offers explicit comparison/rebase, keeping metadata out of writes', async () => {
   snapshot.triggers[saved.id] = structuredClone(saved);
