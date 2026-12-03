@@ -143,7 +143,7 @@ describe('plugin account panel', () => {
       tiers: [{ name: '5小时', usedPercent: 70, resetsAt: new Date(NOW + 90 * 60_000 + 30_000).toISOString() }], balances: [],
     } });
     fireEvent.click(screen.getByRole('button', { name: '刷新 Main 额度' }));
-    await screen.findByText('70%');
+    await screen.findByText('30%');
     expect(invokePluginPanel).toHaveBeenLastCalledWith('cc-switch-bridge', 'accounts', 'quota', { app: 'codex', id: 'p-a' });
   });
 
@@ -326,7 +326,7 @@ describe('CLI availability guidance', () => {
     await flushAll();
     expect(screen.queryByRole('link', { name: /AblazeGHR\/cc-switch-pan/ })).toBe(null);
     expect(screen.queryByText(/额度刷新失败/)).toBe(null);
-    expect(screen.getByText('80%')).toBeTruthy();
+    expect(screen.getByText('20%')).toBeTruthy();
   });
 
   it('does not leak a quota CLI issue to another app and clears guidance after recovery', async () => {
@@ -432,11 +432,11 @@ describe('quota relative times on a controlled clock', () => {
     expect(screen.getByText('重置 4d 0h 0min')).toBeTruthy();
     expect(screen.getByText('重置 59min')).toBeTruthy();
     expect(screen.getByText('重置 5d 10h 41min')).toBeTruthy();
-    expect(screen.getByText(/查询于 15min 前/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 15min/)).toBeTruthy();
     const row = screen.getByRole('heading', { name: 'Main' }).closest('li');
     expect(row).toBeTruthy();
     // The absolute reset time stays available as the tooltip of each window.
-    const raw = within(row as HTMLElement).getAllByTitle(/重置于 /);
+    const raw = within(row as HTMLElement).getAllByTitle(/^重置于 /);
     expect(raw).toHaveLength(4);
     for (const line of raw) expect(line.getAttribute('title')).toMatch(/重置于 \d/);
   });
@@ -445,11 +445,11 @@ describe('quota relative times on a controlled clock', () => {
     await showQuota(quota({ queriedAt: NOW - 135 * 60_000, tiers: [
       { name: 'five_hour', usedPercent: 70, resetsAt: new Date(NOW + 90 * 60_000).toISOString() }] }));
     expect(screen.getByText('重置 1h 30min')).toBeTruthy();
-    expect(screen.getByText(/查询于 2h 15min 前/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 2h 15min/)).toBeTruthy();
     const calls = vi.mocked(invokePluginPanel).mock.calls.length;
     tick(90_000);
     expect(screen.getByText('重置 1h 28min')).toBeTruthy();
-    expect(screen.getByText(/查询于 2h 16min 前/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 2h 16min/)).toBeTruthy();
     expect(vi.mocked(invokePluginPanel).mock.calls.length).toBe(calls);
   });
 
@@ -457,11 +457,11 @@ describe('quota relative times on a controlled clock', () => {
     await showQuota(quota({ queriedAt: NOW - 25 * 3600_000, tiers: [
       { name: 'weekly', usedPercent: 70, resetsAt: new Date(NOW + 24 * 3600_000).toISOString() }] }));
     expect(screen.getByText('重置 1d 0h 0min')).toBeTruthy();
-    expect(screen.getByText(/查询于 1d 1h 0min 前/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 1d 1h 0min/)).toBeTruthy();
     const calls = vi.mocked(invokePluginPanel).mock.calls.length;
     tick(60_000);
     expect(screen.getByText('重置 23h 59min')).toBeTruthy();
-    expect(screen.getByText(/查询于 1d 1h 1min 前/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 1d 1h 1min/)).toBeTruthy();
     expect(vi.mocked(invokePluginPanel).mock.calls.length).toBe(calls);
   });
 
@@ -491,8 +491,8 @@ describe('quota relative times on a controlled clock', () => {
     render(<AccountSwitcher panel={panel} />);
     await flush();
     expect(callsOf('list')).toHaveLength(1);
-    expect(screen.getByText(/查询于 3h 0min 前/)).toBeTruthy();
-    expect(screen.getByText(/查询于 25min 前/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 3h 0min/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 25min/)).toBeTruthy();
     expect(screen.getByText('重置 5h 0min')).toBeTruthy();
     expect(screen.getByText('重置 4d 4h 0min')).toBeTruthy();
   });
@@ -505,14 +505,14 @@ describe('quota relative times on a controlled clock', () => {
     await flush();
     expect(screen.getByText(/额度查询失败/)).toBeTruthy();
     expect(screen.getByText('重置 1h 30min')).toBeTruthy();
-    expect(screen.getByText(/查询于 45min 前/)).toBeTruthy();
+    expect(screen.getByTitle(/距现在已过去 45min/)).toBeTruthy();
     expect(screen.queryByText(/切换结果尚未确认/)).toBe(null);
     expect(screen.getByRole('button', { name: /^启用配置/ }).hasAttribute('disabled')).toBe(false);
   });
 
   it('states an unknown query time instead of inventing an elapsed duration', async () => {
     await showQuota(quota({ queriedAt: null, tiers: [{ name: 'five_hour', usedPercent: 70, resetsAt: null }] }));
-    expect(screen.getByText(/查询时间未知 · ok/)).toBeTruthy();
+    expect(screen.getByTitle(/查询时间：未知 · ok/)).toBeTruthy();
     expect(screen.getByText('重置时间未知')).toBeTruthy();
   });
 });
@@ -550,17 +550,17 @@ describe('automatic quota refresh on a controlled clock', () => {
     states.codex = snapshot('codex', ['p-a'], { 'p-a': quotaAt(NOW - 10 * 60_000, 40) });
     const view = render(<AccountSwitcher panel={panel} />);
     await flushAll();
-    expect(screen.getByText('40%')).toBeTruthy();
+    expect(screen.getByText('60%')).toBeTruthy();
     expect(callsOf('quota')).toHaveLength(1);
     view.unmount(); cleanup();
     vi.mocked(invokePluginPanel).mockClear();
     render(<AccountSwitcher panel={panel} />);
     // The cached value is rendered by the first pass, before the list responds.
-    expect(screen.getByText('40%')).toBeTruthy();
+    expect(screen.getByText('60%')).toBeTruthy();
     expect(screen.queryByText('正在读取账号信息…')).toBe(null);
     expect(callsOf('list')).toHaveLength(1);
     await flushAll();
-    expect(screen.getByText('40%')).toBeTruthy();
+    expect(screen.getByText('60%')).toBeTruthy();
     expect(callsOf('quota')).toHaveLength(0);
   });
 
@@ -598,7 +598,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     expect(screen.queryByText('66%')).toBe(null);
     fireEvent.click(screen.getByRole('button', { name: 'Codex' }));
     await flushAll();
-    expect(screen.getByText('66%')).toBeTruthy();
+    expect(screen.getByText('34%')).toBeTruthy();
   });
 
   it('does not let a late list response roll back a newer provider switch', async () => {
@@ -634,12 +634,12 @@ describe('automatic quota refresh on a controlled clock', () => {
     });
     render(<AccountSwitcher panel={panel} />);
     await flushAll();
-    expect(screen.getByText('70%')).toBeTruthy();
+    expect(screen.getByText('30%')).toBeTruthy();
     expect(screen.getByText(/额度刷新失败：额度查询失败（可重试）/)).toBeTruthy();
     expect(callsOf('quota')).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: '刷新 Main 额度' }));
     await flushAll();
-    expect(screen.getByText('80%')).toBeTruthy();
+    expect(screen.getByText('20%')).toBeTruthy();
     expect(screen.queryByText(/额度刷新失败/)).toBe(null);
     expect(callsOf('quota')).toHaveLength(2);
   });
@@ -744,7 +744,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
     await flushAll();
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
-    expect(screen.getByText('77%')).toBeTruthy();
+    expect(screen.getByText('23%')).toBeTruthy();
   });
 
   it('does not let a shared list started before a switch overwrite it on later re-entry', async () => {
@@ -809,7 +809,7 @@ describe('compact rotation order', () => {
     expect(handleFor('Main').getAttribute('aria-label')).toContain('第 1 位，共 2 位');
     expect(screen.getByRole('heading', { name: 'Main' }).getAttribute('title')).toContain('Main');
     // Long names stay readable through wrapping plus the full-name tooltip.
-    expect(screen.getByRole('heading', { name: 'Main' }).className).toContain('break-words');
+    expect(screen.getByRole('heading', { name: 'Main' }).className).toContain('truncate');
   });
 
   it('reorders with the mouse as a draft and saves exactly one atomic request', async () => {
@@ -878,7 +878,7 @@ describe('compact rotation order', () => {
     fireEvent.change(screen.getByLabelText('搜索配置或账号'), { target: { value: 'Main' } });
     await flushAll();
     expect(handleFor('Main').hasAttribute('disabled')).toBe(true);
-    expect(screen.getByText(/搜索会隐藏部分账号，无法调整完整顺序/)).toBeTruthy();
+    expect(screen.getByText(/搜索时无法调整完整顺序/)).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Secondary' })).toBe(null);
   });
 
@@ -948,6 +948,70 @@ describe('compact rotation order', () => {
     expect(screen.getByText('顺序未保存')).toBeTruthy();
     expect(rowNames()).toEqual(['Secondary', 'Main']);
     expect(callsOf('list')).toHaveLength(1);
+  });
+
+  it('reads quota as remaining: exhausted is 0%, 20% used is 80%, unknown is not 0%', async () => {
+    states.codex = snapshot('codex', ['p-a', 'p-b'],
+      { 'p-a': quotaAt(NOW, 100), 'p-b': quotaAt(NOW, 20) });
+    render(<AccountSwitcher panel={panel} />);
+    await flushAll();
+    expect(screen.getByText('0%')).toBeTruthy();
+    expect(screen.getByText('80%')).toBeTruthy();
+    // Accessible names state the window and the remaining share explicitly.
+    expect(screen.getByLabelText('5 小时：剩余 0%')).toBeTruthy();
+    expect(screen.getByLabelText('5 小时：剩余 80%')).toBeTruthy();
+    // A fully exhausted window is 0% remaining, never a red 100% used.
+    expect(screen.queryByText('100%')).toBe(null);
+    expect(screen.getByText('0%').parentElement?.className).toContain('text-red-400');
+    expect(screen.getByText('80%').parentElement?.className).toContain('text-accent');
+  });
+
+  it('does not turn an unknown quota into 0% remaining', async () => {
+    states.codex = snapshot('codex', ['p-a'], { 'p-a': null });
+    const base = vi.mocked(invokePluginPanel).getMockImplementation();
+    vi.mocked(invokePluginPanel).mockImplementation((plugin, panelId, action, args, requestId) =>
+      action === 'quota' ? new Promise(() => {}) : base!(plugin, panelId, action, args, requestId));
+    render(<AccountSwitcher panel={panel} />);
+    await flushAll();
+    expect(screen.getByText('额度未查询')).toBeTruthy();
+    expect(screen.queryByText('0%')).toBe(null);
+  });
+
+  it('keeps the query time in a focusable hint instead of a per-row line', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    expect(screen.queryByText(/刚刚查询/)).toBe(null);
+    expect(screen.queryByText(/查询于 /)).toBe(null);
+    const row = screen.getAllByRole('listitem')[0]!;
+    const hint = within(row).getByTitle(/查询时间：/);
+    expect(hint.getAttribute('tabindex')).toBe('0');
+    expect(hint.getAttribute('aria-label')).toContain('查询时间：');
+    expect(within(row).queryByText(/刚刚查询/)).toBe(null);
+  });
+
+  it('keeps only a short order caption and moves long help into titles', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    expect(screen.getByText('越靠上越优先；拖动把手调整顺序。')).toBeTruthy();
+    expect(screen.queryByText(/顺序即轮换优先级/)).toBe(null);
+    expect(screen.queryByText(/只影响 Agent 与自动轮换/)).toBe(null);
+    const handle = handleFor('Main');
+    expect(handle.getAttribute('title')).toContain('空格');
+    expect(handle.getAttribute('aria-describedby')).toBe('cc-switch-order-keys');
+    const gate = screen.getByRole('switch', { name: 'Main：禁止非手动切换' });
+    expect(gate.getAttribute('title')).toContain('Agent 与自动轮换');
+    expect(gate.getAttribute('aria-describedby')).toBe('cc-switch-gate-hint');
+  });
+
+  it('keeps a long name on one truncated line with the full name available', async () => {
+    const longName = 'Synthetic A · 超长账号名称用于窄屏单行省略与完整名称读取';
+    states.codex = snapshot('codex', ['p-a'], { 'p-a': quotaAt(Date.now()) });
+    states.codex.providers[0]!.name = longName;
+    render(<AccountSwitcher panel={panel} />);
+    const heading = await screen.findByRole('heading', { name: /超长账号名称/ });
+    expect(heading.className).toContain('truncate');
+    expect(heading.getAttribute('title')).toContain(longName);
+    expect(heading.getAttribute('aria-label')).toBe(longName);
   });
 
   it('keeps row actions independent from the drag handle', async () => {

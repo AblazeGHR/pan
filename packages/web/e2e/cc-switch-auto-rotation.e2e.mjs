@@ -38,7 +38,7 @@ try {
   await page.getByRole('button', { name: '账号配置', exact: true }).click();
   // Compact rows: the numeric priority input is gone; order is the priority.
   await expect(page.getByRole('spinbutton')).toHaveCount(0);
-  await expect(page.getByText('顺序即轮换优先级', { exact: false })).toBeVisible();
+  await expect(page.getByText('越靠上越优先', { exact: false })).toBeVisible();
   const rows = page.getByRole('listitem');
   await expect(rows).toHaveCount(2);
   const sourceRow = rows.filter({ hasText: 'Synthetic B' }).first();
@@ -47,6 +47,15 @@ try {
   // Let the entry quota refreshes finish first; their text can reflow rows.
   await expect(page.getByText('额度未查询')).toHaveCount(0);
   await expect(page.getByRole('button', { name: '刷新 Synthetic B 额度' })).toBeEnabled();
+  // The row reads remaining quota: the exhausted account is an explicit 0%.
+  await expect(rows.filter({ hasText: 'Synthetic A' })).toContainText('剩余 0%');
+  await expect(rows.filter({ hasText: 'Synthetic B' })).toContainText('剩余 80%');
+  await expect(page.getByText('刚刚查询')).toHaveCount(0);
+  // Query details stay available from the focusable hint, not a row line.
+  await expect(page.getByTitle(/查询时间：/)).toHaveCount(2);
+  await expect(page.getByTitle(/查询时间：/).first()).toHaveAttribute('tabindex', '0');
+  outcomes.push('remaining quota 0%/80% and focusable query hint');
+  interactions.push({ step: 'remaining', exhausted: '0%', healthy: '80%' });
   await sourceHandle.scrollIntoViewIfNeeded();
   const sourceBox = await sourceHandle.boundingBox();
   const targetBox = await targetRow.boundingBox();

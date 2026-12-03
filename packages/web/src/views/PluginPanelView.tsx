@@ -668,12 +668,13 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
         <div className="space-y-2" aria-label="配置列表">
           {snapshot.providers.length === 0 && <p className="p-5 text-text-tertiary">此应用还没有配置，请在 cc-switch 中添加。</p>}
           {snapshot.providers.length > 0 && <>
-            {canReorder && <p id="cc-switch-order-hint" className="text-xs text-text-tertiary">
-              顺序即轮换优先级，越靠上越优先；同优先级沿用自动轮换原有的额度裁决。拖动把手或按空格拿起，方向键移动，回车保存，Esc 取消。</p>}
+            {canReorder && <p className="text-xs text-text-tertiary">越靠上越优先；拖动把手调整顺序。</p>}
+            {canReorder && <span id="cc-switch-order-keys" className="sr-only">
+              空格拿起，方向键移动，回车保存，Esc 取消。</span>}
             {canReorder && query.trim() !== '' && <p role="status" className="text-xs text-amber-500">
-              搜索会隐藏部分账号，无法调整完整顺序；清空搜索后可拖动排序。</p>}
-            {panel.actions.config && <p className="text-xs text-text-tertiary">
-              「禁止非手动切换」只影响 Agent 与自动轮换；在面板中手动启用始终允许。</p>}
+              搜索时无法调整完整顺序；清空搜索后可拖动排序。</p>}
+            {panel.actions.config && <span id="cc-switch-gate-hint" className="sr-only">
+              开启后 Agent 与自动轮换不再包含此配置；在面板中手动启用仍然允许。</span>}
             {orderError && <p role="alert" className="text-xs text-amber-500">保存顺序失败：{orderError.message}
               {orderError.code === 'settings_conflict' ? '（已重新读取列表，请核对后再试）' : '（可重试）'}</p>}
             {(orderDirty || orderSaving) && <div role="group" aria-label="顺序调整"
@@ -701,7 +702,7 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
                   title={query.trim() !== '' ? '清空搜索后可调整顺序'
                     : '拖动或用键盘调整顺序（空格拿起、方向键移动、回车保存、Esc 取消）'}
                   aria-pressed={grabbedId === provider.id}
-                  aria-describedby="cc-switch-order-hint"
+                  aria-describedby="cc-switch-order-keys"
                   disabled={reorderDisabled}
                   onPointerDown={(event) => beginDrag(event, provider.id)}
                   onPointerMove={dragMove}
@@ -713,15 +714,16 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
                   <GripVertical size={16} aria-hidden="true" />
                 </button>}
                 <div className="min-w-0 flex-1">
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <h2 className="min-w-0 break-words text-sm font-semibold"
-                      title={[provider.name, provider.notes, provider.origin].filter(Boolean).join(' · ')}>{provider.name}</h2>
-                    {provider.isCurrent && <span className="inline-flex items-center gap-1 text-xs text-accent">
-                      <Check size={13} aria-hidden="true" />当前</span>}
-                    {provider.category && <span className="rounded bg-bg-primary px-1.5 text-[11px] text-text-tertiary">{provider.category}</span>}
-                    {gated && <span className="rounded bg-amber-500/10 px-1.5 text-[11px] text-amber-500">Agent 已隐藏</span>}
-                  </div>
-                  <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-text-secondary">
+                  <div className="flex min-w-0 flex-col sm:flex-row sm:items-center sm:gap-3">
+                    <div className="flex min-w-0 items-center gap-2 sm:flex-1">
+                      <h2 className="min-w-0 truncate text-sm font-semibold"
+                        title={[provider.name, provider.notes, provider.origin].filter(Boolean).join(' · ')}
+                        aria-label={provider.name}>{provider.name}</h2>
+                      {provider.isCurrent && <span className="inline-flex shrink-0 items-center gap-1 text-xs text-accent">
+                        <Check size={13} aria-hidden="true" />当前</span>}
+                      {provider.category && <span className="hidden shrink-0 rounded bg-bg-primary px-1.5 text-[11px] text-text-tertiary sm:inline">{provider.category}</span>}
+                      {gated && <span className="shrink-0 rounded bg-amber-500/10 px-1.5 text-[11px] text-amber-500">Agent 已隐藏</span>}
+                    </div>
                     <QuotaSummary quota={provider.quota} now={now} />
                   </div>
                   {gateErrors[gateKey] && <p role="alert" className="mt-0.5 text-xs text-amber-500">
@@ -744,6 +746,7 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
                   </button>
                   {panel.actions.config && <button type="button" role="switch" aria-checked={gated}
                     aria-label={`${provider.name}：禁止非手动切换`}
+                    aria-describedby="cc-switch-gate-hint"
                     title={`${provider.name}：禁止非手动切换（开启后 Agent 与自动轮换不再包含此配置）`}
                     disabled={busy || gateSaving[gateKey] === true}
                     onClick={() => void saveGate(provider.id, provider.nonManualDisabled !== true)}
@@ -815,31 +818,64 @@ function resetShort(resetsAt: string | null, now: number): string {
   return remaining ? `重置 ${remaining}` : '已到期';
 }
 
-/** Compact query age; the absolute query time stays in the title. */
-function queriedShort(quota: AccountQuota, now: number): string {
-  if (quota.queriedAt == null || !Number.isFinite(quota.queriedAt)) return `查询时间未知 · ${quota.status}`;
-  const elapsed = formatClockDuration(now - quota.queriedAt);
-  return `${elapsed ? `查询于 ${elapsed} 前` : '刚刚查询'} · ${quota.status}`;
+/** Short window label for narrow rows; the full label stays in the accessible
+ *  name and in the desktop text. */
+function shortTierLabel(name: string): string {
+  if (/5\s*(小时|h)|five.?hour/i.test(name)) return '5h';
+  if (/7\s*天|周|week|seven.?day/i.test(name)) return '周';
+  return name;
 }
 
-/** One dense line per account: window values, reset countdown and query age.
- *  No progress bars and no repeated paragraphs. */
+/** The console reports consumption; the Panel reads "剩余" so an exhausted
+ *  account is an explicit 0% remaining instead of a red 100% used. */
+function tierRemaining(tier: { usedPercent: number }): number {
+  return Math.max(0, Math.min(100, 100 - tier.usedPercent));
+}
+
+/** Tooltip/accessible summary: windows, reset details and the real query time.
+ *  The row itself stays free of the repeated query line. */
+function quotaHint(quota: AccountQuota, now: number): string {
+  const parts = quota.tiers.map((tier) =>
+    `${tierLabel(tier.name)}：剩余 ${tierRemaining(tier)}%，${resetLabel(tier.resetsAt, now)}`);
+  for (const balance of quota.balances) {
+    parts.push(`${balance.planName || '余额'}剩余 ${balance.remaining ?? '未知'} / `
+      + `${balance.total ?? '未知'} ${balance.unit || ''}`.trim());
+  }
+  if (parts.length === 0) {
+    parts.push(quota.message || (quota.available ? '未返回额度明细' : '此配置暂无可用额度数据'));
+  }
+  parts.push(queriedLabel(quota, now));
+  return parts.join('；');
+}
+
+/** One compact line per account: remaining window values, reset countdown on
+ *  desktop and query details only in the focusable hint. No progress bars, no
+ *  repeated query text. */
 function QuotaSummary({ quota, now }: { quota: AccountQuota | null; now: number }) {
-  if (!quota) return <span className="text-text-tertiary">额度未查询</span>;
-  if (quota.tiers.length === 0 && quota.balances.length === 0) return <span className="text-text-tertiary">
-    {quota.message || (quota.available ? '未返回额度明细' : '此配置暂无可用额度数据')}</span>;
-  return <>
-    {quota.tiers.map((tier, index) => <span key={index} className="inline-flex items-center gap-1 whitespace-nowrap"
-      title={resetLabel(tier.resetsAt, now)}>
-      <span className="text-text-tertiary">{tierLabel(tier.name)}</span>
-      <strong className={tier.usedPercent >= 90 ? 'text-red-400' : 'text-accent'}>{tier.usedPercent}%</strong>
-      <Clock size={11} className="text-text-tertiary" aria-hidden="true" />
-      <span className="text-text-tertiary">{resetShort(tier.resetsAt, now)}</span>
-    </span>)}
+  const base = 'mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded text-xs text-text-secondary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:mt-0';
+  if (!quota) return <div className={base + ' text-text-tertiary'} tabIndex={0}
+    title="额度未查询" aria-label="额度未查询">额度未查询</div>;
+  const hint = quotaHint(quota, now);
+  return <div className={base} tabIndex={0} title={hint} aria-label={hint}>
+    {quota.tiers.map((tier, index) => {
+      const remaining = tierRemaining(tier);
+      return <span key={index} className="inline-flex items-center gap-1 whitespace-nowrap"
+        title={resetLabel(tier.resetsAt, now)} aria-label={`${tierLabel(tier.name)}：剩余 ${remaining}%`}>
+        <span className="text-text-tertiary">
+          <span className="sm:hidden">{shortTierLabel(tier.name)}</span>
+          <span className="hidden sm:inline">{tierLabel(tier.name)}</span>
+        </span>
+        <span className={remaining <= 0 ? 'text-red-400' : 'text-accent'}>剩余 <strong>{remaining}%</strong></span>
+        {/* Reset detail is desktop-only; the focusable hint keeps it available. */}
+        <Clock size={11} className="hidden text-text-tertiary sm:inline" aria-hidden="true" />
+        <span className="hidden text-text-tertiary sm:inline">{resetShort(tier.resetsAt, now)}</span>
+      </span>;
+    })}
     {quota.balances.map((balance, index) => <span key={index} className="whitespace-nowrap">
       {balance.planName || '余额'} 剩余 {balance.remaining ?? '未知'} / {balance.total ?? '未知'} {balance.unit || ''}</span>)}
-    <span className="text-[11px] text-text-tertiary" title={queriedLabel(quota, now)}>{queriedShort(quota, now)}</span>
-  </>;
+    {quota.tiers.length === 0 && quota.balances.length === 0 && <span className="text-text-tertiary">
+      {quota.message || (quota.available ? '未返回额度明细' : '此配置暂无可用额度数据')}</span>}
+  </div>;
 }
 
 /** One reset window: the raw absolute time stays viewable in the existing locale
