@@ -73,6 +73,11 @@ class ProviderSettings:
             if not isinstance(disabled, bool):
                 raise BridgeError('settings_invalid', '插件设置文件格式无效；请检查 provider-flags.json')
             clean[provider_id] = {'nonManualDisabled': disabled}
+            if 'priority' in entry:
+                priority = entry['priority']
+                if type(priority) is not int or not 0 <= priority <= 10000:
+                    raise BridgeError('settings_invalid', '无效的账号优先级')
+                clean[provider_id]['priority'] = priority
         return {'revision': revision, 'updatedAt': updated, 'providers': clean}
 
     def gates(self, app):
@@ -83,7 +88,10 @@ class ProviderSettings:
     def gated(self, app, provider_id):
         return self.gates(app).get(provider_id, False)
 
-    def update(self, app, provider_id, disabled, expected_revision):
+    def priorities(self, app):
+        return {pid: entry.get('priority', 0) for pid, entry in self.app(app)['providers'].items()}
+
+    def update(self, app, provider_id, disabled, expected_revision, priority=None):
         """Replace one gate and return the new per-app revision.
 
         Callers hold the bridge lock, so two helpers cannot interleave the
@@ -98,7 +106,13 @@ class ProviderSettings:
         providers = dict(state['apps'].get(app, {}).get('providers') or {})
         if len(providers) >= 512 and provider_id not in providers:
             raise ValueError('配置数量超出设置容量')
-        providers[provider_id] = {'nonManualDisabled': bool(disabled)}
+        entry = dict(providers.get(provider_id) or {})
+        entry['nonManualDisabled'] = bool(disabled)
+        if priority is not None:
+            if type(priority) is not int or not 0 <= priority <= 10000:
+                raise ValueError('优先级必须是 0–10000 的整数')
+            entry['priority'] = priority
+        providers[provider_id] = entry
         state['apps'][app] = {'revision': current['revision'] + 1,
                               'updatedAt': int(time.time() * 1000), 'providers': providers}
         self._write(state)
@@ -231,6 +245,7 @@ class Bridge:
         if not isinstance(raw, dict) or not isinstance(raw.get('providers'), list):
             raise ValueError('不兼容的 provider list JSON')
         gates = self.settings.gates(app)
+        priorities = self.settings.priorities(app) if panel else {}
         cache_file = self.data_dir / f'quota-{app}.json'
         try:
             cache = json.loads(cache_file.read_text(encoding='utf-8')) if cache_file.exists() else {}
@@ -255,6 +270,7 @@ class Bridge:
                 'quota': cache.get(provider_id)}
             if panel:
                 entry['nonManualDisabled'] = disabled
+                entry['priority'] = priorities.get(provider_id, 0)
             providers.append(entry)
         accounts, account_error = [], None
         if app == 'codex':
@@ -359,12 +375,12 @@ class Bridge:
         if operation == 'panel_config':
             if 'nonManualDisabled' not in arguments or 'expectedRevision' not in arguments:
                 raise ValueError('缺少设置参数')
-            if set(arguments) - {'app', 'id', 'nonManualDisabled', 'expectedRevision'}:
+            if set(arguments) - {'app', 'id', 'nonManualDisabled', 'expectedRevision', 'priority'}:
                 raise ValueError('未知设置参数')
             if not isinstance(arguments['nonManualDisabled'], bool):
                 raise ValueError('无效的开关取值')
             self.settings.update(app, provider_id, arguments['nonManualDisabled'],
-                                 arguments['expectedRevision'])
+                                 arguments['expectedRevision'], arguments.get('priority'))
             return self.listing(app, panel=True)
         if operation == 'panel_switch':
             # The Panel is the manual path: an explicit user choice may target a
@@ -394,6 +410,8 @@ class Bridge:
         if state['currentProviderId'] != arguments.get('expectedCurrentId'):
             raise ValueError('当前配置已变化，请刷新后再操作')
         if state['currentProviderId'] != provider_id:
+            if not panel:
+                self._require_ungated(self.settings.gated(app, provider_id), '该配置已禁止非手动切换')
             self.runner(['--app', app, 'provider', 'switch', provider_id], False)
         # Verification reads the full view: a Panel switch may legitimately
         # select a gated profile that the agent view hides.

@@ -320,6 +320,11 @@
           "expectedRevision": {
             "type": "integer",
             "minimum": 0
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
           }
         },
         "required": [
@@ -332,6 +337,111 @@
       },
       "execution": {
         "operation": "panel_config",
+        "result_format": "mcp"
+      }
+    },
+    {
+      "id": "cc-switch-bridge.rotation_status",
+      "export_key": "rotation_status",
+      "description": "Administrator Panel only; trusted plugin host operation. Not exported to agents.",
+      "contract_version": "1.0.0",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "execution": {
+        "operation": "rotation_status",
+        "result_format": "mcp"
+      }
+    },
+    {
+      "id": "cc-switch-bridge.rotation_config",
+      "export_key": "rotation_config",
+      "description": "Administrator Panel only; trusted plugin host operation. Not exported to agents.",
+      "contract_version": "1.0.0",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "resume",
+              "new"
+            ]
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "enabled",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "execution": {
+        "operation": "rotation_config",
+        "result_format": "mcp"
+      }
+    },
+    {
+      "id": "cc-switch-bridge.recovery_config",
+      "export_key": "recovery_config",
+      "description": "Administrator Panel only; trusted plugin host operation. Not exported to agents.",
+      "contract_version": "1.0.0",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "settings": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "system": {
+                "type": "boolean"
+              },
+              "browser": {
+                "type": "boolean"
+              },
+              "qqReport": {
+                "type": "boolean"
+              },
+              "qqTargets": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 128
+              }
+            },
+            "required": [
+              "enabled",
+              "system",
+              "browser",
+              "qqReport",
+              "qqTargets"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "settings"
+        ],
+        "additionalProperties": false
+      },
+      "execution": {
+        "operation": "recovery_config",
         "result_format": "mcp"
       }
     }

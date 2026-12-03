@@ -25,6 +25,15 @@ function sameSettings(a: SourceNotificationSettings, b: SourceNotificationSettin
 export function SourceNotificationPanel({ source }: { source: NotificationSource }) {
   const saved = useAppSettingsStore((s) => s.notifications[source]);
   const save = useAppSettingsStore((s) => s.saveSourceNotification);
+  return <NotificationRouteEditor source={source} saved={sanitizeSourceNotification(saved)} onSave={(value) => save(source, value)}
+    title={source === 'lockerUnread' ? 'Locker new unread' : 'New errors'} />;
+}
+
+/** Controlled editor shared with plugin-owned, administrator-authorized routes. */
+export function NotificationRouteEditor({ source, saved, onSave, title }: {
+  source: string; saved: SourceNotificationSettings;
+  onSave: (value: SourceNotificationSettings) => Promise<unknown>; title: string;
+}) {
   const [draft, setDraft] = useState(() => sanitizeSourceNotification(saved));
   const [query, setQuery] = useState('');
   const [contacts, setContacts] = useState<ContactOption[]>([]);
@@ -105,7 +114,7 @@ export function SourceNotificationPanel({ source }: { source: NotificationSource
       while (pending.current) {
         const value = pending.current;
         pending.current = null;
-        await save(source, value);
+        await onSave(value);
         if (!live.current) return;
         if (!pending.current) edited.current = false;
         setError('');
@@ -140,8 +149,10 @@ export function SourceNotificationPanel({ source }: { source: NotificationSource
 
   return (
     <div data-testid={`notification-source-${source}`} className="mb-5 rounded-md border border-border-muted bg-bg-primary p-3 space-y-3">
-      <h3 className="text-xs font-semibold text-text-primary">{source === 'lockerUnread' ? 'Locker new unread' : 'New errors'}</h3>
-      <p className="text-[11px] text-text-secondary">Forward new events from the server, including while the browser is closed. Matching Session and global routes are delivered once per event and target.</p>
+      <h3 className="text-xs font-semibold text-text-primary">{title}</h3>
+      <p className="text-[11px] text-text-secondary">{source === 'cc-switch-recovery'
+        ? '恢复提醒由服务端运行，关闭浏览器后仍可投递 System 与 QQ。每个恢复周期和渠道保留独立投递身份，未知结果不自动重发。'
+        : 'Forward new events from the server, including while the browser is closed. Matching Session and global routes are delivered once per event and target.'}</p>
       <div className="flex flex-wrap gap-4 text-xs">
         {([['enabled', 'Enabled'], ['system', 'System'], ['browser', 'Browser'], ['qqReport', 'QQ Report']] as const).map(([key, label]) => (
           <label key={key} className="flex items-center gap-2">

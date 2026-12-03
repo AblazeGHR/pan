@@ -108,6 +108,30 @@ def error_is_excluded(record, policy):
 _log = logging.getLogger(__name__)
 _task = None
 _browser_sender = None
+_registered = {}
+
+
+def register_source(source, config, title):
+    """Trusted host-only registration. No manifest, HTTP or Agent registration.
+
+    The plugin owns its explicit user grant/epoch; this module owns delivery.
+    Unregistered pending sources remain parked across host startup/shutdown.
+    """
+    if not re.fullmatch(r'plugin/[a-z][a-z0-9_-]{0,47}/[a-z][a-z0-9_-]{0,47}', source):
+        raise ValueError('Invalid plugin notification source')
+    if source in _registered or not callable(config) or not isinstance(title, str):
+        raise ValueError('Invalid or duplicate notification registration')
+    _registered[source] = (config, title)
+
+
+def unregister_source(source):
+    _registered.pop(source, None)
+
+
+def source_title(source):
+    if source in _registered:
+        return _registered[source][1]
+    return 'New error' if source == 'newError' else 'Locker new unread'
 
 
 def normalize(value, *, strict=False):
@@ -173,7 +197,13 @@ def session_policy():
 def routes(source, owner):
     """Union origins by actual delivery path, retaining each admission grant."""
     result = {}
-    cfg = settings(source)
+    if source not in SOURCES:
+        registration = _registered.get(source)
+        if registration is None or owner:
+            return {}  # Plugin sources never manufacture a Session owner.
+        cfg = normalize(registration[0](), strict=True)
+    else:
+        cfg = settings(source)
     if cfg['enabled']:
         for target in (['system'] if cfg['system'] else []) + (['browser'] if cfg['browser'] else []) + (cfg['qqTargets'] if cfg['qqReport'] else []):
             result.setdefault(target, {})['global'] = cfg['epoch']
@@ -196,6 +226,8 @@ def stage(db, source, identity, owner, text, *, recipient='user', error_record=N
     The savepoint isolates even a partially written intent from the primary
     commit. Disabled/private events retain identity, but no text or targets.
     """
+    if source not in SOURCES and source not in _registered:
+        return False
     try:
         db.execute('SAVEPOINT source_notification')
         policy, exclusion_epoch = error_exclusion_policy() if source == 'newError' else ({'enabled': False, 'types': []}, '')
@@ -217,6 +249,7 @@ def stage(db, source, identity, owner, text, *, recipient='user', error_record=N
                 db.execute('INSERT OR IGNORE INTO source_notification_attempts VALUES(?,?,?,?,NULL)',
                            (source, identity, target, 'pending'))
         db.execute('RELEASE source_notification')
+        return True
     except Exception:
         try:
             db.execute('ROLLBACK TO source_notification')
@@ -224,6 +257,7 @@ def stage(db, source, identity, owner, text, *, recipient='user', error_record=N
         except Exception:
             pass
         _log.warning('Notification admission failed source=%s', source, exc_info=False)
+        return False
 
 
 def error_event(record):
@@ -244,9 +278,11 @@ def error_event(record):
 
 def _claim(store):
     with store.db() as db:
+        sources = (*SOURCES, *_registered)
         rows = db.execute('''SELECT a.*,e.owner,e.targets,e.text,e.ref FROM source_notification_attempts a
             JOIN source_notification_events e USING(source,identity) WHERE a.state='pending'
-            ORDER BY a.rowid LIMIT 32''').fetchall()
+            AND a.source IN (''' + ','.join('?' for _ in sources) + ''')
+            ORDER BY a.rowid LIMIT 32''', sources).fetchall()
         for row in rows:
             current = routes(row['source'], row['owner']).get(row['target'], {})
             original = json.loads(row['targets']).get(row['target'], {})
@@ -287,7 +323,7 @@ async def drain_once(sender, store=None, *, browser_sender=None):
     try:
         if row['target'] == 'system':
             from .notifications import dispatch_reminder
-            payload = await asyncio.to_thread(dispatch_reminder, 'New error' if row['source'] == 'newError' else 'Locker new unread', row['text'])
+            payload = await asyncio.to_thread(dispatch_reminder, source_title(row['source']), row['text'])
             response = payload['system']
         elif row['target'] == 'browser':
             browser = browser_sender or _browser_sender
@@ -332,7 +368,7 @@ def browser_event(store, ref):
         original = json.loads(row['targets']).get('browser', {})
         if not any(current.get(origin) == epoch for origin, epoch in original.items()):
             return None
-        return {'title': 'Pan: New error' if row['source'] == 'newError' else 'Pan: Locker new unread',
+        return {'title': 'Pan: ' + source_title(row['source']),
                 'body': row['text'], 'sessionId': row['owner'], 'source': row['source']}
 
 

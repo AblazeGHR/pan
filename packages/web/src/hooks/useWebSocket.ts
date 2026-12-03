@@ -747,7 +747,10 @@ export function useWebSocket() {
       ).then((payload) => {
         if (!active) return;
         const notice = new Notification(payload.title, { body: payload.body, tag: `pan-event-${ref}` });
-        notice.onclick = () => { void openSessionFromNotification(payload.sessionId); };
+        notice.onclick = () => {
+          if (payload.sessionId) void openSessionFromNotification(payload.sessionId);
+          else window.focus();
+        };
       }).catch(() => { /* Auth/visibility loss cannot expose private event content. */ });
     }));
 

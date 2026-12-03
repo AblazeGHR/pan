@@ -240,6 +240,12 @@ def test_panel_config_gates_the_agent_projection_end_to_end(manifest, tmp_path):
                 {'plugin_id': 'cc-switch-bridge', 'enabled': True, 'mode': 'gateway'}]})
             runtime = Runtime(lambda: manifest, lambda _: session, data_root=tmp_path)
             try:
+                directory = await runtime.directory(session.id, 'gateway')
+                assert not any(d['name'].endswith(('.rotation_status', '.rotation_config', '.recovery_config', '.panel_config')) for d in directory)
+                for name in ('rotation_status', 'rotation_config', 'recovery_config', 'panel_config'):
+                    refused = await runtime.invoke(session.id, 'gateway', 'cc-switch-bridge.' + name,
+                                                   {}, plugin_id='cc-switch-bridge')
+                    assert refused['isError']
                 visible = await runtime.invoke(session.id, 'gateway', 'cc-switch-bridge.list',
                                                {'app': 'codex'}, plugin_id='cc-switch-bridge')
                 assert [p['id'] for p in visible['structuredContent']['providers']] == ['p-a']

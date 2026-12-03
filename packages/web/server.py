@@ -355,7 +355,9 @@ async def _practical_owned_lifespan(app: FastAPI):
                         from packages.interactions.user_cards_api import scheduler as user_card_scheduler
                         user_card_task = asyncio.create_task(user_card_scheduler(app).run())
                         try:
-                            yield
+                            from packages.cc_switch_bridge.runtime import lifespan as cc_switch_lifespan
+                            async with cc_switch_lifespan(sys.modules[__name__]):
+                                yield
                         finally:
                             user_card_task.cancel()
                             try:

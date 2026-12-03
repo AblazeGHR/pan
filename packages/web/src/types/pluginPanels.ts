@@ -45,7 +45,7 @@ export interface AccountSnapshot {
   updatedAt?: number;
   providers: { id: string; name: string; origin: string | null; isCurrent: boolean; quota: AccountQuota | null; notes?: string; category?: string;
     /** Single gate: manual (Panel) switching stays allowed; every non-manual path refuses it. */
-    nonManualDisabled?: boolean }[];
+    nonManualDisabled?: boolean; priority?: number }[];
   accounts: { id: string; login: string; isDefault: boolean; reauthRequired?: boolean }[];
   accountError: string | null;
 }

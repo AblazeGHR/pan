@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
+import { AutoRotationPanel } from './AutoRotationPanel';
 import { RefreshCw, Check, Play, Plug, Search, UserRound, Layers3, ExternalLink } from 'lucide-react';
 import { usePluginPanelStore } from '@/stores/pluginPanelStore';
 import { invokePluginPanel } from '@/services/api';
@@ -39,6 +40,7 @@ export function formatClockDuration(milliseconds: number): string | null {
 
 export default function PluginPanelView() {
   const { pluginId, panelId } = useParams();
+  const [search, setSearch] = useSearchParams();
   const { panels, error, loaded, load } = usePluginPanelStore();
   useEffect(() => { void load(); }, [load]);
   const panel = panels.find((item) => item.pluginId === pluginId && item.id === panelId);
@@ -48,7 +50,16 @@ export default function PluginPanelView() {
   </div>;
   if (panel.renderer === 'web-app/v1') return <WebAppPanel panel={panel} />;
   if (panel.renderer !== 'account-switcher/v1') return <div className="p-6">此版本不支持该面板</div>;
-  return <AccountSwitcher key={panel.pluginId + '/' + panel.id} panel={panel} />;
+  if (!panel.actions.rotation_status) return <AccountSwitcher key={panel.pluginId + '/' + panel.id} panel={panel} />;
+  const rotation = search.get('page') === 'auto-rotation';
+  return <div className="h-full min-h-0 flex flex-col">
+    <nav aria-label="CC Switch 子页" className="flex flex-wrap gap-2 border-b border-border-default p-3 pl-14 sm:pl-3">
+      <button type="button" className={button} aria-current={!rotation ? 'page' : undefined} onClick={() => setSearch({})}>账号配置</button>
+      <button type="button" className={button} aria-current={rotation ? 'page' : undefined} onClick={() => setSearch({ page: 'auto-rotation' })}>Auto Rotation</button>
+    </nav>
+    <div className="min-h-0 flex-1">{rotation ? <AutoRotationPanel key={panel.path} panel={panel} />
+      : <AccountSwitcher key={panel.path} panel={panel} />}</div>
+  </div>;
 }
 
 /** Free-form plugin UI. The host only provides the container and the build's
@@ -316,7 +327,7 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
    *  and automation projections lose the profile. The observed settings
    *  revision travels with the write so a stale window cannot overwrite a
    *  newer decision made elsewhere. */
-  const saveGate = async (providerId: string, disabled: boolean) => {
+  const saveGate = async (providerId: string, disabled: boolean, priority?: number) => {
     const key = `${app}:${providerId}`;
     if (busy || gateSaving[key]) return;
     const targetApp = app;
@@ -330,7 +341,8 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
     const startVersion = currentSnapshotVersion(scope, targetApp);
     try {
       const value = await invokePluginPanel<AccountSnapshot>(panel.pluginId, panel.id, 'config',
-        { app: targetApp, id: providerId, nonManualDisabled: disabled, expectedRevision: current.revision },
+        { app: targetApp, id: providerId, nonManualDisabled: disabled, expectedRevision: current.revision,
+          ...(priority === undefined ? {} : { priority }) },
         crypto.randomUUID());
       if (!mounted.current || currentSnapshotVersion(scope, targetApp) !== startVersion) return;
       bumpSnapshotVersion(scope, targetApp);
@@ -397,6 +409,9 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
               <button className={button} aria-label={`刷新 ${provider.name} 额度`} disabled={busy || refreshing.includes(`${app}:${provider.id}`)} onClick={() => void act('quota', provider.id)}><RefreshCw size={14} />额度</button>
             </div>
             {panel.actions.config && <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-border-default pt-3">
+              {app === 'codex' && <PriorityEditor key={`${provider.id}:${snapshot.revision}`} name={provider.name}
+                value={provider.priority ?? 0} disabled={busy || gateSaving[`${app}:${provider.id}`] === true}
+                onSave={(priority) => void saveGate(provider.id, provider.nonManualDisabled === true, priority)} />}
               <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
                 <p className="text-sm">禁止非手动切换</p>
                 <p className="text-xs text-text-tertiary">开启后 Agent 列表、额度与自动切换都不再包含此配置；在上方面板中手动启用仍然允许。</p>
@@ -439,6 +454,22 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
       </>}
     </div>
   </section>;
+}
+
+function PriorityEditor({ name, value, disabled, onSave }: {
+  name: string; value: number; disabled: boolean; onSave: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  const number = Number(draft);
+  const valid = draft.trim() !== '' && Number.isInteger(number) && number >= 0 && number <= 10000;
+  return <div className="flex flex-wrap items-center gap-2 text-sm">
+    <label>轮换优先级（越大越优先）<input type="number" min={0} max={10000} step={1}
+      aria-label={`${name} 轮换优先级`} value={draft} disabled={disabled}
+      onChange={(event) => setDraft(event.target.value)} className="ml-2 w-24 rounded border border-border-default bg-bg-primary px-2 py-2" /></label>
+    <button type="button" className={button} disabled={disabled || !valid || number === value}
+      onClick={() => onSave(number)}>保存优先级</button>
+    {!valid && <span role="alert">请输入 0–10000 的整数</span>}
+  </div>;
 }
 
 function CliGuidance({ failure, retained }: { failure: PanelFailure; retained: boolean }) {

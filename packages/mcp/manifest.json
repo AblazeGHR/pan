@@ -152,6 +152,18 @@
             "default_account": {
               "capability": "cc-switch-bridge.default_account",
               "effect": "write_external"
+            },
+            "rotation_status": {
+              "capability": "cc-switch-bridge.rotation_status",
+              "effect": "read"
+            },
+            "rotation_config": {
+              "capability": "cc-switch-bridge.rotation_config",
+              "effect": "write_external"
+            },
+            "recovery_config": {
+              "capability": "cc-switch-bridge.recovery_config",
+              "effect": "write_external"
             }
           }
         }
