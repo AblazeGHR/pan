@@ -1,5 +1,8 @@
 """Plugin grant adapter uses the same real durable source outbox as MsgBridge."""
 import asyncio
+import json
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -99,3 +102,119 @@ def test_plugin_does_not_inherit_global_or_session_routes(env, monkeypatch):
     assert n._claim(store) is None
     assert n.routes('unregistered-source', '') == {}
     assert n.routes(SOURCE, 'ses_fake') == {}
+
+
+class RecoveryCrash(BaseException):
+    """Controlled process-loss boundary; never swallowed as a delivery error."""
+
+
+def recovery_runtime(tmp_path, env, monkeypatch):
+    from packages.cc_switch_bridge.runtime import PluginRuntime
+    from packages.automation import quota_provider
+    from packages.interactions import api
+    store, config = env
+    root = tmp_path / 'plugin'
+    root.mkdir()
+    runtime = object.__new__(PluginRuntime)
+    runtime.directory = root
+    runtime.controller = SimpleNamespace(bridge=SimpleNamespace(settings=SimpleNamespace(gates=lambda _: {})))
+    runtime.routes = lambda: dict(config, revision=1)
+    now = time.time()
+    row = {'id': 'synthetic', 'status': 'known', 'queriedAt': now - 2,
+           'fiveHour': {'usedPercent': 100, 'resetsAt': now + 3600},
+           'week': {'usedPercent': 100, 'resetsAt': now + 7200}}
+    monkeypatch.setattr(quota_provider, 'sample', lambda *args: ({'stable': True, 'providers': [row]}, {}))
+    monkeypatch.setattr(api, 'get_store', lambda: InteractionStore(store.path))
+    runtime.recovery_scan()
+    row['queriedAt'] += 1
+    row['fiveHour']['usedPercent'] = row['week']['usedPercent'] = 20
+    return runtime, root / 'quota-recovery.json'
+
+
+def test_recovery_crash_after_first_atomic_observation_restarts_into_outbox_once(env, tmp_path, monkeypatch):
+    from packages.cc_switch_bridge.rotation import Ledger
+    runtime, path = recovery_runtime(tmp_path, env, monkeypatch)
+    original = Ledger.save
+    def committed_then_crashed(ledger):
+        original(ledger)
+        if ledger.path == path and any(v['state'] == 'pending' for v in ledger.data.get('notices', {}).values()):
+            raise RecoveryCrash()
+    with monkeypatch.context() as fault:
+        fault.setattr(Ledger, 'save', committed_then_crashed)
+        with pytest.raises(RecoveryCrash):
+            runtime.recovery_scan()
+    persisted = json.loads(path.read_text(encoding='utf-8'))
+    assert persisted['accounts']['synthetic']['blocked'] == {}
+    assert len(persisted['notices']) == 1
+    assert next(iter(persisted['notices'].values()))['epoch'] == env[1]['epoch']
+    runtime.recovery_scan()  # Reopens actual file and real durable outbox.
+    runtime.recovery_scan()
+    with env[0].db() as db:
+        assert db.execute('SELECT count(*) FROM source_notification_events WHERE source=?', (SOURCE,)).fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM source_notification_attempts WHERE source=?', (SOURCE,)).fetchone()[0] == 3
+    notice = next(iter(json.loads(path.read_text(encoding='utf-8'))['notices'].values()))
+    assert notice['epoch'] == env[1]['epoch'] and notice['state'] == 'admitted'
+
+
+@pytest.mark.parametrize('change', ['disabled_then_reenabled', 'reconfigured', 'legacy_epochless'])
+def test_crashed_pending_never_inherits_replacement_or_missing_grant(env, tmp_path, monkeypatch, change):
+    from packages.cc_switch_bridge.rotation import Ledger
+    runtime, path = recovery_runtime(tmp_path, env, monkeypatch)
+    original = Ledger.save
+    def commit_pending(ledger):
+        original(ledger)
+        if ledger.path == path and ledger.data.get('notices'):
+            raise RecoveryCrash()
+    with monkeypatch.context() as fault:
+        fault.setattr(Ledger, 'save', commit_pending)
+        with pytest.raises(RecoveryCrash): runtime.recovery_scan()
+    if change == 'legacy_epochless':
+        value = json.loads(path.read_text(encoding='utf-8'))
+        for notice in value['notices'].values(): notice.pop('epoch')
+        path.write_text(json.dumps(value), encoding='utf-8')
+    else:
+        env[1]['epoch'] = 'replacement-grant'
+        if change == 'disabled_then_reenabled':
+            env[1]['enabled'] = False
+            runtime.recovery_scan()
+            assert next(iter(json.loads(path.read_text(encoding='utf-8'))['notices'].values()))['state'] == 'pending'
+            env[1].update(enabled=True, epoch='reenabled-grant')
+    runtime.recovery_scan()
+    runtime.recovery_scan()
+    with env[0].db() as db:
+        assert db.execute('SELECT count(*) FROM source_notification_events WHERE source=?', (SOURCE,)).fetchone()[0] == 0
+    notice = next(iter(json.loads(path.read_text(encoding='utf-8'))['notices'].values()))
+    assert notice['state'] == 'retired'
+    assert notice.get('epoch') != env[1]['epoch']
+
+
+def test_outbox_committed_before_local_ack_crash_reuses_original_identity(env, tmp_path, monkeypatch):
+    from packages.cc_switch_bridge.rotation import Ledger
+    runtime, path = recovery_runtime(tmp_path, env, monkeypatch)
+    original = Ledger.save
+    def crash_before_local_ack(ledger):
+        if ledger.path == path and any(v['state'] == 'admitted' for v in ledger.data.get('notices', {}).values()):
+            raise RecoveryCrash()
+        original(ledger)
+    with monkeypatch.context() as fault:
+        fault.setattr(Ledger, 'save', crash_before_local_ack)
+        with pytest.raises(RecoveryCrash): runtime.recovery_scan()
+    pending = next(iter(json.loads(path.read_text(encoding='utf-8'))['notices'].values()))
+    assert pending['state'] == 'pending' and pending['epoch'] == env[1]['epoch']
+    store = env[0]
+    claims = []
+    while row := n._claim(store): claims.append((row['identity'], row['target']))
+    assert len(claims) == 3 and {key for key, _ in claims} == {pending['id']}
+    # Claimed attempts represent possible external effects. Re-admission must
+    # preserve them, rather than resetting/reissuing any target after restart.
+    runtime.recovery_scan()
+    runtime.recovery_scan()
+    assert n._claim(store) is None
+    with store.db() as db:
+        events = db.execute('SELECT identity FROM source_notification_events WHERE source=?', (SOURCE,)).fetchall()
+        attempts = db.execute('SELECT identity,target,state FROM source_notification_attempts WHERE source=?', (SOURCE,)).fetchall()
+    assert [r['identity'] for r in events] == [pending['id']]
+    assert {(r['identity'], r['target']) for r in attempts} == set(claims)
+    assert {r['state'] for r in attempts} == {'attempted'}
+    acknowledged = next(iter(json.loads(path.read_text(encoding='utf-8'))['notices'].values()))
+    assert acknowledged['id'] == pending['id'] and acknowledged['state'] == 'admitted'

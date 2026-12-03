@@ -7,10 +7,16 @@ from .rotation import Ledger, MAX_AGE
 
 
 class RecoveryObserver:
-    def __init__(self, path):
+    def __init__(self, path, *, epoch):
+        if not isinstance(epoch, str) or not epoch:
+            raise ValueError('Recovery observation requires an explicit authorization epoch')
+        self.epoch = epoch
         self.ledger = Ledger(path, True)
         self.ledger.data.setdefault('accounts', {})
         self.ledger.data.setdefault('notices', {})
+        if self.ledger.data.get('authorizationEpoch') != epoch:
+            self.ledger.data['authorizationEpoch'] = epoch
+            self.ledger.data['accounts'] = {}
 
     def observe(self, sample, now):
         # A changed catalog invalidates all rows from that read, including any
@@ -40,9 +46,12 @@ class RecoveryObserver:
             account['blocked'] = {}
             if identity not in self.ledger.data['notices']:
                 notice = {'id': identity, 'accountId': pid, 'cycle': cycle,
-                          'observedAt': row['queriedAt'], 'state': 'pending'}
+                          'observedAt': row['queriedAt'], 'state': 'pending', 'epoch': self.epoch}
                 self.ledger.data['notices'][identity] = notice
                 emitted.append(notice)
+        # This first fsync+replace commits the observation, cleared blocked cycle,
+        # notice identity and original grant together. No caller may backfill a
+        # grant after persistence: a crash there would turn pending into lost work.
         self.ledger.save()
         return emitted
 

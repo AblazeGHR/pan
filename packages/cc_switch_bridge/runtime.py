@@ -143,15 +143,9 @@ class PluginRuntime:
             bridge = self.controller.bridge
             disabled = {pid for pid, flag in bridge.settings.gates('codex').items() if flag}
             result, _ = sample(bridge, disabled, time.time, time.monotonic() + 30)
-            observer = RecoveryObserver(self.directory / 'quota-recovery.json')
-            if observer.ledger.data.get('authorizationEpoch') != routes['epoch']:
-                observer.ledger.data['authorizationEpoch'] = routes['epoch']
-                observer.ledger.data['accounts'] = {}
+            observer = RecoveryObserver(self.directory / 'quota-recovery.json', epoch=routes['epoch'])
             # Authorization epoch binds pending admission to the original user grant.
-            emitted = observer.observe(result, time.time())
-            for notice in emitted:
-                notice['epoch'] = routes['epoch']
-            observer.ledger.save()
+            observer.observe(result, time.time())
             def admit(notice):
                 if notice.get('epoch') != self.routes()['epoch']:
                     return 'retired'  # Never grant old evidence a new route.

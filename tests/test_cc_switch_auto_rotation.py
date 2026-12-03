@@ -361,7 +361,7 @@ def test_disabled_events_consumed_on_resume(tmp_path):
 def test_recovery_requires_both_fresh_windows_and_deduplicates_restart(tmp_path):
     from packages.cc_switch_bridge.recovery import RecoveryObserver
     path = tmp_path / 'recovery.json'
-    o = RecoveryObserver(path)
+    o = RecoveryObserver(path, epoch='grant-1')
     def sample(at, five, week, **patch):
         row = {'id': 'a', 'status': 'known', 'queriedAt': at,
                'fiveHour': {'usedPercent': five, 'resetsAt': 1000},
@@ -374,7 +374,7 @@ def test_recovery_requires_both_fresh_windows_and_deduplicates_restart(tmp_path)
     assert o.observe(sample(103, 10, 10, status='unknown'), 103) == []
     assert o.observe(sample(104, 10, 10), 500) == []
     assert o.observe(sample(105, 10, 10), 3000) == []
-    o = RecoveryObserver(path)
+    o = RecoveryObserver(path, epoch='grant-1')
     notices = o.observe(sample(106, 10, 10), 106)
     assert len(notices) == 1
     assert set(notices[0]['cycle']) == {'fiveHour', 'week'}
@@ -384,14 +384,14 @@ def test_recovery_requires_both_fresh_windows_and_deduplicates_restart(tmp_path)
     assert o.observe(sample(108, 10, 10), 108) == []
     calls = []
     o.admit(lambda notice: calls.append(notice['id']) or True)
-    RecoveryObserver(path).admit(lambda notice: calls.append(notice['id']) or True)
+    RecoveryObserver(path, epoch='grant-1').admit(lambda notice: calls.append(notice['id']) or True)
     assert calls == [notices[0]['id']]
 
 
 @pytest.mark.parametrize('five,week', [(100, 20), (20, 100)])
 def test_single_window_recovery_and_changed_catalog(tmp_path, five, week):
     from packages.cc_switch_bridge.recovery import RecoveryObserver
-    o = RecoveryObserver(tmp_path / 'recovery.json')
+    o = RecoveryObserver(tmp_path / 'recovery.json', epoch='grant-1')
     row = {'id': 'a', 'status': 'known', 'queriedAt': 100,
            'fiveHour': {'usedPercent': five, 'resetsAt': 200},
            'week': {'usedPercent': week, 'resetsAt': 300}}
