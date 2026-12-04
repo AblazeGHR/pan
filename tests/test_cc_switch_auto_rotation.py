@@ -13,6 +13,189 @@ from packages.cc_switch_bridge.provider import Bridge, BridgeError
 from test_cc_switch_bridge_gates import FakeCli
 
 
+def fallback_snapshot(remaining=40, seconds=2 * 86400 + 18 * 3600, current_used=100):
+    return {'status': 'known', 'observedAt': 100, 'currentAccountId': 'a', 'accounts': [
+        {'id': 'a', 'fiveHour': {'usedPercent': current_used, 'resetsAt': 1000},
+         'week': {'usedPercent': current_used, 'resetsAt': 1000}},
+        {'id': 'b', 'fiveHour': {'usedPercent': 10, 'resetsAt': 1000},
+         'week': {'usedPercent': 100 - remaining, 'resetsAt': 100 + seconds}}]}
+
+
+@pytest.mark.parametrize('patch,remaining,seconds,passes', [
+    ({'remainingEnabled': True, 'remainingPercent': 40}, 40, 1000, True),
+    ({'remainingEnabled': True, 'remainingPercent': 40}, 39.999, 1000, False),
+    ({'remainingEnabled': True, 'remainingPercent': 40}, 40.001, 1000, True),
+    ({'resetEnabled': True, 'resetDays': 2, 'resetHours': 18}, 40, 237600, True),
+    ({'resetEnabled': True, 'resetDays': 2, 'resetHours': 18}, 40, 237601, False),
+    ({'resetEnabled': True, 'resetDays': 2, 'resetHours': 18}, 40, 237599, True),
+    ({'resetEnabled': True, 'resetHours': 1}, 40, 3600.001, False),
+    ({'dailyEnabled': True, 'dailyPercent': 20}, 40, 237600, True),
+    ({'dailyEnabled': True, 'dailyPercent': 20}, 39.999, 237600, False),
+    ({'dailyEnabled': True, 'dailyPercent': 20}, 40.001, 237600, True),
+    ({'dailyEnabled': True, 'dailyPercent': 100}, 0.001, 86399.999, True),
+    ({'dailyEnabled': True, 'dailyPercent': 100}, 0.001, 86400, False),
+])
+def test_fallback_independent_rules_and_exact_boundaries(patch, remaining, seconds, passes):
+    filters = {**rotation.fallback_defaults(), **patch}
+    decision = rotation.choose(fallback_snapshot(remaining, seconds), 100, fallback_filters=filters)
+    if passes:
+        assert decision == {'decision': 'switch', 'provider': 'b', 'expected': 'a'}
+    else:
+        assert decision == {'decision': 'wait', 'reason': 'fallback_filtered', 'until': 400}
+
+
+def test_fallback_defaults_and_and_do_not_override_current_or_quota_validity():
+    snapshot = fallback_snapshot()
+    assert rotation.choose(snapshot, 100)['provider'] == 'b'
+    filters = rotation.validate_fallback({'remainingEnabled': True, 'remainingPercent': 40,
+        'resetEnabled': True, 'resetDays': 2, 'resetHours': 18,
+        'dailyEnabled': True, 'dailyPercent': 20})
+    assert rotation.choose(snapshot, 100, fallback_filters=filters)['provider'] == 'b'
+    for patch in ({'remainingPercent': 41}, {'resetHours': 17}, {'dailyPercent': 21}):
+        assert rotation.choose(snapshot, 100, fallback_filters={**filters, **patch})['reason'] == 'fallback_filtered'
+    # Disabled thresholds have no effect, including out-of-range old draft values.
+    off = rotation.validate_fallback({'remainingPercent': 900, 'resetDays': -1, 'dailyPercent': 900})
+    assert rotation.choose(snapshot, 100, fallback_filters=off)['provider'] == 'b'
+    assert rotation.choose(fallback_snapshot(current_used=10), 100,
+                           fallback_filters={**filters, 'remainingPercent': 100})['decision'] == 'current'
+    assert rotation.choose(snapshot, 401, fallback_filters=filters)['decision'] == 'unknown'
+    snapshot['accounts'][1]['week']['usedPercent'] = 100
+    # Exhaustion still picks the earliest account recovery: A at 1000 + 300,
+    # rather than the much later B weekly reset used in the filter examples.
+    assert rotation.choose(snapshot, 100, fallback_filters=filters) == {'decision': 'wait', 'until': 1300}
+
+
+@pytest.mark.parametrize('patch', [
+    {'remainingEnabled': 1}, {'dailyPercent': float('nan')}, {'resetDays': float('inf')},
+    {'remainingEnabled': True, 'remainingPercent': 101},
+    {'dailyEnabled': True, 'dailyPercent': -1},
+    {'resetEnabled': True, 'resetDays': 1.5}, {'resetEnabled': True, 'resetHours': 24},
+    {'resetEnabled': True, 'resetDays': -1}, {'unexpected': True},
+])
+def test_invalid_fallback_is_atomic(tmp_path, patch):
+    c = controller(tmp_path)
+    with pytest.raises(ValueError):
+        c.configure_fallback({'expectedRevision': 0, 'filters': patch})
+    assert not c.path.exists() and c.owner is None
+
+
+def test_fallback_compatibility_concurrent_persistence_and_no_rotation(tmp_path):
+    c = controller(tmp_path)
+    assert c.read()['fallbackFilters'] == rotation.fallback_defaults()
+    c.configure({'enabled': True, 'expectedRevision': 0, 'mode': 'new'})
+    path = c.ledger_path(c.read())
+    original = path.read_bytes()
+    generation = c.read()['generation']
+    # Simulate an old saved configuration with no filter fields.
+    old = c.read()
+    del old['fallbackFilters']
+    c._write(old)
+    assert c.status()['fallbackFilters'] == rotation.fallback_defaults()
+    barrier = threading.Barrier(3)
+    results = []
+    def save(percent):
+        barrier.wait()
+        try:
+            results.append(c.configure_fallback({'expectedRevision': 1,
+                'filters': {'remainingEnabled': True, 'remainingPercent': percent}}))
+        except BridgeError as exc:
+            results.append(exc.code)
+    threads = [threading.Thread(target=save, args=(n,)) for n in (30, 40)]
+    for thread in threads: thread.start()
+    barrier.wait()
+    for thread in threads: thread.join(5)
+    assert sum(isinstance(r, dict) for r in results) == 1
+    assert 'settings_conflict' in results
+    assert c.read()['revision'] == 2 and c.read()['enabled']
+    assert c.read()['generation'] == generation and path.read_bytes() == original
+    assert c.api.reads == []
+    c._release()
+    restarted = controller(tmp_path)
+    assert restarted.read()['fallbackFilters'] == c.read()['fallbackFilters']
+    assert restarted.read()['generation'] == generation
+
+
+def test_filtered_empty_retains_pending_waits_and_recovers(tmp_path, monkeypatch):
+    from packages.automation import quota_provider
+    c = controller(tmp_path)
+    ledger = rotation.Ledger(tmp_path / 'synthetic-ledger.json', True)
+    ledger.data.update(pending={'original': {'identity': 'retained'}},
+                       batches=[{'status': 'observed_only', 'id': 'original'}])
+    calls = []
+    clock = [100]
+    def sample(*args):
+        calls.append('sample')
+        snapshot = fallback_snapshot()
+        snapshot['observedAt'] = clock[0]
+        return {}, snapshot
+    monkeypatch.setattr(quota_provider, 'sample', sample)
+    filters = rotation.validate_fallback({'remainingEnabled': True, 'remainingPercent': 41})
+    assert rotation.inspect_quota(ledger, c.bridge, lambda: clock[0], filters)['reason'] == 'fallback_filtered'
+    rotation.reconcile(c.api, c.bridge, ledger, now=lambda: clock[0])
+    pending = copy.deepcopy(ledger.data['pending'])
+    for clock[0] in (101, 110, 399):
+        assert rotation.inspect_quota(ledger, c.bridge, lambda: clock[0], filters)['decision'] == 'wait'
+    assert calls == ['sample']
+    assert ledger.data['pending'] == pending and not ledger.data['batches'][0].get('switch')
+    # Restart from disk; relaxing the rule bypasses the filtered wait on the
+    # next normal scan, without resetting a generation or replaying an effect.
+    ledger = rotation.Ledger(ledger.path, True)
+    decision = rotation.inspect_quota(ledger, c.bridge, lambda: clock[0], rotation.fallback_defaults())
+    assert decision['provider'] == 'b' and len(calls) == 2
+    assert ledger.data['pending'] == pending
+    # Unchanged rules also re-evaluate after their bounded wait expires.
+    clock[0] = 400
+    rotation.inspect_quota(ledger, c.bridge, lambda: clock[0], filters)
+    clock[0] = 700
+    assert rotation.inspect_quota(ledger, c.bridge, lambda: clock[0], filters)['reason'] == 'fallback_filtered'
+    assert len(calls) == 4
+
+
+def test_filter_wait_time_recovery_disabled_candidates_and_unknown_switch(tmp_path, monkeypatch):
+    from packages.automation import quota_provider
+    c = controller(tmp_path)
+    ledger = rotation.Ledger(tmp_path / 'synthetic-ledger.json', True)
+    ledger.data['batches'] = [{'status': 'observed_only'}]
+    c.bridge.invoke('panel_config', {'app': 'codex', 'id': 'p-c', 'nonManualDisabled': True,
+                                    'expectedRevision': 0})
+    snapshot = fallback_snapshot(seconds=3900)
+    # Gate and ordering settings remain inputs to the existing sampling path;
+    # no disabled account may enter the quota sample.
+    c.bridge.invoke('panel_order', {'app': 'codex', 'expectedRevision': 1,
+                                   'ids': ['p-c', 'p-b', 'p-a']})
+    snapshots = []
+    def sample(bridge, disabled, now, deadline):
+        assert disabled == {'p-c'}
+        snapshots.append(now())
+        return {}, {**snapshot, 'observedAt': now()}
+    monkeypatch.setattr(quota_provider, 'sample', sample)
+    filters = rotation.validate_fallback({'resetEnabled': True, 'resetHours': 1})
+    assert rotation.inspect_quota(ledger, c.bridge, lambda: 100, filters)['reason'] == 'fallback_filtered'
+    assert rotation.inspect_quota(ledger, c.bridge, lambda: 399, filters)['decision'] == 'wait'
+    assert rotation.inspect_quota(ledger, c.bridge, lambda: 400, filters)['provider'] == 'b'
+    assert snapshots == [100, 400]
+    # An unconfirmed original switch still requires a current-account quota
+    # review, even if a newly qualified fallback becomes selectable.
+    ledger.data['batches'][0].update(status='quota_recheck', quotaReviewRequired=True,
+                                   switch={'status': 'unknown', 'to': 'b'})
+    rotation.inspect_quota(ledger, c.bridge, lambda: 401, filters)
+    rotation.reconcile(c.api, c.bridge, ledger, now=lambda: 401)
+    assert ledger.data['batches'][0]['status'] == 'quota_recheck'
+    assert ledger.data['batches'][0]['switch'] == {'status': 'unknown', 'to': 'b'}
+
+
+def test_filters_preserve_eligible_priority_sorting():
+    snapshot = fallback_snapshot()
+    for pid, remaining in [('c', 39), ('d', 40)]:
+        row = copy.deepcopy(snapshot['accounts'][1])
+        row['id'] = pid
+        row['week']['usedPercent'] = 100 - remaining
+        snapshot['accounts'].append(row)
+    filters = rotation.validate_fallback({'remainingEnabled': True, 'remainingPercent': 40})
+    assert rotation.choose(snapshot, 100, {'c': 100, 'd': 5}, filters)['provider'] == 'd'
+    assert rotation.choose(snapshot, 100, {'b': 5, 'd': 5}, filters)['provider'] == 'b'
+
+
 class Events:
     def __init__(self):
         self.tail = 10

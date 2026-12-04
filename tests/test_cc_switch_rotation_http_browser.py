@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 from types import SimpleNamespace
 
 import httpx
@@ -27,7 +28,7 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
     import uvicorn
     from packages.jobs.window import command_window_options
 
-    evidence = REPO_ROOT / 'evidence/cc-switch-auto-rotation-20261203'
+    evidence = Path(os.environ.get('CC_SWITCH_TEST_EVIDENCE', str(tmp_path / 'browser-evidence')))
     evidence.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(server, 'DATA_DIR', tmp_path / 'data')
     monkeypatch.setattr(server, 'WORKDIRS_DIR', tmp_path / 'workdirs')
@@ -111,7 +112,7 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
                 await asyncio.sleep(.01)
             assert http.started
             base = f'http://127.0.0.1:{port}'
-            async with httpx.AsyncClient(base_url=base) as client:
+            async with httpx.AsyncClient(base_url=base, trust_env=False) as client:
                 action = '/api/plugins/cc-switch-bridge/panels/accounts/actions/rotation_config'
                 assert (await client.post(action, json={'arguments': {}})).status_code == 401
                 login = await client.post('/api/automation/login', headers={'Origin': base}, json={'key': 'owned-test-password-cc-rotation'})
@@ -124,17 +125,29 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
                 assert first['revision'] == 1
                 stopped = await client.post(action, json={'arguments': {'enabled': False, 'expectedRevision': 1}, 'requestId': 'rotation-http-000002'})
                 assert stopped.json()['structuredContent']['enabled'] is False
+                fallback_action = action.replace('rotation_config', 'fallback_config')
+                payload = {'arguments': {'filters': {'remainingEnabled': True, 'remainingPercent': 40},
+                    'expectedRevision': 2}, 'requestId': 'fallback-http-000001'}
+                saved, duplicate = await asyncio.gather(client.post(fallback_action, json=payload),
+                                                       client.post(fallback_action, json=payload))
+                assert saved.json() == duplicate.json()
+                persisted = saved.json()['structuredContent']
+                assert persisted['revision'] == 3 and persisted['enabled'] is False
+                assert persisted['generation'] == first['generation'] and persisted['ownerActive'] is False
+                assert persisted['fallbackFilters']['remainingPercent'] == 40
+                stale = await client.post(fallback_action, json={**payload, 'requestId': 'fallback-http-000002'})
+                assert stale.json()['isError'] is True
+                assert runtime_box[0].controller.read()['revision'] == 3
                 # Browser fixture starts from a separate first-use plugin ledger.
                 plugin = runtime_box[0]
                 plugin.controller.path.unlink()
                 env = {**os.environ, 'PAN_TEST_BASE': base, 'PAN_TEST_EVIDENCE': str(evidence),
                        'PAN_TEST_PASSWORD': 'owned-test-password-cc-rotation'}
-                process = await asyncio.create_subprocess_exec('D:/software/nodeJs/node.exe',
-                    str(REPO_ROOT / 'packages/web/e2e/cc-switch-auto-rotation.e2e.mjs'), env=env,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **command_window_options())
-                output, _ = await asyncio.wait_for(process.communicate(), 90)
-                (evidence / 'http-browser.log').write_bytes(output)
-                assert process.returncode == 0, output.decode('utf-8', errors='replace')[-4000:]
+                process = await asyncio.to_thread(subprocess.run, ['D:/software/nodeJs/node.exe',
+                    str(REPO_ROOT / 'packages/web/e2e/cc-switch-auto-rotation.e2e.mjs')], env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150, **command_window_options())
+                (evidence / 'http-browser.log').write_bytes(process.stdout)
+                assert process.returncode == 0, process.stdout.decode('utf-8', errors='replace')[-4000:]
                 # The browser enabled explicit plugin recovery grants. Establish
                 # a blocked cycle and recover one window, then both, through the
                 # real quota sampler and production source outbox entry point.
@@ -181,4 +194,10 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
         finally:
             http.should_exit = True
             await asyncio.wait_for(serving, 15)
-    asyncio.run(run())
+    # Windows Proactor can leave a reset Chromium socket attached to the HTTP
+    # server after _call_connection_lost raises WinError 10054. A selector owns
+    # the fixture's sockets cleanly; the subprocess is awaited in a thread so
+    # this test does not depend on selector subprocess support.
+    factory = asyncio.SelectorEventLoop if os.name == 'nt' else asyncio.new_event_loop
+    with asyncio.Runner(loop_factory=factory) as runner:
+        runner.run(run())

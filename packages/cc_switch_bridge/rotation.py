@@ -11,6 +11,7 @@ controls consumption timing, not queue admission. Unknown writes are not replaye
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -224,7 +225,36 @@ def correlate(issue, detail):
     return "matched"
 
 
-def choose(snapshot, now, priorities=None):
+def fallback_defaults():
+    return dict(remainingEnabled=False, remainingPercent=0, resetEnabled=False,
+                resetDays=0, resetHours=0, dailyEnabled=False, dailyPercent=0)
+
+
+def validate_fallback(value):
+    defaults = fallback_defaults()
+    if not isinstance(value, dict) or set(value) - defaults.keys():
+        raise ValueError('未知备选账号筛选设置')
+    result = {**defaults, **value}
+    for key in ('remainingEnabled', 'resetEnabled', 'dailyEnabled'):
+        if type(result[key]) is not bool:
+            raise ValueError('筛选开关必须为布尔值')
+    for key in ('remainingPercent', 'resetDays', 'resetHours', 'dailyPercent'):
+        if type(result[key]) not in (int, float) or not math.isfinite(result[key]):
+            raise ValueError('筛选阈值必须为有限数值')
+    for enabled, keys in (('remainingEnabled', ('remainingPercent',)),
+                          ('resetEnabled', ('resetDays', 'resetHours')),
+                          ('dailyEnabled', ('dailyPercent',))):
+        if result[enabled]:
+            for key in keys:
+                number = result[key]
+                if number < 0 or (key.endswith('Percent') and number > 100):
+                    raise ValueError('百分比须为 0–100，时间须非负')
+                if key in ('resetDays', 'resetHours') and (number != int(number) or key == 'resetHours' and number > 23):
+                    raise ValueError('天和小时须为整数，小时须为 0–23')
+    return result
+
+
+def choose(snapshot, now, priorities=None, fallback_filters=None):
     """Return current/alternative/wait/unknown using fresh, complete windows."""
     if not isinstance(snapshot, dict) or snapshot.get("status") != "known":
         return {"decision": "unknown"}
@@ -254,6 +284,18 @@ def choose(snapshot, now, priorities=None):
     if any(r["id"] == current for r in usable):
         return {"decision": "current", "provider": current}
     if usable:
+        filters = fallback_filters or fallback_defaults()
+        def qualifies(row):
+            remaining = 100 - row['week']['usedPercent']
+            seconds = row['week']['resetsAt'] - now
+            return (not filters['remainingEnabled'] or remaining >= filters['remainingPercent']) and (
+                not filters['resetEnabled'] or seconds <= (filters['resetDays'] * 24 + filters['resetHours']) * 3600) and (
+                not filters['dailyEnabled'] or remaining >= filters['dailyPercent'] * math.floor(seconds / 86400))
+        usable = [r for r in usable if qualifies(r)]
+        if not usable:
+            # These accounts have no exhausted window. Do not enter the reset
+            # min/max below; retain pending and recheck without a hot loop.
+            return {'decision': 'wait', 'reason': 'fallback_filtered', 'until': now + 300}
         usable.sort(key=lambda r: (r["week"]["resetsAt"], r["week"]["usedPercent"], r["fiveHour"]["usedPercent"], r["id"]))
         # Stable sorting preserves the established order for ties/unset values.
         usable.sort(key=lambda r: (priorities or {}).get(r['id'], 0), reverse=True)
@@ -456,7 +498,7 @@ def observe(api, ledger):
         ledger.save()
 
 
-def inspect_quota(ledger, bridge, now=time.time):
+def inspect_quota(ledger, bridge, now=time.time, fallback_filters=None):
     """Sample through the existing read-only bridge; never issue a switch."""
     from packages.automation.quota_provider import sample
 
@@ -469,19 +511,27 @@ def inspect_quota(ledger, bridge, now=time.time):
             batch['quotaReviewRequired'] = True
     if not actionable:
         return {"decision": "none"}
-    waiting = [b for b in actionable if b["status"] == "waiting_reset"]
+    filters = fallback_filters or fallback_defaults()
+    def still_waiting(batch):
+        if batch['status'] != 'waiting_reset':
+            return False
+        decision = batch['quotaDecision']
+        return (now() < decision['until']
+                and (decision.get('reason') != 'fallback_filtered' or batch.get('fallbackFilters') == filters))
+    waiting = [b for b in actionable if still_waiting(b)]
     if len(waiting) == len(actionable) and all(now() < b["quotaDecision"]["until"] for b in waiting):
         return {"decision": "wait", "until": min(b["quotaDecision"]["until"] for b in waiting)}
     gates = bridge.settings.gates("codex")
     disabled = {pid for pid, value in gates.items() if value}
     _, snapshot = sample(bridge, disabled, now, time.monotonic() + 30)
     priorities = bridge.settings.priorities('codex') if hasattr(bridge.settings, 'priorities') else {}
-    decision = choose(snapshot, now(), priorities)
+    decision = choose(snapshot, now(), priorities, filters)
     for batch in ledger.data["batches"]:
         if batch["status"] in {"observed_only", "waiting_reset", "quota_recheck"}:
-            if batch["status"] == "waiting_reset" and now() < batch["quotaDecision"]["until"]:
+            if still_waiting(batch):
                 continue
             batch["quotaDecision"] = decision
+            batch['fallbackFilters'] = copy.deepcopy(filters)
             batch["quotaCheckedAt"] = now()
             if decision['decision'] == 'wait':
                 batch['status'] = 'waiting_reset'

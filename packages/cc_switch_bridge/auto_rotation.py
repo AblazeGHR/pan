@@ -58,7 +58,8 @@ class Controller:
 
     def read(self):
         if not self.path.exists():
-            return {'version': 1, 'revision': 0, 'enabled': False, 'generation': None}
+            return {'version': 1, 'revision': 0, 'enabled': False, 'generation': None,
+                    'fallbackFilters': rotation.fallback_defaults()}
         value = json.loads(self.path.read_text(encoding='utf-8'))
         generation = value.get('generation')
         if (value.get('version') != 1 or type(value.get('revision')) is not int
@@ -66,6 +67,7 @@ class Controller:
                 or generation is not None and (not isinstance(generation, str)
                     or len(generation) != 32 or any(c not in '0123456789abcdef' for c in generation))):
             raise BridgeError('rotation_state_invalid', '自动轮换状态无法读取，请保留原文件核对')
+        value['fallbackFilters'] = rotation.validate_fallback(value.get('fallbackFilters', {}))
         return value
 
     def ledger_path(self, state):
@@ -171,6 +173,25 @@ class Controller:
         ledger.data = state
         ledger.save()
 
+    def configure_fallback(self, arguments):
+        if set(arguments) != {'filters', 'expectedRevision'} or type(arguments.get('expectedRevision')) is not int:
+            raise ValueError('需要筛选设置和设置版本')
+        filters = rotation.validate_fallback(arguments['filters'])
+        with self.mutex:
+            previous_owner = self.owner
+            self._claim()
+            try:
+                state = self.read()
+                if arguments['expectedRevision'] != state['revision']:
+                    raise BridgeError('settings_conflict', '设置已变化，请刷新后核对')
+                state['fallbackFilters'] = filters
+                state['revision'] += 1
+                self._write(state)
+            finally:
+                if previous_owner is None:
+                    self._release()
+            return self.status()
+
     def scan(self):
         with self.mutex:
             state = self.read()
@@ -183,7 +204,7 @@ class Controller:
                 ledger = rotation.Ledger(self.ledger_path(state), True)
                 rotation.observe(self.api, ledger)
                 if ledger.data['batches']:
-                    rotation.inspect_quota(ledger, self.bridge)
+                    rotation.inspect_quota(ledger, self.bridge, fallback_filters=state['fallbackFilters'])
                     rotation.reconcile(self.api, self.bridge, ledger)
             self.error = None
 

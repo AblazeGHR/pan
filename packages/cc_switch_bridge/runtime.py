@@ -171,10 +171,16 @@ class PluginRuntime:
         await io(self.save_routes, arguments)
         return await self.status({})
 
+    async def configure_fallback(self, arguments):
+        from packages.plugins.lifecycle import io
+        await io(self.controller.configure_fallback, arguments)
+        return await self.status({})
+
     async def start(self):
         from packages.core import source_notifications
         source_notifications.register_source(SOURCE, lambda: {k: v for k, v in self.routes().items() if k != 'revision'}, 'CC Switch quota recovered')
         for action, callback in (('rotation_status', self.status), ('rotation_config', self.configure),
+                                 ('fallback_config', self.configure_fallback),
                                  ('recovery_config', self.configure_routes)):
             self.host.local_executors[('cc-switch-bridge', 'accounts', 'cc-switch-bridge.' + action)] = callback
         await self.controller.start()

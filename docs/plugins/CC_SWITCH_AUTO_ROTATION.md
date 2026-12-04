@@ -8,6 +8,24 @@ source registration and its existing delivery outbox.
 
 ## Starting and stopping
 
+The built-in panel also offers three independent fallback-account filters. New
+and older configurations default to all three off. Enabled rules combine with
+AND: remaining weekly percent (`100 - usedPercent`) must meet its minimum;
+actual time until weekly reset must be at most D days and H hours (24 hours per
+day, without rounding); remaining weekly percent must be at least N times
+`floor(seconds until weekly reset / 86400)`. Less than one day counts as zero.
+Percent thresholds accept 0–100; days and hours are nonnegative integers, with
+hours 0–23. Disabled thresholds do not affect eligibility.
+
+Filters apply only to already usable alternatives, before the existing ordering.
+A usable current account stays selected. Disabled accounts and incomplete or
+stale quota samples retain their existing safeguards. Saving uses the panel's
+normal revision-protected action and persists without enabling rotation,
+switching accounts, or replacing the generation. If usable alternatives are all
+filtered out, pending stays retained, distinguished from quota exhaustion, and
+is re-evaluated after five minutes. Changed filters allow re-evaluation on the
+next normal scan. Unknown in-flight switches are never duplicated.
+
 Every off-to-on transition requires an explicit choice:
 
 - **Resume** retains the last generation's cursor, pending, seen, unresolved

@@ -73,11 +73,60 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${base}/react/plugins/cc-switch-bridge/accounts?page=auto-rotation`);
   await expect(page.getByRole('heading', { name: 'Auto Rotation', exact: true })).toBeVisible();
+  assert.ok(await page.getByText('Codex 额度耗尽时，为进行中的任务选择可用账号。', { exact: true })
+    .evaluate(node => node.getBoundingClientRect().height < 80), 'intro stays readable instead of a vertical column');
   await expect(page.getByText('首次暂无账本', { exact: false })).toBeVisible();
   await expect(page.getByRole('button', { name: '启用自动轮换', exact: true })).toBeDisabled();
+  const filterForm = page.getByRole('group', { name: '备选账号高级筛选' });
+  const filterChecks = filterForm.getByRole('checkbox');
+  await expect(filterChecks).toHaveCount(3);
+  for (const checkbox of await filterChecks.all()) await expect(checkbox).not.toBeChecked();
+  await expect(page.getByRole('spinbutton', { name: '剩余周额度百分比', exact: true })).toBeDisabled();
   await page.getByRole('radio', { name: /从新事件开始/ }).check();
   await page.getByRole('button', { name: '启用自动轮换', exact: true }).click();
   await expect(page.getByRole('button', { name: '停用自动轮换', exact: true })).toBeEnabled();
+  const stateUrl = `${base}/api/plugins/cc-switch-bridge/panels/accounts/actions/rotation_status`;
+  const getState = async () => (await (await context.request.post(stateUrl, {
+    headers: { Origin: base }, data: { arguments: {} },
+  })).json()).structuredContent;
+  const beforeFilters = await getState();
+  for (const name of ['剩余周额度下限', '距周额度重置上限', '按剩余整天数筛选']) {
+    await filterForm.getByRole('checkbox', { name, exact: true }).check();
+    // Each toggle leaves the other independent switches untouched.
+    await expect(filterForm.getByRole('checkbox', { name, exact: true })).toBeChecked();
+  }
+  await page.getByRole('spinbutton', { name: '剩余周额度百分比', exact: true }).fill('40');
+  await page.getByRole('spinbutton', { name: '重置上限天数', exact: true }).fill('2');
+  await page.getByRole('spinbutton', { name: '重置上限小时', exact: true }).fill('18');
+  await page.getByRole('spinbutton', { name: '每整天所需周额度百分比', exact: true }).fill('20');
+  await page.getByRole('button', { name: '保存备选筛选', exact: true }).click();
+  await expect(page.getByText('备选筛选已保存。', { exact: true })).toBeVisible();
+  const savedFilters = await getState();
+  assert.equal(savedFilters.enabled, true);
+  assert.equal(savedFilters.generation, beforeFilters.generation);
+  assert.equal(savedFilters.revision, beforeFilters.revision + 1);
+  assert.deepEqual(savedFilters.ledger, beforeFilters.ledger);
+  await page.reload();
+  await expect(filterChecks).toHaveCount(3);
+  for (const checkbox of await filterChecks.all()) await expect(checkbox).toBeChecked();
+  await expect(page.getByRole('spinbutton', { name: '剩余周额度百分比', exact: true })).toHaveValue('40');
+  await expect(page.getByRole('spinbutton', { name: '重置上限天数', exact: true })).toHaveValue('2');
+  await expect(page.getByRole('spinbutton', { name: '重置上限小时', exact: true })).toHaveValue('18');
+  await expect(page.getByRole('spinbutton', { name: '每整天所需周额度百分比', exact: true })).toHaveValue('20');
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 950 });
+    await expect(filterForm).toBeVisible();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.screenshot({ path: path.join(evidence, `fallback-${width}.png`), fullPage: true });
+  }
+  for (const checkbox of await filterChecks.all()) await checkbox.uncheck();
+  await page.getByRole('button', { name: '保存备选筛选', exact: true }).click();
+  await expect(page.getByText('备选筛选已保存。', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(filterChecks).toHaveCount(3);
+  for (const checkbox of await filterChecks.all()) await expect(checkbox).not.toBeChecked();
+  assert.equal((await getState()).generation, beforeFilters.generation);
+  outcomes.push('independent fallback filters saved and reloaded enabled/disabled without rotation or generation reset; desktop/390/320 layout');
   await page.getByRole('button', { name: '停用自动轮换', exact: true }).click();
   await expect(page.getByRole('button', { name: '启用自动轮换', exact: true })).toBeDisabled();
   await page.getByRole('radio', { name: /接续上次关闭后的账本游标/ }).check();
