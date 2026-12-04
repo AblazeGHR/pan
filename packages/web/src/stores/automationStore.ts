@@ -9,9 +9,9 @@ export class AutomationError extends Error {
 
 // This module deliberately has no persistence middleware. Neither credentials
 // nor keys enter the general API cache, URL, storage or diagnostic logging.
-export const useAutomationAuth = create<{ token: string | null; authenticated: boolean; sessionDays: number; expiresAt: number; loginGeneration: number; clear: () => void }>((set) => ({
-  token: null, authenticated: false, sessionDays: 0, expiresAt: 0, loginGeneration: 0,
-  clear: () => set({ token: null, authenticated: false, expiresAt: 0 }),
+export const useAutomationAuth = create<{ token: string | null; authenticated: boolean; cacheContext: string | null; sessionDays: number; expiresAt: number; loginGeneration: number; clear: () => void }>((set) => ({
+  token: null, authenticated: false, cacheContext: null, sessionDays: 0, expiresAt: 0, loginGeneration: 0,
+  clear: () => set({ token: null, authenticated: false, cacheContext: null, expiresAt: 0 }),
 }));
 
 export async function restoreAutomationSession() {
@@ -21,10 +21,11 @@ export async function restoreAutomationSession() {
     if (response.status === 401 && useAutomationAuth.getState() === before) before.clear();
     return;
   }
-  const state = await response.json() as { authenticated: boolean; expiresAt: number | null; sessionDays: number };
+  const state = await response.json() as { authenticated: boolean; cacheContext?: string | null; expiresAt: number | null; sessionDays: number };
   if (useAutomationAuth.getState() === before) useAutomationAuth.setState({
     authenticated: state.authenticated, expiresAt: (state.expiresAt ?? 0) * 1000,
     sessionDays: state.sessionDays, token: null,
+    cacheContext: state.authenticated ? state.cacheContext ?? null : null,
   });
 }
 export async function automationRequest<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
@@ -48,9 +49,9 @@ export async function automationLogin(key: string) {
   // Login must not attach a previous Bearer or expose a server-echoed key.
   const response = await fetch('/api/automation/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) });
   if (!response.ok) throw new Error(response.status === 429 ? '登录尝试过多，请稍后重试。' : '登录失败，请检查管理员密码。管理员尚未设置时，请先在 Pan 所在电脑完成初始化。');
-  const { expiresIn } = await response.json() as { expiresIn: number };
+  const { expiresIn, cacheContext } = await response.json() as { expiresIn: number; cacheContext?: string | null };
   useAutomationAuth.setState((state) => ({ token: null, authenticated: true,
-    expiresAt: Date.now() + expiresIn * 1000, loginGeneration: state.loginGeneration + 1 }));
+    cacheContext: cacheContext ?? null, expiresAt: Date.now() + expiresIn * 1000, loginGeneration: state.loginGeneration + 1 }));
 }
 export async function automationLogout() {
   try { await automationRequest('automation/logout', 'POST'); }

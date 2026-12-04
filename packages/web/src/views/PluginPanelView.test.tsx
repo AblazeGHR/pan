@@ -5,7 +5,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import PluginPanelView, { AccountSwitcher, formatClockDuration } from './PluginPanelView';
 import { invokePluginPanel } from '@/services/api';
-import { resetPluginPanelRuntime, startListRequest } from './pluginPanelRuntime';
+import { bumpSnapshotVersion, capturePanelScope, resetPluginPanelRuntime, startListRequest, writeCachedSnapshot } from './pluginPanelRuntime';
+import { useAutomationAuth } from '@/stores/automationStore';
 import { ViewEntryRail } from '@/components/layout/ViewEntryRail';
 import { ViewEntryGroups } from '@/components/layout/ViewEntryGroups';
 import { usePluginPanelStore } from '@/stores/pluginPanelStore';
@@ -67,6 +68,7 @@ let states: Record<'codex' | 'claude' | 'gemini', AccountSnapshot>;
  *  current snapshot, a quota read simulates a real query (fresh queriedAt and
  *  updated cache), writes mutate current state. Tests override single calls. */
 beforeEach(() => {
+  useAutomationAuth.setState({ authenticated: true, cacheContext: 'synthetic-auth-context', loginGeneration: 0 });
   resetPluginPanelRuntime();
   const now = Date.now();
   states = { codex: freshCodex(now),
@@ -126,7 +128,7 @@ const quotaIds = () => callsOf('quota').map((call) => String(call[3].id)).sort()
 
 describe('plugin account panel', () => {
   it('reuses a preloaded list that completed before the panel mounted in StrictMode', async () => {
-    const scope = { pluginId: panel.pluginId, panelId: panel.id };
+    const scope = capturePanelScope(panel.pluginId, panel.id);
     let ticket: ReturnType<typeof startListRequest> | null = startListRequest(scope, 'codex', () =>
       invokePluginPanel<AccountSnapshot>(scope.pluginId, scope.panelId, 'list', { app: 'codex' }));
     await ticket.promise;
@@ -618,7 +620,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     expect(screen.getByText('34%')).toBeTruthy();
   });
 
-  it('does not let a late list response roll back a newer provider switch', async () => {
+  it('blocks a provider switch while a manual list refresh is unconfirmed', async () => {
     states.codex = snapshot('codex', ['p-a', 'p-b'], { 'p-a': quotaAt(NOW - 60_000), 'p-b': quotaAt(NOW - 60_000) });
     render(<AccountSwitcher panel={panel} />);
     await flushAll();
@@ -628,8 +630,14 @@ describe('automatic quota refresh on a controlled clock', () => {
     fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
     fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     await flushAll();
-    expect(screen.getByText('当前：Secondary')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^启用配置/ }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('当前：Main')).toBeTruthy();
+    expect(callsOf('switch')).toHaveLength(0);
     releaseList(stale);
+    await flushAll();
+    expect(screen.getByText('当前：Main')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^启用配置/ }).hasAttribute('disabled')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     await flushAll();
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
     expect(callsOf('switch')).toHaveLength(1);
@@ -776,7 +784,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
     seed.unmount();
 
-    // Two more mounts share the same pending list; the second one switches.
+    // Two more mounts share the pending list and must not admit new writes.
     const middle = render(<AccountSwitcher panel={panel} />);
     await flushAll();
     middle.unmount();
@@ -784,7 +792,15 @@ describe('automatic quota refresh on a controlled clock', () => {
     await flushAll();
     fireEvent.click(screen.getByRole('button', { name: /^启用配置/ }));
     await flushAll();
-    expect(screen.getByText('当前：Secondary')).toBeTruthy();
+    expect(callsOf('switch')).toHaveLength(0);
+    // A previously admitted operation can still finish while these mounts
+    // await their list. Apply that authoritative response through the same
+    // shared version/cache path used by real switch results (covered above).
+    states.codex = { ...states.codex, currentProviderId: 'p-b', providers:
+      states.codex.providers.map(provider => ({ ...provider, isCurrent: provider.id === 'p-b' })) };
+    const scope = capturePanelScope(panel.pluginId, panel.id);
+    bumpSnapshotVersion(scope, 'codex');
+    writeCachedSnapshot(scope, states.codex);
     switching.unmount();
 
     // Re-entry must not adopt the pre-switch list; a fresh list is requested.
@@ -793,7 +809,7 @@ describe('automatic quota refresh on a controlled clock', () => {
     releaseList(stale);
     await flushAll();
     expect(screen.getByText('当前：Secondary')).toBeTruthy();
-    expect(callsOf('switch')).toHaveLength(1);
+    expect(callsOf('switch')).toHaveLength(0);
     latest.unmount();
     render(<AccountSwitcher panel={panel} />);
     await flushAll();

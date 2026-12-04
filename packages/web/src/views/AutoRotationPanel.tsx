@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRightLeft, Bell, RefreshCw, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { invokePluginPanel } from '@/services/api';
 import type { PluginPanel } from '@/types/pluginPanels';
 import type { SourceNotificationSettings } from '@/stores/appSettingsStore';
 import { NotificationRouteEditor } from '@/components/layout/SourceNotificationPanel';
+import { capturePanelScope, isPanelScopeCurrent, readPanelDisplay, startPanelRead, writePanelDisplay } from './pluginPanelRuntime';
 
 const button = 'inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-border-default px-4 py-2 text-sm font-medium transition-colors hover:bg-bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-40';
 const primaryButton = `${button} border-accent bg-accent text-bg-primary hover:bg-accent/90`;
@@ -21,6 +22,18 @@ interface RotationStatus {
   ledger: null | { cursor: number | null; pendingCount: number; batchCount: number; unresolvedBatches: unknown[] };
   recovery: SourceNotificationSettings & { revision: number };
   fallbackFilters?: FallbackFilters;
+}
+
+type RotationDisplay = Pick<RotationStatus, 'enabled' | 'fallbackFilters'> & {
+  hasLedger: boolean; pendingCount: number; unresolvedCount: number;
+  recovery: Pick<SourceNotificationSettings, 'enabled' | 'system' | 'browser' | 'qqReport'>;
+};
+function projectRotationDisplay(value: RotationStatus): RotationDisplay {
+  return { enabled: value.enabled, fallbackFilters: value.fallbackFilters,
+    hasLedger: !!value.ledger, pendingCount: value.ledger?.pendingCount ?? 0,
+    unresolvedCount: value.ledger?.unresolvedBatches.length ?? 0,
+    recovery: { enabled: value.recovery.enabled, system: value.recovery.system,
+      browser: value.recovery.browser, qqReport: value.recovery.qqReport } };
 }
 
 function FallbackEditor({ status, disabled, save }: { status: RotationStatus; disabled: boolean;
@@ -81,7 +94,19 @@ function FallbackEditor({ status, disabled, save }: { status: RotationStatus; di
 }
 
 export function AutoRotationPanel({ panel }: { panel: PluginPanel }) {
-  const [status, setStatus] = useState<RotationStatus | null>(null);
+  const scope = useMemo(() => capturePanelScope(panel.pluginId, panel.id), [panel.pluginId, panel.id]);
+  const [status, setStatus] = useState<RotationStatus | null>(() => {
+    const cached = readPanelDisplay<RotationDisplay>(scope, 'auto-rotation');
+    if (!cached || typeof cached.enabled !== 'boolean' || !Number.isSafeInteger(cached.unresolvedCount)
+        || cached.unresolvedCount < 0 || cached.unresolvedCount > 4096 || !cached.recovery) return null;
+    return { ...cached, revision: 0, generation: null, ownerActive: false, lastError: null, recoveryError: null,
+      ledgerState: cached.hasLedger ? 'retained' : 'absent',
+      ledger: cached.hasLedger ? { cursor: null, pendingCount: cached.pendingCount, batchCount: 0,
+        unresolvedBatches: Array(cached.unresolvedCount).fill(null) } : null,
+      recovery: { ...cached.recovery, revision: 0, qqTargets: [] } };
+  });
+  const [confirmed, setConfirmed] = useState(false);
+  const confirmedRef = useRef(false);
   const [mode, setMode] = useState<'' | 'resume' | 'new'>('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -90,10 +115,13 @@ export function AutoRotationPanel({ panel }: { panel: PluginPanel }) {
   const mounted = useRef(true);
   const load = async () => {
     if (admitted.current) return;
-    admitted.current = true; setBusy(true);
+    admitted.current = true; setBusy(true); confirmedRef.current = false; setConfirmed(false);
     try {
-      const value = await invokePluginPanel<RotationStatus>(panel.pluginId, panel.id, 'rotation_status', {});
-      if (mounted.current) { setStatus(value); setError(''); setUncertain(false); }
+      const value = await startPanelRead(scope, 'auto-rotation', () => invokePluginPanel<RotationStatus>(panel.pluginId, panel.id, 'rotation_status', {}));
+      if (mounted.current && isPanelScopeCurrent(scope)) {
+        writePanelDisplay(scope, 'auto-rotation', projectRotationDisplay(value));
+        setStatus(value); setError(''); setUncertain(false); confirmedRef.current = true; setConfirmed(true);
+      }
     } catch (reason) {
       if (mounted.current) setError(reason instanceof Error ? reason.message : '无法读取轮换状态');
     } finally { admitted.current = false; if (mounted.current) setBusy(false); }
@@ -104,11 +132,14 @@ export function AutoRotationPanel({ panel }: { panel: PluginPanel }) {
   }, [panel.pluginId, panel.id]); // Stable panel identity owns all requests.
 
   const write = async (action: string, args: Record<string, unknown>) => {
-    if (admitted.current || uncertain) throw new Error('请先刷新并核对状态');
+    if (admitted.current || uncertain || !confirmedRef.current || !isPanelScopeCurrent(scope)) throw new Error('请先刷新并核对状态');
     admitted.current = true; setBusy(true);
     try {
       const value = await invokePluginPanel<RotationStatus>(panel.pluginId, panel.id, action, args, crypto.randomUUID());
-      if (mounted.current) { setStatus(value); setError(''); setMode(''); }
+      if (mounted.current && isPanelScopeCurrent(scope)) {
+        writePanelDisplay(scope, 'auto-rotation', projectRotationDisplay(value));
+        setStatus(value); setError(''); setMode('');
+      }
     } catch (reason) {
       if (mounted.current) {
         setUncertain(true);
@@ -130,6 +161,7 @@ export function AutoRotationPanel({ panel }: { panel: PluginPanel }) {
       {error && <p role="alert" className="break-words text-sm text-danger">{error}</p>}
       {uncertain && <p role="status" className="text-sm text-amber-500">操作结果未确认，已停止提交。请刷新并核对持久状态；不会自动重发。</p>}
       {!status && <p role="status">{busy ? '正在读取…' : '尚无轮换状态'}</p>}
+      {status && !confirmed && <p role="status" className="rounded-lg border border-border-default bg-bg-secondary p-3 text-sm text-text-secondary">正在显示上次成功数据；实时确认前暂停轮换与设置变更。{busy ? '正在后台更新…' : '请刷新重试。'}</p>}
       {status && <>
         {(status.lastError || status.recoveryError) && <p role="alert" className="rounded-lg border border-danger/25 bg-danger/5 p-3 text-sm break-words text-danger">执行已保留原状态：{status.lastError || status.recoveryError}</p>}
         <div className="flex flex-wrap items-center justify-between gap-x-8 gap-y-4 rounded-2xl border border-border-default bg-bg-secondary px-5 py-4 sm:px-6">
@@ -147,7 +179,7 @@ export function AutoRotationPanel({ panel }: { panel: PluginPanel }) {
           <h2 className="flex items-center gap-2 text-base font-semibold"><ArrowRightLeft size={18} aria-hidden="true" className="text-accent" />轮换控制</h2>
           <p className="mt-2 text-sm leading-6 text-text-secondary">仅在任务收到 Codex 额度错误、需要接续时执行。</p>
           {!status.ledger && <p role="status" className="mt-4 rounded-lg bg-bg-primary p-3 text-xs leading-5 text-text-secondary">首次暂无账本；请从新事件开始。恢复旧游标当前不可用。</p>}
-          <fieldset disabled={busy || uncertain} className="mt-5 space-y-5">
+          <fieldset disabled={busy || uncertain || !confirmed} className="mt-5 space-y-5">
             {!status.enabled && <fieldset className="space-y-3">
               <legend className="mb-3 text-xs font-medium text-text-secondary">本次开启方式（必须明确选择）</legend>
               <label className={`flex items-start gap-3 rounded-xl border p-4 text-sm ${mode === 'resume' ? 'border-accent bg-accent/5' : 'border-border-default'} ${status.ledgerState === 'absent' ? 'opacity-45' : 'cursor-pointer'}`}><input className={check} type="radio" name="rotation-mode" value="resume"
@@ -167,26 +199,26 @@ export function AutoRotationPanel({ panel }: { panel: PluginPanel }) {
             <p className="mt-2 text-xs leading-6 text-text-tertiary">没有合格备选时保留任务，等待重新评估。</p>
           </div>
         </div>
-        <FallbackEditor status={status} disabled={busy || uncertain}
+        <FallbackEditor status={status} disabled={busy || uncertain || !confirmed}
           save={filters => write('fallback_config', { filters, expectedRevision: status.revision })} />
         </div>
         <div className="rounded-2xl border border-border-default bg-bg-secondary p-5 sm:p-6">
         <h2 className="mb-2 flex items-center gap-2 text-base font-semibold"><Bell size={18} aria-hidden="true" className="text-accent" />额度恢复提醒</h2>
         <p className="mb-5 text-sm leading-6 text-text-secondary">账号耗尽后，两额度窗口均实测恢复可用时提醒一次。</p>
-        <fieldset disabled={busy || uncertain} className="[&>div]:mb-0 [&>div]:rounded-xl [&>div]:p-4 [&>div]:sm:p-5">
+        <fieldset disabled={busy || uncertain || !confirmed} className="[&>div]:mb-0 [&>div]:rounded-xl [&>div]:p-4 [&>div]:sm:p-5">
           <NotificationRouteEditor source="cc-switch-recovery" title="账号额度恢复提醒"
             saved={status.recovery} onSave={(settings) => write('recovery_config', { settings, expectedRevision: status.recovery.revision })} />
         </fieldset>
         <p className="mt-3 text-xs leading-6 text-text-tertiary">启动初见可用、时间到期、未知或陈旧样本都不算恢复。禁用账号不参与自动查询或选取。</p>
         </div>
-        <details className="border-t border-border-default pt-4 text-xs text-text-tertiary">
+        {confirmed && <details className="border-t border-border-default pt-4 text-xs text-text-tertiary">
           <summary className="w-fit cursor-pointer py-1 focus-visible:outline-2 focus-visible:outline-accent">运行诊断</summary>
           <dl className="mt-3 grid gap-3 sm:grid-cols-2">
             <div><dt>Generation</dt><dd className="mt-1 break-all font-mono">{status.generation || '暂无'}</dd></div>
             <div><dt>Owner / 设置版本</dt><dd className="mt-1">{status.ownerActive ? '已持有' : '未持有'} / {status.revision}</dd></div>
             <div><dt>账本游标 / 批次数</dt><dd className="mt-1">{status.ledger?.cursor ?? '尚未建立'} / {status.ledger?.batchCount ?? 0}</dd></div>
           </dl>
-        </details>
+        </details>}
       </>}
     </div>
   </section>;

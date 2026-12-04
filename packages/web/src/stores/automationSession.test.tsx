@@ -1,12 +1,32 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { automationRequest, restoreAutomationSession, useAutomationAuth } from './automationStore';
+import { automationLogin, automationRequest, restoreAutomationSession, useAutomationAuth } from './automationStore';
 import { JobUserAuthorization } from '@/components/automation/JobUserAuthorization';
 import { AuthorizationSettings } from '@/components/layout/AuthorizationSettings';
 import { actionRequest } from '@/services/api';
 
 const response = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
+
+it('keeps cache identity in verified auth memory and clears it on logout or failed auth', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ expiresIn: 100, cacheContext: 'context-a' })));
+  await automationLogin('synthetic-key');
+  expect(useAutomationAuth.getState().cacheContext).toBe('context-a');
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ authenticated: true, expiresAt: 2000000000,
+    sessionDays: 7, cacheContext: 'context-a' })));
+  await restoreAutomationSession();
+  expect(useAutomationAuth.getState().cacheContext).toBe('context-a');
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({}, 401)));
+  await expect(automationRequest('automation/settings')).rejects.toMatchObject({ status: 401 });
+  expect(useAutomationAuth.getState().cacheContext).toBeNull();
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ expiresIn: 100, cacheContext: 'context-b' })));
+  await automationLogin('synthetic-key');
+  expect(useAutomationAuth.getState().cacheContext).toBe('context-b');
+  expect(localStorage.length).toBe(0);
+  expect(sessionStorage.length).toBe(0);
+  useAutomationAuth.getState().clear();
+  expect(useAutomationAuth.getState().cacheContext).toBeNull();
+});
 afterEach(() => { cleanup(); useAutomationAuth.getState().clear(); vi.unstubAllGlobals(); });
 
 it('restores the shared login on startup without a Bearer and renders logout instead of a required key', async () => {

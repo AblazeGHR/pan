@@ -148,6 +148,11 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150, **command_window_options())
                 (evidence / 'http-browser.log').write_bytes(process.stdout)
                 assert process.returncode == 0, process.stdout.decode('utf-8', errors='replace')[-4000:]
+                cache = await asyncio.to_thread(subprocess.run, ['D:/software/nodeJs/node.exe',
+                    str(REPO_ROOT / 'packages/web/e2e/cc-switch-panel-cache.e2e.mjs')], env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150, **command_window_options())
+                (evidence / 'cache-http-browser.log').write_bytes(cache.stdout)
+                assert cache.returncode == 0, cache.stdout.decode('utf-8', errors='replace')[-4000:]
                 # The browser enabled explicit plugin recovery grants. Establish
                 # a blocked cycle and recover one window, then both, through the
                 # real quota sampler and production source outbox entry point.

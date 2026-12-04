@@ -8,9 +8,10 @@ import type { AccountQuota, AccountSnapshot, PluginPanel } from '@/types/pluginP
 import {
   QUOTA_REFRESH_CONCURRENCY, bumpSnapshotVersion, captureQuotaVersions, currentQuotaVersion,
   currentSnapshotVersion, dedupeQuotaRequest, markQuotaVersion, mergeSnapshots, needsQuotaRefresh,
-  readCachedSnapshot, runLimited, startListRequest, writeCachedSnapshot,
+  capturePanelScope, isPanelScopeCurrent, readCachedSnapshot, runLimited, startListRequest, writeCachedSnapshot,
   type ListTicket, type PanelScope, type QuotaResult,
 } from './pluginPanelRuntime';
+import { useAutomationAuth } from '@/stores/automationStore';
 
 const button = 'inline-flex items-center justify-center gap-2 rounded-lg border border-border-default px-3 py-2 text-sm disabled:opacity-40 hover:bg-bg-hover';
 /** Compact icon-only row action: a 32px target with a visible keyboard focus
@@ -45,6 +46,7 @@ export function formatClockDuration(milliseconds: number): string | null {
 type InitialList = () => ListTicket | null;
 
 export default function PluginPanelView({ takeInitialList }: { takeInitialList?: InitialList }) {
+  const context = useAutomationAuth(state => state.cacheContext);
   const { pluginId, panelId } = useParams();
   const [search, setSearch] = useSearchParams();
   const { panels, error, loaded, load } = usePluginPanelStore();
@@ -56,15 +58,15 @@ export default function PluginPanelView({ takeInitialList }: { takeInitialList?:
   </div>;
   if (panel.renderer === 'web-app/v1') return <WebAppPanel panel={panel} />;
   if (panel.renderer !== 'account-switcher/v1') return <div className="p-6">此版本不支持该面板</div>;
-  if (!panel.actions.rotation_status) return <AccountSwitcher key={panel.pluginId + '/' + panel.id} panel={panel} takeInitialList={takeInitialList} />;
+  if (!panel.actions.rotation_status) return <AccountSwitcher key={context + '/' + panel.pluginId + '/' + panel.id} panel={panel} takeInitialList={takeInitialList} />;
   const rotation = search.get('page') === 'auto-rotation';
   return <div className="h-full min-h-0 flex flex-col">
     <nav aria-label="CC Switch 子页" className="flex flex-wrap gap-2 border-b border-border-default p-3 pl-14 sm:pl-3">
       <button type="button" className={button} aria-current={!rotation ? 'page' : undefined} onClick={() => setSearch({})}>账号配置</button>
       <button type="button" className={button} aria-current={rotation ? 'page' : undefined} onClick={() => setSearch({ page: 'auto-rotation' })}>Auto Rotation</button>
     </nav>
-    <div className="min-h-0 flex-1">{rotation ? <AutoRotationPanel key={panel.path} panel={panel} />
-      : <AccountSwitcher key={panel.path} panel={panel} takeInitialList={takeInitialList} />}</div>
+    <div className="min-h-0 flex-1">{rotation ? <AutoRotationPanel key={context + panel.path} panel={panel} />
+      : <AccountSwitcher key={context + panel.path} panel={panel} takeInitialList={takeInitialList} />}</div>
   </div>;
 }
 
@@ -102,7 +104,7 @@ function hasCliCode(failure: PanelFailure | null | undefined): failure is PanelF
 }
 
 export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel; takeInitialList?: InitialList }) {
-  const scope: PanelScope = useMemo(() => ({ pluginId: panel.pluginId, panelId: panel.id }),
+  const scope: PanelScope = useMemo(() => capturePanelScope(panel.pluginId, panel.id),
     [panel.pluginId, panel.id]);
   const [app, setApp] = useState('codex');
   // Reading the module cache during the first render is what makes a re-entry
@@ -114,6 +116,12 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
   }));
   const [listLoading, setListLoading] = useState<Record<string, boolean>>({});
   const [listErrors, setListErrors] = useState<Record<string, PanelFailure | null>>({});
+  const [confirmed, setConfirmed] = useState<Record<string, boolean>>({});
+  const confirmedRef = useRef<Record<string, boolean>>({});
+  const confirm = (targetApp: string, value: boolean) => {
+    confirmedRef.current[targetApp] = value;
+    setConfirmed(current => ({ ...current, [targetApp]: value }));
+  };
   /** Read/write failures are kept per app so a CLI issue on one app cannot
    *  follow the user to another; `uncertain` remains the shared write fence. */
   const [actionErrors, setActionErrors] = useState<Record<string, PanelFailure | null>>({});
@@ -268,6 +276,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
 
   const initialList = useRef<ListTicket | null>(null);
   const loadSnapshot = useCallback(async (targetApp: string, refreshQuotaAfter: boolean) => {
+    confirm(targetApp, false);
     viewTokens.current[targetApp] = (viewTokens.current[targetApp] ?? 0) + 1;
     const token = viewTokens.current[targetApp];
     setListLoading((current) => ({ ...current, [targetApp]: true }));
@@ -287,6 +296,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
       const keepQuota = (providerId: string) => currentQuotaVersion(scope, targetApp, providerId)
         > (ticket.quotaVersions[providerId] ?? 0);
       const merged = mergeInto(value, keepQuota);
+      confirm(targetApp, true);
       if (appRef.current === targetApp) setUncertain(false);
       clearCliGuidance(targetApp, 'list');
       if (refreshQuotaAfter) autoRefresh(merged);
@@ -318,7 +328,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
   const canReorder = app === 'codex' && panel.actions.order !== undefined;
   // A save disables new moves through the ref guard instead of the disabled
   // attribute, so the keyboard handle keeps focus while the request is in flight.
-  const reorderDisabled = !canReorder || query.trim() !== '';
+  const reorderDisabled = !canReorder || query.trim() !== '' || !confirmed[app] || uncertain;
 
   /** A provider added or removed elsewhere invalidates a drafted full order:
    *  drop it explicitly instead of saving a sequence with a missing row. */
@@ -368,7 +378,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
 
   const saveOrder = async () => {
     const ids = orderDraftRef.current;
-    if (!ids || orderSaving || orderSavingRef.current) return;
+    if (!ids || orderSaving || orderSavingRef.current || !confirmedRef.current[app] || !isPanelScopeCurrent(scope)) return;
     const targetApp = app;
     if (ids.join('\u0000') === sourceProviders.map((provider) => provider.id).join('\u0000')) {
       cancelOrder();
@@ -567,7 +577,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
       await loadSnapshot(app, false);
       return;
     }
-    if (admitted.current || busy) return;
+    if (admitted.current || busy || !confirmedRef.current[app] || !isPanelScopeCurrent(scope)) return;
     const targetApp = app;
     admitted.current = true; setBusy(true);
     setActionErrors((current) => ({ ...current, [targetApp]: null }));
@@ -584,6 +594,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
         : current?.currentProviderId ?? null;
       const value = await invokePluginPanel<AccountSnapshot>(
         panel.pluginId, panel.id, action, args, writing ? crypto.randomUUID() : undefined);
+      if (!isPanelScopeCurrent(scope)) return;
       // Another write finished first; its snapshot is the newer shared truth.
       if (currentSnapshotVersion(scope, targetApp) !== startVersion) return;
       bumpSnapshotVersion(scope, targetApp);
@@ -608,7 +619,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
    *  newer decision made elsewhere. */
   const saveGate = async (providerId: string, disabled: boolean) => {
     const key = `${app}:${providerId}`;
-    if (busy || gateSaving[key]) return;
+    if (busy || gateSaving[key] || !confirmedRef.current[app] || !isPanelScopeCurrent(scope)) return;
     const targetApp = app;
     const current = readCachedSnapshot(scope, targetApp) ?? snapshotsRef.current[targetApp] ?? null;
     if (!current || typeof current.revision !== 'number') {
@@ -666,6 +677,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
       {uncertain && <p role="status" className="text-sm text-amber-500">切换结果尚未确认。请先刷新列表并核对实际状态，再发起新的切换。</p>}
       {refreshingHere.length > 0 && <p role="status" className="text-sm text-text-tertiary">正在刷新 {refreshingHere.length} 个过期额度…</p>}
       {listLoading[app] === true && snapshot && <p role="status" className="text-sm text-text-tertiary">正在后台更新列表…</p>}
+      {snapshot && !confirmed[app] && <p role="status" className="text-sm text-text-secondary">正在显示上次成功数据；实时确认前暂停账号与设置变更。</p>}
       {!snapshot && !cliIssue && <p role="status" className="text-text-tertiary">{listLoading[app] === true ? '正在读取账号信息…' : '尚未读取到数据'}</p>}
       {snapshot && <>
         <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-text-secondary">
@@ -688,7 +700,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
             {(orderDirty || orderSaving) && <div role="group" aria-label="顺序调整"
               className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/40 bg-accent/5 px-2 py-1.5 text-xs">
               <span className="text-text-secondary">{orderSaving ? '正在保存顺序…' : '顺序未保存'}</span>
-              <button type="button" className={smallButton} disabled={orderSaving} onClick={() => void saveOrder()}>保存顺序</button>
+              <button type="button" className={smallButton} disabled={orderSaving || !confirmed[app]} onClick={() => void saveOrder()}>保存顺序</button>
               <button type="button" className={smallButton} disabled={orderSaving} onClick={cancelOrder}>取消</button>
             </div>}
             <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
@@ -737,7 +749,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
                     ? <span role="img" aria-label={`${provider.name}：当前配置`} title="当前配置"
                       className="inline-flex h-8 w-8 items-center justify-center text-accent"><Check size={16} aria-hidden="true" /></span>
                     : <button type="button" className={iconButton} aria-label={`启用配置：${provider.name}`}
-                      title={`启用 ${provider.name}`} disabled={busy || uncertain}
+                      title={`启用 ${provider.name}`} disabled={busy || uncertain || !confirmed[app]}
                       onClick={() => void act('switch', provider.id)}><Play size={15} aria-hidden="true" /></button>}
                   <button type="button" className={iconButton} aria-label={`刷新 ${provider.name} 额度`}
                     title={`刷新 ${provider.name} 额度`} aria-busy={refreshingQuota}
@@ -748,7 +760,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
                     aria-label={`${provider.name}：禁止非手动切换`}
                     aria-describedby="cc-switch-gate-hint"
                     title={`${provider.name}：禁止非手动切换（开启后 Agent 与自动轮换不再包含此配置）`}
-                    disabled={busy || gateSaving[gateKey] === true}
+                    disabled={busy || gateSaving[gateKey] === true || !confirmed[app]}
                     onClick={() => void saveGate(provider.id, provider.nonManualDisabled !== true)}
                     className="inline-flex h-8 w-10 shrink-0 items-center justify-center rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40">
                     <span aria-hidden="true" className={'relative inline-flex h-5 w-9 items-center rounded-full transition-colors '
@@ -779,7 +791,7 @@ export function AccountSwitcher({ panel, takeInitialList }: { panel: PluginPanel
           {snapshot.accounts.filter((account) => `${account.login} ${account.id}`.toLowerCase().includes(query.toLowerCase())).map((account) => <div key={account.id} className="flex flex-wrap items-center gap-3 border-t border-border-default pt-3">
             <span className="min-w-0 flex-1 break-all text-sm">{account.login}</span>
             {account.reauthRequired && <span className="text-sm text-amber-500">需要重新登录</span>}
-            {account.isDefault ? <span className="text-accent text-sm">默认账号</span> : <button className={button} disabled={busy || uncertain || account.reauthRequired}
+            {account.isDefault ? <span className="text-accent text-sm">默认账号</span> : <button className={button} disabled={busy || uncertain || account.reauthRequired || !confirmed[app]}
               onClick={() => void act('default_account', account.id)}>设为默认账号</button>}
           </div>)}
         </section>}

@@ -8,6 +8,18 @@ source registration and its existing delivery outbox.
 
 ## Starting and stopping
 
+Accounts and Auto Rotation retain a minimal display snapshot in the same
+browser tab's session storage. Re-entering, reloading, or refreshing shows the
+last successful display while a normal read runs in the background. A failed
+read keeps that display with an explicit stale/error notice. All account and
+settings writes stay disabled until the current view's live read succeeds;
+cached revisions are never used to authorize changes.
+
+The display partition comes from a verified login/session response, remains
+stable during renewal, and changes on a new login. Logout, 401 and a changed
+login reject the old cache and late responses. No credentials, full unresolved
+batches, diagnostic state or notification contact targets enter this cache.
+
 The built-in panel also offers three independent fallback-account filters. New
 and older configurations default to all three off. Enabled rules combine with
 AND: remaining weekly percent (`100 - usedPercent`) must meet its minimum;
