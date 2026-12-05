@@ -13,6 +13,170 @@ const browser = await chromium.launch({ headless: true });
 const errors = [];
 const outcomes = [];
 const interactions = [];
+
+// Production React in real Chromium; only the synthetic long-list transport is
+// substituted. The two-account checks below still persist through the real host.
+async function verifyAccountDragging(context) {
+  const page = await context.newPage();
+  page.on('pageerror', error => errors.push(error.message));
+  const actionBase = `${base}/api/plugins/cc-switch-bridge/panels/accounts/actions/`;
+  const result = await context.request.post(actionBase + 'list', { headers: { Origin: base }, data: { arguments: { app: 'codex' } } });
+  const seed = (await result.json()).structuredContent;
+  let state = { ...seed, providers: Array.from({ length: 28 }, (_, i) => ({ ...seed.providers[1], id: `drag-${i}`,
+    name: `Drag account ${String(i).padStart(2, '0')}`, isCurrent: false })) };
+  let writes = [], failure = null, releaseRead = null;
+  await page.route(actionBase + 'list', async route => {
+    if (releaseRead) await releaseRead;
+    await route.fulfill({ json: { structuredContent: state } });
+  });
+  await page.route(actionBase + 'order', async route => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    assert.equal(body.arguments.expectedRevision, state.revision);
+    assert.ok(body.requestId);
+    if (failure) {
+      await route.fulfill({ json: { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: { code: failure, message: failure } }) }] } });
+      return;
+    }
+    state = { ...state, revision: state.revision + 1,
+      providers: body.arguments.ids.map(id => state.providers.find(p => p.id === id)) };
+    await route.fulfill({ json: { structuredContent: state } });
+  });
+  const rows = page.getByRole('listitem');
+  const preview = page.getByTestId('account-order-preview');
+  const insertion = page.getByTestId('account-order-insertion');
+  const handle = i => rows.nth(i).getByRole('button', { name: /^调整/ });
+  const scrollport = page.locator('section').filter({ has: page.getByRole('heading', { name: 'CC Switch', exact: true }) }).first();
+  const begin = async i => {
+    await handle(i).scrollIntoViewIfNeeded();
+    const b = await handle(i).boundingBox(); assert.ok(b);
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+    await page.mouse.down();
+    return b.x + b.width / 2;
+  };
+  const moveTo = async (x, i, after = false) => {
+    const b = await rows.nth(i).boundingBox(); assert.ok(b);
+    await page.mouse.move(x, after ? b.y + b.height - 2 : b.y + 2, { steps: 5 });
+    await expect(preview).toBeVisible();
+    await expect(insertion).toBeVisible();
+  };
+  const clean = async () => {
+    await expect(preview).toHaveCount(0); await expect(insertion).toHaveCount(0);
+    assert.equal(await rows.evaluateAll(nodes => nodes.some(n => /opacity-70|ring-2/.test(n.className))), false);
+  };
+  try {
+    await page.setViewportSize({ width: 1100, height: 850 });
+    await page.goto(`${base}/react/plugins/cc-switch-bridge/accounts`);
+    await expect(rows).toHaveCount(28);
+    await expect(handle(0)).toBeEnabled();
+    let x = await begin(0);
+    const before = await rows.nth(1).boundingBox();
+    await moveTo(x, 1, true);
+    await expect(preview).toContainText('第 2 位');
+    assert.deepEqual(await rows.nth(1).boundingBox(), before, 'rows stay fixed during drag');
+    await page.screenshot({ path: path.join(evidence, 'drag-desktop-insertion.png') });
+    await page.mouse.up(); await expect.poll(() => writes.length).toBe(1); await clean();
+    await expect(rows.first().getByRole('heading')).toHaveText('Drag account 01');
+    x = await begin(1); await moveTo(x, 0);
+    await page.mouse.up(); await expect.poll(() => writes.length).toBe(2); await clean();
+    await expect(rows.first().getByRole('heading')).toHaveText('Drag account 00');
+    await page.reload(); await expect(handle(0)).toBeEnabled();
+    await expect(rows.first().getByRole('heading')).toHaveText('Drag account 00');
+
+    // A side-panel release cancels, but leaving and returning while held works.
+    x = await begin(0); await moveTo(x, 1, true);
+    await page.mouse.move(5, 200); await expect(preview).toContainText('移回列表');
+    await page.mouse.up(); await clean(); assert.equal(writes.length, 2);
+    x = await begin(0); await moveTo(x, 1, true);
+    await page.mouse.move(5, 200); await moveTo(x, 1, true);
+    await page.mouse.up(); await expect.poll(() => writes.length).toBe(3); await clean();
+
+    for (const cancel of ['escape', 'blur', 'lostcapture', 'pointercancel']) {
+      x = await begin(0); await moveTo(x, 1, true);
+      if (cancel === 'escape') await page.keyboard.press('Escape');
+      if (cancel === 'blur') {
+        const other = await context.newPage(); await other.bringToFront();
+        // Headless Chromium does not reliably change OS focus between tabs.
+        // Dispatch the browser's blur boundary as a deterministic supplement.
+        await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+        await other.close(); await page.bringToFront();
+      }
+      if (cancel === 'lostcapture') await handle(0).evaluate(node => {
+        // Release real capture for the mouse's real pointerId (Chromium: 1).
+        if (node.hasPointerCapture(1)) node.releasePointerCapture(1);
+      });
+      if (cancel === 'pointercancel') await handle(0).dispatchEvent('pointercancel', { pointerId: 1 });
+      await page.mouse.up(); await clean(); assert.equal(writes.length, 3, cancel);
+    }
+    // Scroll while held with stationary pointer; quota-sized row reflows must
+    // invalidate cached geometry, without chasing moving row layouts.
+    x = await begin(0); await moveTo(x, 1, true);
+    await rows.nth(1).evaluate(node => { node.style.paddingBottom = '80px'; });
+    await page.mouse.move(x, (await rows.nth(1).boundingBox()).y + 3);
+    await expect(preview).toContainText('第 1 位');
+    await scrollport.evaluate(node => { node.scrollTop += 130; });
+    await expect(preview).not.toContainText('第 1 位');
+    await page.keyboard.press('Escape'); await page.mouse.up(); await clean();
+    await rows.nth(1).evaluate(node => { node.style.paddingBottom = ''; });
+    x = await begin(0);
+    const port = await scrollport.boundingBox();
+    await page.mouse.move(x, port.y + port.height - 12, { steps: 8 });
+    const initialScroll = await scrollport.evaluate(node => node.scrollTop);
+    await expect.poll(() => scrollport.evaluate(node => node.scrollTop)).toBeGreaterThan(initialScroll + 200);
+    await expect(preview).toBeVisible();
+    await page.screenshot({ path: path.join(evidence, 'drag-long-list-autoscroll.png') });
+    await page.mouse.up(); await expect.poll(() => writes.length).toBe(4); await clean();
+
+    for (const code of ['settings_write_failed', 'settings_conflict', 'outcome_unknown']) {
+      failure = code;
+      const confirmed = state.providers.map(p => p.id);
+      x = await begin(0); await moveTo(x, 1, true); await page.mouse.up();
+      await expect(page.getByRole('alert')).toContainText(code); await clean();
+      assert.deepEqual(await rows.getByRole('heading').allTextContents(), state.providers.map(p => p.name));
+      assert.deepEqual(state.providers.map(p => p.id), confirmed);
+      if (code === 'outcome_unknown') {
+        await expect(handle(0)).toBeDisabled();
+        await expect(page.getByText(/排序结果尚未确认/)).toBeVisible();
+      }
+      await page.getByRole('button', { name: '刷新列表', exact: true }).click();
+      await expect(handle(0)).toBeEnabled();
+    }
+    assert.equal(writes.length, 7, 'one request per attempted write, no failure replay');
+    failure = null;
+    let resumeRead;
+    releaseRead = new Promise(resolve => { resumeRead = resolve; });
+    await page.reload();
+    await expect(handle(0)).toBeDisabled();
+    assert.equal(writes.length, 7);
+    resumeRead(); releaseRead = null; await expect(handle(0)).toBeEnabled();
+
+    // Real CDP touch input on a narrow viewport; body swipe remains scrolling.
+    await page.setViewportSize({ width: 390, height: 850 });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await handle(0).scrollIntoViewIfNeeded();
+    const touch = await context.newCDPSession(page);
+    const b = await handle(0).boundingBox(), t = await rows.nth(1).boundingBox();
+    const tx = b.x + b.width / 2, ty = b.y + b.height / 2;
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: tx, y: ty }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: tx, y: t.y + t.height - 2 }] });
+    await expect(preview).toContainText('第 2 位');
+    await expect(insertion).toBeVisible();
+    await page.screenshot({ path: path.join(evidence, 'drag-touch-390.png') });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect.poll(() => writes.length).toBe(8); await clean();
+    const scrollBefore = await scrollport.evaluate(node => node.scrollTop);
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 250, y: 700 }] });
+    for (let y = 680; y >= 400; y -= 40) {
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 250, y }] });
+    }
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect.poll(() => scrollport.evaluate(node => node.scrollTop)).toBeGreaterThan(scrollBefore);
+    assert.equal(writes.length, 8); await clean();
+    await touch.detach();
+    outcomes.push('28 accounts: bidirectional immediate save; fixed rows + insertion + position; reload; cross-panel cancel/re-entry; Escape/blur/real capture loss/pointercancel; reflow + scroll geometry; edge autoscroll; rejection/conflict/unknown + live-read fence; 390px real CDP touch drag + ordinary scrolling + reduced motion');
+    await writeFile(path.join(evidence, 'drag-interaction.json'), JSON.stringify({ requests: writes, nativeWindowRelease: 'not automated; browser blur, real capture release, cross-panel release, missed-release unit coverage' }, null, 2));
+  } finally { await page.close(); }
+}
 try {
   const context = await browser.newContext();
   const response = await context.request.post(`${base}/api/automation/login`, {
@@ -163,14 +327,17 @@ try {
   await page.mouse.move(sourceBox.x + sourceBox.width / 2, sourceBox.y + sourceBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(sourceBox.x + sourceBox.width / 2, targetBox.y + 2, { steps: 8 });
+  await expect(page.getByTestId('account-order-preview')).toContainText('第 1 位');
+  await expect(page.getByTestId('account-order-insertion')).toBeVisible();
+  await expect(rows.first().getByRole('heading')).toContainText('Synthetic A');
+  await page.screenshot({ path: path.join(evidence, 'accounts-drag-preview.png'), fullPage: true });
   await page.mouse.up();
-  await expect(page.getByText('顺序未保存')).toBeVisible();
+  await expect(page.getByText('顺序已保存。').first()).toBeVisible();
+  await expect(page.getByTestId('account-order-preview')).toHaveCount(0);
   assert.equal(await rows.first().getByRole('heading').textContent(), 'Synthetic B');
   interactions.push({ step: 'mouse-drag', first: await rows.first().getByRole('heading').textContent(),
-    draft: await page.getByText('顺序未保存').isVisible() });
-  await page.screenshot({ path: path.join(evidence, 'accounts-order-draft.png'), fullPage: true });
-  await page.getByRole('button', { name: '保存顺序', exact: true }).click();
-  await expect(page.getByText('顺序已保存。').first()).toBeVisible();
+    savedOnRelease: true });
+  await page.screenshot({ path: path.join(evidence, 'accounts-order-saved.png'), fullPage: true });
   // The full order is persisted as one revision and rendered back top-first.
   await expect(rows.first().getByRole('heading')).toHaveText('Synthetic B');
   await page.getByRole('button', { name: '刷新列表', exact: true }).click();
@@ -180,9 +347,11 @@ try {
   await expect(page.getByText('顺序未保存')).toHaveCount(0);
   // Keyboard reorder: pick up, move, save with Enter.
   const keyboardHandle = page.getByRole('button', { name: /^调整 Synthetic A/ });
+  await expect(keyboardHandle).toBeEnabled();
   await keyboardHandle.focus();
   await page.keyboard.press('Space');
   await page.keyboard.press('ArrowUp');
+  await expect(rows.first().getByRole('heading')).toContainText('Synthetic A');
   await page.keyboard.press('Enter');
   await expect(page.getByText('顺序已保存。').first()).toBeVisible();
   await expect(rows.first().getByRole('heading')).toContainText('Synthetic A');
@@ -220,6 +389,7 @@ try {
     await page.screenshot({ path: path.join(evidence, `accounts-${width}.png`), fullPage: true });
   }
   outcomes.push('complete account details at 1440/1024/768/390/320 px and mouse+keyboard order save');
+  await verifyAccountDragging(context);
   await page.getByRole('button', { name: 'Auto Rotation', exact: true }).click();
   const channels = page.getByTestId('notification-source-cc-switch-recovery');
   await channels.getByLabel('System', { exact: true }).check();

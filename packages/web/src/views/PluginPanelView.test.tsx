@@ -818,6 +818,13 @@ describe('automatic quota refresh on a controlled clock', () => {
 });
 
 describe('compact rotation order', () => {
+  beforeEach(() => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const index = this.tagName === 'LI' ? Array.from(this.parentElement!.children).indexOf(this) : 0;
+      return { x: 0, y: index * 60, top: index * 60, bottom: this.tagName === 'LI' ? index * 60 + 60 : 200,
+        left: 0, right: 400, width: 400, height: this.tagName === 'LI' ? 60 : 200, toJSON: () => ({}) };
+    });
+  });
   const rowNames = () => screen.getAllByRole('listitem')
     .map((row) => within(row).getByRole('heading').textContent);
   const handles = () => screen.getAllByRole('button', { name: /^调整 .* 顺序/ });
@@ -845,40 +852,117 @@ describe('compact rotation order', () => {
     expect(screen.getByRole('heading', { name: 'Main' }).className).not.toContain('truncate');
   });
 
-  it('reorders with the mouse as a draft and saves exactly one atomic request', async () => {
+  const startMove = (pointerId = 1, y = 100) => {
+    const handle = handleFor('Main');
+    fireEvent.pointerDown(handle, { pointerId, pointerType: 'mouse', button: 0, clientX: 20, clientY: 10 });
+    fireEvent.pointerMove(handle, { pointerId, pointerType: 'mouse', buttons: 1, clientX: 20, clientY: y });
+    return handle;
+  };
+  const release = (pointerId = 1, x = 20, y = 100) =>
+    fireEvent.pointerUp(window, { pointerId, pointerType: 'mouse', clientX: x, clientY: y });
+
+  it('positions the insertion line and preview after a single touch move without another input event', async () => {
     render(<AccountSwitcher panel={panel} />);
     await screen.findByText('Secondary');
     const handle = handleFor('Main');
-    fireEvent.pointerDown(handle, { pointerId: 1, pointerType: 'mouse', button: 0, clientY: 0 });
-    fireEvent.pointerMove(handle, { pointerId: 1, pointerType: 'mouse', clientY: 100 });
-    fireEvent.pointerUp(handle, { pointerId: 1, pointerType: 'mouse', clientY: 100 });
-    expect(rowNames()).toEqual(['Secondary', 'Main']);
+    fireEvent.pointerDown(handle, { pointerId: 2, pointerType: 'touch', button: 0, clientX: 20, clientY: 10 });
+    fireEvent.pointerMove(handle, { pointerId: 2, pointerType: 'touch', buttons: 1, clientX: 20, clientY: 100 });
+    expect(screen.getByTestId('account-order-insertion').style.display).toBe('block');
+    expect(screen.getByTestId('account-order-preview').style.transform).toContain('translate3d');
+    expect(rowNames()).toEqual(['Main', 'Secondary']);
+    fireEvent.pointerCancel(window, { pointerId: 2 });
     expect(callsOf('order')).toHaveLength(0);
-    expect(screen.getByText('顺序未保存')).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: '保存顺序' }));
-    await flushAll();
-    expect(callsOf('order')).toHaveLength(1);
-    expect(invokePluginPanel).toHaveBeenLastCalledWith('cc-switch-bridge', 'accounts', 'order',
-      { app: 'codex', ids: ['p-b', 'p-a'], expectedRevision: 1 }, expect.any(String));
-    expect(rowNames()).toEqual(['Secondary', 'Main']);
-    expect(screen.queryByText('顺序未保存')).toBe(null);
-    expect(screen.getAllByText('顺序已保存。').length).toBeGreaterThan(0);
   });
 
-  it('cancels a draft without writing anything', async () => {
+  it('keeps fixed rows during preview and writes exactly once on a changed valid release', async () => {
     render(<AccountSwitcher panel={panel} />);
     await screen.findByText('Secondary');
-    const handle = handleFor('Main');
-    fireEvent.pointerDown(handle, { pointerId: 2, pointerType: 'mouse', button: 0, clientY: 0 });
-    fireEvent.pointerMove(handle, { pointerId: 2, pointerType: 'mouse', clientY: 100 });
-    fireEvent.pointerUp(handle, { pointerId: 2, pointerType: 'mouse', clientY: 100 });
-    expect(rowNames()).toEqual(['Secondary', 'Main']);
-    fireEvent.click(screen.getByRole('button', { name: '取消' }));
-    await flushAll();
+    startMove();
     expect(rowNames()).toEqual(['Main', 'Secondary']);
+    expect(screen.getByTestId('account-order-preview').textContent).toContain('第 2 位');
     expect(callsOf('order')).toHaveLength(0);
-    expect(screen.getByText('已取消，顺序未保存。')).toBeTruthy();
+    release(); release();
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+    expect(screen.queryByTestId('account-order-preview')).toBe(null);
+    expect(screen.queryByRole('button', { name: '保存顺序' })).toBe(null);
+    await flushAll();
+    expect(callsOf('order')).toHaveLength(1);
+    expect(callsOf('order')[0]![3]).toMatchObject({ ids: ['p-b', 'p-a'], expectedRevision: 1 });
+    expect(callsOf('order')[0]![4]).toEqual(expect.any(String));
+    fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
+    await flushAll();
+    expect(rowNames()).toEqual(['Secondary', 'Main']);
+  });
+
+  it.each(['cancel', 'lostcapture', 'blur', 'escape', 'invalid', 'missed-release', 'refresh', 'app', 'search', 'unmount'])(
+    'cleans %s without a write and permits a subsequent drag', async mode => {
+      const view = render(<AccountSwitcher panel={panel} />);
+      await screen.findByText('Secondary');
+      const handle = startMove();
+      if (mode === 'cancel') fireEvent.pointerCancel(window, { pointerId: 1 });
+      if (mode === 'lostcapture') fireEvent.lostPointerCapture(handle, { pointerId: 1 });
+      if (mode === 'blur') fireEvent(window, new Event('blur'));
+      if (mode === 'escape') fireEvent.keyDown(window, { key: 'Escape' });
+      if (mode === 'invalid') release(1, 600);
+      if (mode === 'missed-release') fireEvent.pointerMove(window, { pointerId: 1, buttons: 0, clientY: 100 });
+      if (mode === 'refresh') { fireEvent.click(screen.getByRole('button', { name: '刷新列表' })); await flushAll(); }
+      if (mode === 'app') { fireEvent.click(screen.getByRole('button', { name: /^Claude$/ })); await flushAll(); }
+      if (mode === 'search') { fireEvent.change(screen.getByLabelText('搜索配置或账号'), { target: { value: 'Main' } }); await flushAll(); }
+      if (mode === 'unmount') view.unmount();
+      release();
+      expect(screen.queryByTestId('account-order-preview')).toBe(null);
+      expect(callsOf('order')).toHaveLength(0);
+      if (mode === 'unmount') { render(<AccountSwitcher panel={panel} />); await flushAll(); }
+      if (mode === 'app') { fireEvent.click(screen.getByRole('button', { name: /^Codex$/ })); await flushAll(); }
+      if (mode === 'search') { fireEvent.change(screen.getByLabelText('搜索配置或账号'), { target: { value: '' } }); await flushAll(); }
+      expect(rowNames()).toEqual(['Main', 'Secondary']);
+      startMove(2); release(2);
+      await flushAll();
+      expect(callsOf('order')).toHaveLength(1);
+    });
+
+  it('ignores unrelated pointer endings and supports leaving then returning', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    startMove();
+    fireEvent.pointerCancel(window, { pointerId: 9 });
+    release(9);
+    expect(screen.getByTestId('account-order-preview')).toBeTruthy();
+    fireEvent.pointerMove(window, { pointerId: 1, buttons: 1, clientX: 600, clientY: 100 });
+    expect(screen.getByTestId('account-order-preview').textContent).toContain('移回列表');
+    fireEvent.pointerMove(window, { pointerId: 1, buttons: 1, clientX: 20, clientY: 100 });
+    release(); await flushAll();
+    expect(callsOf('order')).toHaveLength(1);
+  });
+
+  it('does not write unchanged drops or allow a second write in flight', async () => {
+    render(<AccountSwitcher panel={panel} />);
+    await screen.findByText('Secondary');
+    startMove(1, 20); release(1, 20, 20);
+    expect(callsOf('order')).toHaveLength(0);
+    let resolve!: (value: AccountSnapshot) => void;
+    const pending = { promise: new Promise<AccountSnapshot>(done => { resolve = done; }) };
+    vi.mocked(invokePluginPanel).mockReturnValueOnce(pending.promise);
+    startMove(2); release(2);
+    startMove(3); release(3);
+    expect(callsOf('order')).toHaveLength(1);
+    expect(screen.queryByTestId('account-order-preview')).toBe(null);
+    resolve(states.codex!); await flushAll();
+    expect(rowNames()).toEqual(['Main', 'Secondary']);
+  });
+
+  it('keeps cached account sorting fenced until the current list is confirmed', async () => {
+    writeCachedSnapshot(capturePanelScope(panel.pluginId, panel.id), states.codex!);
+    let resolve!: (value: AccountSnapshot) => void;
+    vi.mocked(invokePluginPanel).mockReturnValueOnce(new Promise<AccountSnapshot>(done => { resolve = done; }));
+    render(<AccountSwitcher panel={panel} />);
+    expect(handleFor('Main').hasAttribute('disabled')).toBe(true);
+    startMove(); release();
+    expect(callsOf('order')).toHaveLength(0);
+    resolve(states.codex!); await flushAll();
+    expect(handleFor('Main').hasAttribute('disabled')).toBe(false);
+    startMove(); release(); await flushAll();
+    expect(callsOf('order')).toHaveLength(1);
   });
 
   it('supports keyboard pickup, arrow movement, save and Escape cancel', async () => {
@@ -902,7 +986,7 @@ describe('compact rotation order', () => {
     fireEvent.keyDown(handle, { key: 'Escape' });
     expect(rowNames()).toEqual(['Secondary', 'Main']);
     expect(callsOf('order')).toHaveLength(1);
-    expect(screen.getByText('已取消，顺序未保存。')).toBeTruthy();
+    expect(screen.getByText('已取消顺序调整。')).toBeTruthy();
   });
 
   it('disables reordering while a search hides rows and says why', async () => {
@@ -915,72 +999,28 @@ describe('compact rotation order', () => {
     expect(screen.queryByRole('heading', { name: 'Secondary' })).toBe(null);
   });
 
-  it('drops an unsaved draft when a refresh changes the account set', async () => {
+  it.each([
+    ['settings_conflict', '设置已被其他窗口修改', true],
+    ['settings_write_failed', '无法写入插件设置', false],
+    ['outcome_unknown', '连接断开，结果未知', false],
+  ])('restores confirmed order on %s and never retries', async (code, message, conflict) => {
     render(<AccountSwitcher panel={panel} />);
     await screen.findByText('Secondary');
-    const handle = handleFor('Main');
-    fireEvent.pointerDown(handle, { pointerId: 3, pointerType: 'mouse', button: 0, clientY: 0 });
-    fireEvent.pointerMove(handle, { pointerId: 3, pointerType: 'mouse', clientY: 100 });
-    fireEvent.pointerUp(handle, { pointerId: 3, pointerType: 'mouse', clientY: 100 });
-    expect(screen.getByText('顺序未保存')).toBeTruthy();
-
-    states.codex = snapshot('codex', ['p-a', 'p-b', 'p-c'],
-      { 'p-a': quotaAt(NOW), 'p-b': quotaAt(NOW), 'p-c': quotaAt(NOW) });
-    fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
-    await flushAll();
-    expect(screen.queryByText('顺序未保存')).toBe(null);
-    expect(screen.getByText(/账号列表已变化，未保存的顺序已丢弃/)).toBeTruthy();
-    expect(screen.getAllByRole('listitem')).toHaveLength(3);
-  });
-
-  it('reports a stale revision, drops the draft and reloads the list', async () => {
-    render(<AccountSwitcher panel={panel} />);
-    await screen.findByText('Secondary');
-    const handle = handleFor('Main');
-    fireEvent.pointerDown(handle, { pointerId: 4, pointerType: 'mouse', button: 0, clientY: 0 });
-    fireEvent.pointerMove(handle, { pointerId: 4, pointerType: 'mouse', clientY: 100 });
-    fireEvent.pointerUp(handle, { pointerId: 4, pointerType: 'mouse', clientY: 100 });
-    vi.mocked(invokePluginPanel).mockRejectedValueOnce(Object.assign(
-      new Error('设置已被其他窗口修改；请刷新后再操作'), { code: 'settings_conflict' }));
-    fireEvent.click(screen.getByRole('button', { name: '保存顺序' }));
-    await flushAll();
-    expect(screen.getByRole('alert').textContent).toContain('保存顺序失败');
-    expect(screen.queryByText('顺序未保存')).toBe(null);
-    expect(callsOf('list')).toHaveLength(2);
+    vi.mocked(invokePluginPanel).mockRejectedValueOnce(Object.assign(new Error(String(message)), { code }));
+    startMove(); release(); await flushAll();
     expect(rowNames()).toEqual(['Main', 'Secondary']);
-  });
-
-  it('keeps the draft when a refresh returns the same accounts', async () => {
-    render(<AccountSwitcher panel={panel} />);
-    await screen.findByText('Secondary');
-    const handle = handleFor('Main');
-    fireEvent.pointerDown(handle, { pointerId: 6, pointerType: 'mouse', button: 0, clientY: 0 });
-    fireEvent.pointerMove(handle, { pointerId: 6, pointerType: 'mouse', clientY: 100 });
-    fireEvent.pointerUp(handle, { pointerId: 6, pointerType: 'mouse', clientY: 100 });
-    fireEvent.click(screen.getByRole('button', { name: '刷新列表' }));
-    await flushAll();
-    expect(screen.getByText('顺序未保存')).toBeTruthy();
-    expect(rowNames()).toEqual(['Secondary', 'Main']);
-    fireEvent.click(screen.getByRole('button', { name: '保存顺序' }));
-    await flushAll();
+    expect(screen.getByRole('alert').textContent).toContain(message);
     expect(callsOf('order')).toHaveLength(1);
-    expect(callsOf('order')[0]![3]).toMatchObject({ ids: ['p-b', 'p-a'] });
-  });
-
-  it('keeps the draft retryable when saving the order fails without a revision conflict', async () => {
-    render(<AccountSwitcher panel={panel} />);
-    await screen.findByText('Secondary');
-    const handle = handleFor('Main');
-    fireEvent.pointerDown(handle, { pointerId: 5, pointerType: 'mouse', button: 0, clientY: 0 });
-    fireEvent.pointerMove(handle, { pointerId: 5, pointerType: 'mouse', clientY: 100 });
-    fireEvent.pointerUp(handle, { pointerId: 5, pointerType: 'mouse', clientY: 100 });
-    vi.mocked(invokePluginPanel).mockRejectedValueOnce(new Error('无法写入插件设置'));
-    fireEvent.click(screen.getByRole('button', { name: '保存顺序' }));
-    await flushAll();
-    expect(screen.getByText(/保存顺序失败：无法写入插件设置/)).toBeTruthy();
-    expect(screen.getByText('顺序未保存')).toBeTruthy();
-    expect(rowNames()).toEqual(['Secondary', 'Main']);
-    expect(callsOf('list')).toHaveLength(1);
+    expect(callsOf('list')).toHaveLength(conflict ? 2 : 1);
+    expect(screen.queryByTestId('account-order-preview')).toBe(null);
+    if (code === 'outcome_unknown') {
+      expect(screen.getByText(/排序结果尚未确认/)).toBeTruthy();
+      expect(handleFor('Main').hasAttribute('disabled')).toBe(true);
+      startMove(2); release(2);
+      expect(callsOf('order')).toHaveLength(1);
+      fireEvent.click(screen.getByRole('button', { name: '刷新列表' })); await flushAll();
+      expect(handleFor('Main').hasAttribute('disabled')).toBe(false);
+    }
   });
 
   it('reads quota as remaining: exhausted is 0%, 20% used is 80%, unknown is not 0%', async () => {
@@ -1023,7 +1063,7 @@ describe('compact rotation order', () => {
   it('keeps only a short order caption and moves long help into titles', async () => {
     render(<AccountSwitcher panel={panel} />);
     await screen.findByText('Secondary');
-    expect(screen.getByText('越靠上越优先；拖动把手调整顺序。')).toBeTruthy();
+    expect(screen.getByText('越靠上越优先；拖动把手，松手即保存。')).toBeTruthy();
     expect(screen.queryByText(/顺序即轮换优先级/)).toBe(null);
     expect(screen.queryByText(/只影响 Agent 与自动轮换/)).toBe(null);
     const handle = handleFor('Main');
