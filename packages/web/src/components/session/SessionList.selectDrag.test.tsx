@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Select-mode pointer interactions:
-//   1. a press-and-drag sweep over card bodies selects every crossed Session,
+//   1. a press-and-drag sweep toggles each crossed Session once per gesture,
 //   2. the dedicated drag gutter never selects,
 //   3. dragging a selected Session drags the whole selection through the same
 //      manage / order persistence path as a normal single drag, including the
@@ -181,15 +181,56 @@ describe('SessionList select-mode sweep selection', () => {
     expect(apiMocks.reorder).not.toHaveBeenCalled();
   });
 
-  it('sweep only adds Sessions; it never deselects an existing selection', () => {
-    useSessionStore.setState({ selectedIds: new Set(['D']) });
-    const { container } = render(<SessionList />);
+  it('mixed sweep toggles each hit once across reversals and resets for the next gesture', () => {
+    useSessionStore.setState({ selectedIds: new Set(['A', 'C', 'D']) });
+    const onSessionClick = vi.fn();
+    const { container } = render(<SessionList onSessionClick={onSessionClick} />);
 
     pressCard(card(container, 'A'), 10, 20);
-    pointerMove(10, 96);
+    pointerMove(10, 160);
+    expect(selected()).toEqual(['B', 'D']);
+    pointerMove(10, 20);
+    pointerMove(10, 160);
+    pointerMove(10, 20);
+    expect(selected()).toEqual(['B', 'D']);
     pointerUp();
+    fireEvent.click(card(container, 'A')); // Browser's release click is suppressed.
+    expect(selected()).toEqual(['B', 'D']);
+    expect(useSessionStore.getState().currentSessionId).toBeNull();
+    expect(onSessionClick).not.toHaveBeenCalled();
 
-    expect(selected()).toEqual(['A', 'B', 'D']);
+    pressCard(card(container, 'A'), 10, 20);
+    pointerMove(10, 160);
+    pointerUp();
+    fireEvent.click(card(container, 'C'));
+    expect(selected()).toEqual(['A', 'C', 'D']);
+    expect(onSessionClick).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-drag-ghost]')).toBeNull();
+    expect(apiMocks.claim).not.toHaveBeenCalled();
+    expect(apiMocks.reorder).not.toHaveBeenCalled();
+  });
+
+  it('normal-mode hold selects the origin once even when moving away and back', () => {
+    vi.useFakeTimers();
+    try {
+      useSessionStore.setState({ multiSelectMode: false });
+      const onSessionClick = vi.fn();
+      const { container } = render(<SessionList onSessionClick={onSessionClick} />);
+      const event = new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 10, clientY: 20 });
+      Object.defineProperty(event, 'pointerType', { value: 'mouse' });
+      fireEvent(card(container, 'A'), event);
+      act(() => vi.advanceTimersByTime(500));
+      expect(selected()).toEqual(['A']);
+      pointerMove(10, 160);
+      pointerMove(10, 20);
+      pointerUp();
+      fireEvent.click(card(container, 'A'));
+      expect(selected()).toEqual(['A', 'B', 'C']);
+      expect(onSessionClick).not.toHaveBeenCalled();
+      expect(useSessionStore.getState().currentSessionId).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('pressing the drag gutter never starts a sweep or changes the selection', () => {
@@ -207,7 +248,7 @@ describe('SessionList select-mode sweep selection', () => {
     expect(useSessionStore.getState().currentSessionId).toBeNull();
   });
 
-  it('a plain click opens and selects, and a repeat click preserves selection', () => {
+  it('a plain click opens and selects, and a repeat click opens and deselects', () => {
     const { container } = render(<SessionList />);
 
     fireEvent.click(card(container, 'B'));
@@ -215,7 +256,7 @@ describe('SessionList select-mode sweep selection', () => {
     expect(useSessionStore.getState().currentSessionId).toBe('B');
 
     fireEvent.click(card(container, 'B'));
-    expect(selected()).toEqual(['B']);
+    expect(selected()).toEqual([]);
     expect(useSessionStore.getState().currentSessionId).toBe('B');
   });
 });

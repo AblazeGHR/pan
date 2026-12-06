@@ -166,7 +166,7 @@ describe('SessionList select-mode interactions', () => {
     expect(useSessionStore.getState().selectedIds.has('a')).toBe(false);
   });
 
-  it('card body ensures selection and opens, while a repeat click keeps it selected', () => {
+  it('card body toggles selection and opens on both initial and repeat clicks', () => {
     useSessionStore.setState({ sessions: [mk('a', 'Alpha'), mk('b', 'Beta')] });
 
     const onSessionClick = vi.fn();
@@ -184,13 +184,14 @@ describe('SessionList select-mode interactions', () => {
     expect(useSessionStore.getState().currentSessionId).toBe('a');
     expect(onSessionClick).toHaveBeenLastCalledWith('a');
 
-    // Reopening must not cancel selection; the checkbox owns deselection.
+    // Reopening deselects Alpha while preserving the independent Beta selection.
     fireEvent.click(rows(container)[0]!);
-    expect(useSessionStore.getState().selectedIds.has('a')).toBe(true);
+    expect(useSessionStore.getState().selectedIds.has('a')).toBe(false);
+    expect(useSessionStore.getState().selectedIds.has('b')).toBe(true);
     expect(useSessionStore.getState().currentSessionId).toBe('a');
     expect(onSessionClick).toHaveBeenCalledTimes(2);
     fireEvent.click(checkboxes[0]!);
-    expect(useSessionStore.getState().selectedIds.has('a')).toBe(false);
+    expect(useSessionStore.getState().selectedIds.has('a')).toBe(true);
     expect(useSessionStore.getState().currentSessionId).toBe('a');
     expect(onSessionClick).toHaveBeenCalledTimes(2);
   });

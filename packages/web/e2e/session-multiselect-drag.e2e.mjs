@@ -1,9 +1,9 @@
 /* global document, localStorage, URL, process, console */
 // Isolated production HTTP/Chromium acceptance for select-mode multi-select:
-//   - card-body click ensures selection and opens the Session,
+//   - card-body click toggles selection and opens the Session,
 //   - normal-mode mouse holds enter Select without opening or selecting text,
 //   - the dedicated drag gutter never selects,
-//   - press-and-move sweeps every crossed Session into the selection,
+//   - press-and-move toggles each crossed Session once per gesture,
 //   - dragging a selected Session drags the whole selection through the
 //     existing manage / order persistence,
 //   - a descendant-target drop is rejected,
@@ -308,10 +308,24 @@ try {
       box = await hold(page, source);
       assert.match(await selectionCount(page), /^1 selected/);
       await page.mouse.move(box.x + Math.min(box.width - 1, 60), box.y + box.height / 2, { steps: 8 });
+      // Manager grouping can place Alpha far from Bravo. Use its actual
+      // adjacent rendered card so this is a two-card hold/sweep regression.
+      const neighbor = await page.locator('[data-session-card-id]').evaluateAll((cards, originY) => cards
+        .filter((el) => el.getAttribute('data-session-card-id') !== 'a')
+        .map((el) => {
+          const rect = el.getBoundingClientRect();
+          return { id: el.getAttribute('data-session-card-id'), x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+        })
+        .sort((a, b) => Math.abs(a.y - originY) - Math.abs(b.y - originY))[0], box.y + box.height / 2);
+      assert.ok(neighbor);
+      await page.mouse.move(neighbor.x, neighbor.y, { steps: 8 });
+      await page.mouse.move(box.x + Math.min(box.width - 1, 60), box.y + box.height / 2, { steps: 8 });
       await noTextSelection(page);
       await page.mouse.up();
       assert.equal(await activeId(page), 'b', 'hold release must not open Alpha');
       assert.equal(await card(page, 'a').locator('input').isChecked(), true);
+      assert.equal(await card(page, neighbor.id).locator('input').isChecked(), true);
+      assert.match(await selectionCount(page), /^2 selected/);
       await page.screenshot({ path: path.join(OUT, `hold-${surface}-${viewport.name}.png`) });
       await page.locator('.sidebar-selection-bar').getByRole('button', { name: /Cancel|Exit|Close/i }).click();
     }
@@ -335,10 +349,14 @@ try {
     await enterSelectMode(page, 'a');
     assert.match(await selectionCount(page), /^1 selected/);
 
-    // 2) Card body opens and ensures selection, including a repeat click.
+    // 2) Card body opens and toggles selection, including a repeat click.
     await card(page, 'b').click();
     assert.match(await selectionCount(page), /^2 selected/);
     assert.equal(await card(page, 'b').locator('input[type="checkbox"]').isChecked(), true);
+    assert.equal(await activeId(page), 'b');
+    await card(page, 'b').click();
+    assert.equal(await card(page, 'b').locator('input').isChecked(), false);
+    assert.match(await selectionCount(page), /^1 selected/);
     assert.equal(await activeId(page), 'b');
     await card(page, 'b').click();
     assert.equal(await card(page, 'b').locator('input').isChecked(), true);
@@ -354,26 +372,86 @@ try {
     await page.keyboard.press('Space');
     result.bodyAndCheckbox = true;
 
+    if (viewport.width < 768) {
+      // Native touch scrolling in Select must neither sweep nor change selection.
+      await page.setViewportSize({ width: viewport.width, height: 500 });
+      const scrollArea = card(page, 'a').locator('xpath=ancestor::div[contains(@class,"overflow-y-auto")][1]');
+      await scrollArea.evaluate((el) => { el.scrollTop = 0; });
+      const scrollBox = await scrollArea.boundingBox();
+      assert.ok(scrollBox && scrollBox.height > 80);
+      assert.equal(await scrollArea.evaluate((el) => el.scrollHeight > el.clientHeight), true);
+      const touch = await context.newCDPSession(page);
+      const startY = scrollBox.y + Math.min(scrollBox.height - 10, 150);
+      const x = scrollBox.x + scrollBox.width / 2;
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: startY }] });
+      for (let step = 1; step <= 10; step += 1) {
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: startY - step * 10 }] });
+      }
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await page.waitForFunction(() => {
+        const card = document.querySelector('[data-session-card-id="a"]');
+        for (let el = card?.parentElement; el; el = el.parentElement) {
+          if (el.classList.contains('overflow-y-auto')) return el.scrollTop > 0;
+        }
+        return false;
+      });
+      assert.match(await selectionCount(page), /^2 selected/);
+      assert.equal(await card(page, 'a').locator('input').isChecked(), true);
+      assert.equal(await card(page, 'b').locator('input').isChecked(), true);
+      assert.equal(await activeId(page), 'b');
+      await touch.detach();
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await scrollArea.evaluate((el) => { el.scrollTop = 0; });
+      result.touchScroll = true;
+    }
+
     // 3) The drag gutter stays a pure drag zone (no selection change on click).
     await gutter(page, 'd').click();
     assert.match(await selectionCount(page), /^2 selected/);
     assert.equal(await activeId(page), 'b');
 
-    // 4) Sweep: press on Delta and move across Parent/Child; all are added and
-    //    the gesture itself never starts a sort drag.
+    // Eye remains independent of selection and navigation in Select mode.
+    await card(page, 'a').getByRole('button', { name: 'Hide session', exact: true }).click();
+    assert.equal(await card(page, 'a').locator('input').isChecked(), true);
+    assert.equal(await activeId(page), 'b');
+    await card(page, 'a').getByRole('button', { name: 'Show session', exact: true }).click();
+
+    // 4) Mixed sweep: Delta/Child turn on, already selected Parent turns off.
+    // Reversing repeatedly in one gesture cannot toggle them again; a second
+    // gesture resets the processed set. Neither release click opens a card.
+    await card(page, 'p').locator('input').check();
     const d = await card(page, 'd').boundingBox();
     const child = await card(page, 'c').boundingBox();
+    const assertSweep = async (expected) => {
+      for (const id of ['a', 'b', 'd', 'p', 'c']) {
+        assert.equal(await card(page, id).locator('input').isChecked(), expected.includes(id), `selection for ${id}`);
+      }
+    };
     await page.mouse.move(d.x + d.width * 0.5, d.y + d.height / 2);
     await page.mouse.down();
     await page.waitForTimeout(650);
     await page.mouse.move(d.x + d.width * 0.5, child.y + child.height / 2, { steps: 12 });
+    await assertSweep(['a', 'b', 'd', 'c']);
+    await page.mouse.move(d.x + d.width * 0.5, d.y + d.height / 2, { steps: 12 });
+    await page.mouse.move(d.x + d.width * 0.5, child.y + child.height / 2, { steps: 12 });
+    await page.mouse.move(d.x + d.width * 0.5, d.y + d.height / 2, { steps: 12 });
+    await assertSweep(['a', 'b', 'd', 'c']);
     await page.mouse.up();
+    await assertSweep(['a', 'b', 'd', 'c']);
     await noTextSelection(page);
     assert.equal(await activeId(page), 'b');
-    assert.match(await selectionCount(page), /^5 selected/);
+    assert.match(await selectionCount(page), /^4 selected/);
     assert.equal(await page.locator('[data-drag-ghost]').count(), 0, 'sweep must not start a drag');
     assert.equal(requestsOf('POST', '/api/sessions/order').length, 0, 'sweep must not reorder');
-    result.sweep = '5 selected';
+    await page.mouse.down();
+    await page.mouse.move(d.x + d.width * 0.5, child.y + child.height / 2, { steps: 12 });
+    await page.mouse.move(d.x + d.width * 0.5, d.y + d.height / 2, { steps: 12 });
+    await page.mouse.up();
+    await assertSweep(['a', 'b', 'p']);
+    assert.equal(await activeId(page), 'b');
+    assert.equal(await page.locator('[data-drag-ghost]').count(), 0);
+    assert.equal(requestsOf('POST', '/api/sessions/order').length, 0);
+    result.sweep = { mixed: true, reversalDeduplicated: true, secondGesture: true, releaseClickSuppressed: true };
     await clearSelection(page);
     assert.match(await selectionCount(page), /^0 selected/);
 
