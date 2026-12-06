@@ -471,7 +471,7 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
   //
   // 卡片主体点击（非拖动区 / checkbox / eye / chevron 区域）：
   //  - 普通模式：打开该 Session；
-  //  - select 模式：保证选中并打开；取消选中只由 checkbox 处理。
+  //  - select 模式：切换选中并打开。
   //    拖动区（drag gutter）由 SessionItem 吞掉 click，不进入这里。
   const handleSelect = useCallback(
     (id: string) => {
@@ -487,7 +487,7 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
       }
       if (id.startsWith('__pending_')) return;
       const store = useSessionStore.getState();
-      if (store.multiSelectMode && !store.selectedIds.has(id)) {
+      if (store.multiSelectMode) {
         store.toggleSelection(id);
       }
       store.selectSession(id);
@@ -661,14 +661,15 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
   const didDragClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // ── Select-mode sweep selection (press on a card body, then move) ──
   // Strictly separate from the drag engine: the gesture starts on a card body
-  // (the gutter stops pointerdown), adds every crossed Session to the current
-  // selection and never creates a drag/ghost or a sort request.
+  // (the gutter stops pointerdown), toggles every crossed Session once per
+  // gesture and never creates a drag/ghost or a sort request.
   const sweepPressRef = useRef<{
     x: number;
     y: number;
     lastY: number;
     id: string;
     active: boolean;
+    processedIds: Set<string>;
   } | null>(null);
   const sweepSuppressClickRef = useRef(false);
   const sweepSuppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -726,7 +727,7 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
    * Every real (non-placeholder) Session card the vertical segment
    * (x, fromY)→(x, toY) crosses. Sampling the whole segment — not just the
    * latest point — keeps fast pointer moves from skipping rows, so a sweep
-   * really selects every Session along the path.
+   * really hits every Session along the path.
    */
   const collectCardIdsAlong = useCallback((x: number, fromY: number, toY: number) => {
     const ids: string[] = [];
@@ -745,12 +746,16 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
     return ids;
   }, []);
 
-  /** Additive selection update: sweep only ever adds, never toggles off. */
-  const addToSelection = useCallback((ids: string[]) => {
+  /** A card toggles only on its first hit in this gesture, even on reversal. */
+  const toggleSweepSelection = useCallback((ids: string[]) => {
+    const press = sweepPressRef.current;
+    if (!press) return;
     for (const id of ids) {
       const store = useSessionStore.getState();
       if (!store.multiSelectMode) return;
-      if (!store.selectedIds.has(id)) store.toggleSelection(id);
+      if (press.processedIds.has(id)) continue;
+      press.processedIds.add(id);
+      store.toggleSelection(id);
     }
   }, []);
 
@@ -791,7 +796,7 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
       press.active = true;
       sweepSuppressClickRef.current = true;
     }
-    addToSelection([press.id, ...collectCardIdsAlong(e.clientX, press.lastY, e.clientY)]);
+    toggleSweepSelection([press.id, ...collectCardIdsAlong(e.clientX, press.lastY, e.clientY)]);
     press.lastY = e.clientY;
   };
 
@@ -822,6 +827,7 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
         lastY: e.clientY,
         id,
         active: false,
+        processedIds: new Set(),
       };
       if (!selecting) {
         longPressTimerRef.current = setTimeout(() => {
@@ -831,6 +837,8 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
           const store = useSessionStore.getState();
           if (!store.multiSelectMode) store.toggleMultiSelect(id);
           else if (!store.selectedIds.has(id)) store.toggleSelection(id);
+          // Entering Select already selected the origin; movement must not undo it.
+          press.processedIds.add(id);
           press.active = true;
           sweepSuppressClickRef.current = true;
         }, 500);
