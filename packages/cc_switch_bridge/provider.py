@@ -19,6 +19,53 @@ log = logging.getLogger(__name__)
 SLOW_SECONDS = 2
 
 
+HELPER_LOG_FILE = 'helper-diagnostics.log'
+HELPER_LOG_MAX_BYTES = 256 * 1024
+HELPER_LOG_BACKUPS = 3
+
+
+class HelperDiagnosticHandler(logging.Handler):
+    """Helper-only bounded append; never opens or rotates the host's Pan log."""
+
+    def __init__(self, directory):
+        super().__init__(logging.WARNING)
+        self.path = Path(directory) / HELPER_LOG_FILE
+        self.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+
+    def emit(self, record):
+        try:
+            from packages.core.session_error_log import _cross_process_lock
+            from packages.core.logging_setup import rotate_whole_file
+            payload = (self.format(record) + '\n').encode('utf-8')
+            if len(payload) > HELPER_LOG_MAX_BYTES:
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with _cross_process_lock(self.path.with_suffix('.log.lock')) as lock:
+                if not lock.acquired:
+                    return
+                if (self.path.exists() and self.path.stat().st_size + len(payload) > HELPER_LOG_MAX_BYTES
+                        and not rotate_whole_file(self.path, HELPER_LOG_BACKUPS)):
+                    return  # Never append beyond the bound when rotation fails.
+                with self.path.open('ab') as stream:
+                    stream.write(payload)
+        except Exception:
+            # Logging failures must never replace a query result or print raw
+            # exception text through logging.Handler.handleError / RPC streams.
+            return
+
+
+def setup_helper_diagnostics(directory):
+    # The reused lock can report OS exception text. In this dedicated helper
+    # process discard its internal warnings instead of forwarding paths/errors
+    # to inherited stderr. The host's logger configuration is untouched.
+    lock_log = logging.getLogger('packages.core.session_error_log')
+    lock_log.handlers = [logging.NullHandler()]
+    lock_log.propagate = False
+    log.handlers = [HelperDiagnosticHandler(directory)]
+    log.setLevel(logging.WARNING)
+    log.propagate = False
+
+
 def diagnostic(request_id, operation, phase, started, code, exit_code=None):
     """Only caller-owned labels/numbers; never exception text or CLI payloads."""
     log.warning('cc_switch_diagnostic request=%s operation=%s phase=%s elapsed_ms=%d code=%s exit_code=%s',
@@ -195,11 +242,14 @@ class Bridge:
         if set(arguments) != expected:raise ValueError('Unknown read-only arguments')
         local = Bridge(self.data_dir, None if self.runner == self._run else self.runner)
         local._deadline = min(time.monotonic()+8, deadline) if deadline is not None else time.monotonic()+8
-        if time.monotonic() >= local._deadline:raise ValueError('Read budget exhausted')
+        if time.monotonic() >= local._deadline:
+            diagnostic(local._diagnostic_id, 'read_only', 'budget', time.monotonic(), 'budget_exhausted')
+            raise ValueError('Read budget exhausted')
         if operation == 'managed':
             raw = local.runner(['auth', 'status', '--json'])
             if (not isinstance(raw,dict) or not isinstance(raw.get('accounts'),list) or len(raw['accounts'])>128
                     or any(not isinstance(r,dict) for r in raw['accounts'])):
+                diagnostic(local._diagnostic_id, 'auth_status', 'managed_validation', time.monotonic(), 'invalid_managed_shape')
                 raise ValueError('Invalid managed metadata')
             return {'default_account_id':raw.get('default_account_id'),
                     'accounts':[{'id':r.get('id')} for r in raw.get('accounts',[]) if isinstance(r,dict)]}
@@ -207,6 +257,7 @@ class Bridge:
             raw = local.runner(['--app', 'codex', 'provider', 'list', '--json'])
             if (not isinstance(raw, dict) or not isinstance(raw.get('providers'), list) or len(raw['providers']) > 128
                     or any(not isinstance(p,dict) for p in raw['providers'])):
+                diagnostic(local._diagnostic_id, 'list', 'catalog_validation', time.monotonic(), 'invalid_catalog_shape')
                 raise ValueError('Invalid or oversized provider list')
             return {'currentProviderId': raw.get('currentProviderId'), 'providers': [
                 {'id': p.get('id'), 'category': p.get('category')} for p in raw['providers'] if isinstance(p, dict)]}
@@ -215,8 +266,13 @@ class Bridge:
             raise ValueError('Invalid provider ID')
         raw = local.runner(['--app', 'codex', 'provider', 'quota', provider_id, '--json'])
         if not isinstance(raw,dict) or raw.get('providerId') != provider_id or raw.get('app') != 'codex':
+            diagnostic(local._diagnostic_id, 'quota', 'quota_validation', time.monotonic(), 'quota_identity_mismatch')
             raise ValueError('Quota provider identity mismatch')
-        quota = normalize_quota(raw, strict=True)
+        try:
+            quota = normalize_quota(raw, strict=True)
+        except Exception:
+            diagnostic(local._diagnostic_id, 'quota', 'quota_normalize', time.monotonic(), 'invalid_quota_shape')
+            raise
         if quota['status'] == 'unknown':
             diagnostic(local._diagnostic_id, 'quota', 'quota_validation', time.monotonic(), 'quota_unknown')
         return {'id': provider_id, 'app': 'codex', 'quota': quota}
@@ -236,6 +292,7 @@ class Bridge:
                     raise
                 raise CliError('cli_incompatible', '此入口不是兼容的 cc-switch GUI Fork；旧 CLI 已停用，请配置新入口') from exc
             if not isinstance(version, dict) or version.get('contract') != 'pan-cc-switch-gui/v1':
+                diagnostic(self._diagnostic_id, 'version', 'version_validation', time.monotonic(), 'cli_incompatible')
                 raise CliError('cli_incompatible', '此入口不是兼容的 cc-switch GUI Fork；旧 CLI 已停用，请配置新入口')
             self._verified_executable = executable
         return self._call_cli(executable, args, json_output)
@@ -292,6 +349,7 @@ class Bridge:
         """
         raw = self.runner(['--app', app, 'provider', 'list', '--json'])
         if not isinstance(raw, dict) or not isinstance(raw.get('providers'), list):
+            diagnostic(self._diagnostic_id, 'list', 'catalog_validation', time.monotonic(), 'invalid_catalog_shape')
             raise ValueError('不兼容的 provider list JSON')
         gates = self.settings.gates(app)
         cache_file = self.data_dir / f'quota-{app}.json'
@@ -529,9 +587,8 @@ def error_text(exc):
 
 
 def main():
-    # Reuse Pan's configured size/day rotation; never write diagnostics to RPC stdout.
-    from packages.core.logging_setup import setup_logging
-    setup_logging()
+    # The host owns its Pan logger. Helpers only append to their separate sink.
+    setup_helper_diagnostics(os.environ['PAN_PLUGIN_DATA_DIR'])
     sys.stdin.reconfigure(encoding='utf-8')
     sys.stdout.reconfigure(encoding='utf-8')
     bridge = Bridge(os.environ['PAN_PLUGIN_DATA_DIR'])

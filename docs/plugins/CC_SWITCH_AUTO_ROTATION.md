@@ -4,11 +4,25 @@ Current candidate: quota diagnostics only. Rotation ownership, account UI and re
 
 ## Quota failure and slow-query diagnostics
 
-Bridge helpers use Pan's existing `logging_setup` logger and size/day rotation;
-no separate raw CLI transcript is stored. Look in the configured Pan log
-(default `data/logs/pan.log` and its rotations) for `cc_switch_diagnostic` or
-`cc_switch_sample`. The helper also uses the existing console logging setting;
-diagnostics never enter its JSON-RPC stdout.
+Host-side Bridge calls and `cc_switch_sample` use the existing host logger
+(default `data/logs/pan.log` and its rotations). Stdio helpers write
+`cc_switch_diagnostic` only to `<PAN_PLUGIN_DATA_DIR>/helper-diagnostics.log`
+and `.1` through `.3`; for the default plugin directory this is
+`data/plugins/cc-switch-bridge/helper-diagnostics.log`. Helpers never configure,
+open or rotate the host Pan log and never emit diagnostics to RPC stdout/stderr.
+No raw CLI transcript is stored.
+
+The helper sink reuses the existing session-error cross-process lock and
+`logging_setup.rotate_whole_file` primitive, holding the lock across size check,
+rotation and append. Each append closes its active descriptor before releasing
+the lock. The active file is limited to 256 KiB and three backups; oversized
+records are dropped, and a failed rotation drops the new record rather than
+appending past the size limit. Lock/write/format failures are best effort and
+never replace query results. Lock acquisition can add the existing bounded wait
+(up to one second for Windows mutex contention; POSIX lock open/acquisition
+have their existing bounds). Failed writes or external filesystem edits may
+lose a diagnostic; this sink does not guarantee lossless delivery. It uses no
+long-lived descriptor shared with another process.
 
 `request` is a locally generated random diagnostic id, not an account id or an
 upstream request id. It groups CLI version/command events in one Bridge request.
@@ -20,7 +34,8 @@ Events include a fixed operation/phase, elapsed milliseconds, safe code and
 CLI exit code when observed. Fast successful reads are silent; successful CLI
 calls or samples taking at least two seconds produce a `slow` event. Failures
 include bridge-lock admission, exhausted budget, CLI spawn/timeout/nonzero exit,
-JSON parsing, unavailable quota, strict quota validation, normalization and cache
+JSON parsing, incompatible version contracts, malformed read-only catalog/managed
+metadata, quota identity mismatch, unavailable quota, strict quota validation, normalization and cache
 read/write errors. Samples report failed/skipped query counts without provider
 ids. Existing silent cache recovery and unknown sample results are unchanged.
 
@@ -50,3 +65,22 @@ managed OAuth quota queries can refresh and persist credentials inside the CLI.
 Detailed CLI timing would require an external change: fixed stage/status codes
 and durations for admission, IPC, token refresh and HTTP, with no payloads or
 account ids. Such an external change is outside this Bridge diagnostics patch.
+
+
+The malformed/identity diagnostics describe existing validation paths only:
+`catalog_validation/invalid_catalog_shape`,
+`managed_validation/invalid_managed_shape`,
+`quota_validation/quota_identity_mismatch`,
+`quota_normalize/invalid_quota_shape`, and
+`version_validation/cli_incompatible`. They add no new input rejection or result
+validation. Nested Panel auth/list shapes, settings parsing and individual
+`window_sample` validation exceptions do not all have dedicated codes; sample
+summaries retain the existing unknown result and failed/skipped counts. A
+malformed RPC envelope outside the helper request handler is also outside this
+quota diagnostics change. Those limits must not be interpreted as full failure
+coverage.
+
+The regression gate includes simultaneous real isolated helper processes, a
+host log descriptor held open throughout helper writes, small-threshold rotation,
+closed active-file handles, and log format/lock/rotation/write failures. Single
+helper stdout validation alone is insufficient to validate a shared log sink.

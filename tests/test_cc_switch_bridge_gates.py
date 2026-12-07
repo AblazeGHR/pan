@@ -401,29 +401,48 @@ def test_sample_fast_known_success_silent(tmp_path, caplog):
 
 
 
-def test_helper_subprocess_writes_rotated_log_without_rpc_pollution(tmp_path):
+@pytest.mark.parametrize('max_bytes', [65536, 512])
+def test_helper_subprocess_writes_rotated_log_without_rpc_pollution(tmp_path, max_bytes):
     import os
     import subprocess
+    import logging
+    from concurrent.futures import ThreadPoolExecutor
     directory=tmp_path/'plugin';directory.mkdir()
     (directory/'settings.json').write_text(json.dumps({'executable':str(tmp_path/'private-missing-cli')}),encoding='utf-8')
-    log_path=tmp_path/'diagnostics.log'
+    host_path=tmp_path/'pan.log'
     cfg=tmp_path/'fixture-config.json'
-    cfg.write_text(json.dumps({'logging':{'file':str(log_path),'console':True,'max_bytes':1024,'backup_count':2}}),encoding='utf-8')
-    # Patch config path only in this owned child, before helper logging setup.
-    script = "from pathlib import Path; from packages.core import config; config.CONFIG_FILE=Path(__import__('sys').argv[1]); from packages.cc_switch_bridge.provider import main; main()"
+    cfg.write_text(json.dumps({'logging':{'file':str(host_path),'console':True,'max_bytes':128,'backup_count':2}}),encoding='utf-8')
+    script = "from pathlib import Path; from packages.core import config; config.CONFIG_FILE=Path(__import__('sys').argv[1]); from packages.cc_switch_bridge import provider; provider.HELPER_LOG_MAX_BYTES=int(__import__('sys').argv[2]); provider.Bridge._lock=lambda self:__import__('contextlib').nullcontext(); provider.main()"
     env={k:v for k,v in os.environ.items() if not k.upper().startswith('PAN_')}
     env['PAN_PLUGIN_DATA_DIR']=str(directory)
     request={'jsonrpc':'2.0','id':1,'method':'capability.invoke','params':{'operation':'panel_list','arguments':{'app':'codex'}}}
-    child=subprocess.run([sys.executable,'-c',script,str(cfg)],input=json.dumps(request)+'\n',
-        text=True,encoding='utf-8',capture_output=True,env=env,cwd=REPO_ROOT,timeout=15)
-    assert child.returncode==0
-    reply=json.loads(child.stdout)
-    assert reply['id']==1 and reply['result']['isError'] is True
-    assert 'cc_switch_diagnostic' not in child.stdout
-    saved=log_path.read_text('utf-8')
-    assert 'phase=cli_spawn' in saved and 'code=cli_unavailable' in saved
-    assert 'private-missing-cli' not in saved+child.stderr
-    assert 'Traceback' not in saved+child.stderr
+    command=[sys.executable,'-c',script,str(cfg),str(max_bytes)]
+    def run_child(_):
+        child=subprocess.run(command,input=(json.dumps(request)+'\n')*8,
+            text=True,encoding='utf-8',capture_output=True,env=env,cwd=REPO_ROOT,timeout=30)
+        assert child.returncode==0
+        replies=[json.loads(line) for line in child.stdout.splitlines()]
+        assert len(replies)==8 and all(r['id']==1 and r['result']['isError'] for r in replies)
+        assert not child.stderr and 'cc_switch_diagnostic' not in child.stdout
+    # A real host-owned descriptor stays open throughout all helper writes.
+    host=logging.FileHandler(host_path,encoding='utf-8')
+    record=logging.LogRecord('host',logging.WARNING,'',0,'host-only',(),None)
+    try:
+        host.emit(record)
+        with ThreadPoolExecutor(max_workers=4) as pool:list(pool.map(run_child,range(4)))
+        host.emit(record)
+        assert host_path.read_text('utf-8')=='host-only\nhost-only\n'
+        assert not list(tmp_path.glob('pan.log.*'))
+    finally:host.close()
+    files=[p for p in directory.glob('helper-diagnostics.log*') if p.suffix!='.lock']
+    assert 1<=len(files)<=4
+    assert all(p.stat().st_size<=max_bytes for p in files)
+    lines=[line for p in files for line in p.read_text('utf-8').splitlines()]
+    assert lines and all('phase=cli_spawn' in line and 'code=cli_unavailable' in line for line in lines)
+    if max_bytes==65536:assert len(lines)==32
+    else:assert (directory/'helper-diagnostics.log.3').exists()
+    assert all('private-missing-cli' not in line and 'Traceback' not in line for line in lines)
+
 
 
 def test_bridge_lock_failure_diagnostic_does_not_log_exception(tmp_path, caplog):
@@ -456,3 +475,117 @@ def test_quota_normalization_and_cache_failures_safe(tmp_path, monkeypatch, capl
     with pytest.raises(OSError):bridge._quota('codex','p-a')
     assert 'code=cache_write_failed' in caplog.text
     assert 'fixture-secret' not in caplog.text
+
+
+@pytest.mark.parametrize('operation,raw,phase,code', [
+    ('managed', [], 'managed_validation', 'invalid_managed_shape'),
+    ('list', {'providers':['fixture-secret']}, 'catalog_validation', 'invalid_catalog_shape'),
+    ('quota', {'providerId':'fixture-secret','app':'codex'}, 'quota_validation', 'quota_identity_mismatch'),
+    ('quota', {'providerId':'p-a','app':'codex','result':['fixture-secret']}, 'quota_normalize', 'invalid_quota_shape'),
+])
+def test_read_only_malformed_and_identity_diagnostics(tmp_path, caplog, operation, raw, phase, code):
+    bridge=Bridge(tmp_path,runner=lambda *a,**k:raw)
+    arguments={'app':'codex',**({'id':'p-a'} if operation=='quota' else {})}
+    with pytest.raises((ValueError,AttributeError)):bridge.read_only(operation,arguments)
+    assert f'phase={phase}' in caplog.text and f'code={code}' in caplog.text
+    assert 'fixture-secret' not in caplog.text
+
+
+@pytest.mark.parametrize('failure',['mkdir','lock','rotation','write'])
+def test_helper_sink_failures_do_not_affect_query(tmp_path,monkeypatch,failure):
+    from packages.cc_switch_bridge import provider as module
+    from packages.core import session_error_log,logging_setup
+    import logging
+    logger=module.log
+    previous=(logger.handlers,logger.propagate,logger.level)
+    lock_logger=logging.getLogger('packages.core.session_error_log')
+    lock_previous=(lock_logger.handlers,lock_logger.propagate)
+    module.setup_helper_diagnostics(tmp_path)
+    handler=logger.handlers[0]
+    try:
+        def broken(*args,**kwargs):raise OSError('fixture-secret-write')
+        if failure=='mkdir':monkeypatch.setattr(Path,'mkdir',broken)
+        if failure=='lock':monkeypatch.setattr(session_error_log,'_cross_process_lock',broken)
+        if failure=='rotation':
+            handler.path.write_bytes(b'x'*512)
+            monkeypatch.setattr(module,'HELPER_LOG_MAX_BYTES',512)
+            monkeypatch.setattr(logging_setup,'rotate_whole_file',lambda *args:False)
+        if failure=='write':monkeypatch.setattr(Path,'open',broken)
+        bridge=Bridge(tmp_path,runner=FakeCli())
+        # Exercise a diagnostic inside a successful request with a corrupt
+        # normalized quota fixture that returns unknown without raising.
+        raw={'providerId':'p-a','app':'codex','status':'query_failed','available':False}
+        bridge.runner=lambda *args,**kwargs:raw
+        assert bridge.read_only('quota',{'app':'codex','id':'p-a'})['quota']['status']=='unknown'
+        if failure=='rotation':assert handler.path.stat().st_size==512
+    finally:
+        logger.handlers,logger.propagate,logger.level=previous
+        lock_logger.handlers,lock_logger.propagate=lock_previous
+
+
+def test_helper_append_closes_active_handle(tmp_path):
+    from packages.cc_switch_bridge.provider import HelperDiagnosticHandler
+    import logging
+    handler=HelperDiagnosticHandler(tmp_path)
+    handler.emit(logging.LogRecord('fixture',logging.WARNING,'',0,'safe fixture',(),None))
+    moved=tmp_path/'moved.log'
+    handler.path.rename(moved)
+    assert moved.read_text('utf-8').endswith('safe fixture\n')
+
+
+
+@pytest.mark.parametrize('sink_failure',['format','lock_warning'])
+def test_helper_subprocess_sink_failure_preserves_successful_rpc(tmp_path,sink_failure):
+    import os
+    import subprocess
+    directory=tmp_path/'plugin';directory.mkdir()
+    script = """
+import sys
+from pathlib import Path
+from packages.cc_switch_bridge import provider
+class BrokenHandler(provider.HelperDiagnosticHandler):
+    def format(self, record):
+        raise OSError('fixture-secret-cookie?token=private')
+if sys.argv[1]=='format':
+    provider.HelperDiagnosticHandler=BrokenHandler
+else:
+    from packages.core import session_error_log
+    class FailedLock:
+        acquired=False
+        def __init__(self,*args):pass
+        def __enter__(self):
+            session_error_log._LOG.warning('fixture-secret-cookie?token=private')
+            return self
+        def __exit__(self,*args):pass
+    session_error_log._cross_process_lock=FailedLock
+original=provider.Bridge._invoke
+def invoke(self, operation, arguments):
+    provider.diagnostic(self._diagnostic_id,'quota','quota_validation',provider.time.monotonic(),'quota_unknown')
+    return {'status':'unknown'}
+provider.Bridge._invoke=invoke
+provider.main()
+"""
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith('PAN_')}
+    env['PAN_PLUGIN_DATA_DIR']=str(directory)
+    request={'jsonrpc':'2.0','id':7,'method':'capability.invoke','params':{'operation':'panel_quota','arguments':{'app':'codex','id':'private-account'}}}
+    child=subprocess.run([sys.executable,'-c',script,sink_failure],input=json.dumps(request)+'\n',
+        text=True,encoding='utf-8',capture_output=True,env=env,cwd=REPO_ROOT,timeout=15)
+    assert child.returncode==0 and not child.stderr
+    result=json.loads(child.stdout)['result']
+    assert result['isError'] is False and result['structuredContent']=={'status':'unknown'}
+    assert 'fixture-secret' not in child.stdout and 'private-account' not in child.stdout
+    assert not (directory/'helper-diagnostics.log').exists()
+
+
+def test_version_and_listing_shape_failures_diagnosed(tmp_path,monkeypatch,caplog):
+    from packages.cc_switch_bridge import provider as module
+    bridge=Bridge(tmp_path)
+    monkeypatch.setenv('PAN_CC_SWITCH_CLI','fixture-private-path')
+    monkeypatch.setattr(bridge,'_call_cli',lambda *args,**kwargs:{'contract':'fixture-secret-invalid'})
+    with pytest.raises(ValueError):bridge._run(['--app','codex','provider','list','--json'])
+    assert 'phase=version_validation' in caplog.text and 'code=cli_incompatible' in caplog.text
+    caplog.clear()
+    bridge.runner=lambda *args,**kwargs:[]
+    with pytest.raises(ValueError):bridge.listing('codex')
+    assert 'phase=catalog_validation' in caplog.text and 'code=invalid_catalog_shape' in caplog.text
+    assert 'fixture-secret' not in caplog.text and 'fixture-private' not in caplog.text
