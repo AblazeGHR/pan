@@ -674,6 +674,22 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
   const sweepSuppressClickRef = useRef(false);
   const sweepSuppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // ── Normal-mode hold → Select entry anchor ──
+  // Entering Select re-renders the list (hidden Sessions appear, the checkbox
+  // and the selection bar change the layout), so the card that was under the
+  // pointer moves away. Remember the pressed Session + the pointer offset
+  // inside it, then re-park that same card under the pointer once React has
+  // committed the new layout.
+  const selectAnchorRef = useRef<{
+    sessionId: string;
+    pointerY: number;
+    /** Pointer offset from the card's top edge, preserved on re-layout. */
+    offsetY: number;
+  } | null>(null);
+  // Set only when the correction hit a scroll boundary and the pointer is
+  // still outside the origin card. A sweep must not toggle the rows that were
+  // left under the pointer until it reaches the origin again.
+  const sweepResumeCardIdRef = useRef<string | null>(null);
   const ghostRef = useRef<HTMLDivElement | null>(null);
   // Last pointer position, re-applied when the ghost mounts mid-drag.
   const ghostPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -687,6 +703,54 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
   useEffect(() => {
     filteredRef.current = filtered;
   }, [filtered]);
+
+  /** The card currently rendered for a stable Session id (never a placeholder). */
+  const findRenderedCard = useCallback((id: string) => {
+    const cards = listRef.current?.querySelectorAll<HTMLElement>('[data-session-card-id]');
+    for (const el of cards ?? []) {
+      if (el.dataset.sessionCardId === id) return el;
+    }
+    return null;
+  }, []);
+
+  // Post-commit correction for the normal-mode hold that enters Select: put the
+  // pressed Session back under the pointer at the same intra-card offset. Only
+  // the list's own scroll container is adjusted (never the page), the jump is
+  // instant, and a clamped correction arms the sweep guard below.
+  useLayoutEffect(() => {
+    const anchor = selectAnchorRef.current;
+    if (!anchor) return;
+    selectAnchorRef.current = null;
+    if (!multiSelectMode) return;
+    const origin = findRenderedCard(anchor.sessionId);
+    if (!origin) return;
+    const cardRect = origin.getBoundingClientRect();
+    // The card height can change with Select affordances; keep the saved
+    // offset inside the card so the pointer never slips out of it.
+    const offsetY = Math.max(0, Math.min(anchor.offsetY, cardRect.height - 1));
+    const container = findScrollableAncestor(listRef.current);
+    if (container) {
+      const delta = cardRect.top + offsetY - anchor.pointerY;
+      if (Math.abs(delta) >= 0.5) {
+        const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        const next = Math.max(0, Math.min(maxScrollTop, container.scrollTop + delta));
+        // A CSS `scroll-behavior: smooth` would animate a scrollTop assignment;
+        // the correction must land before the next paint.
+        const previousBehavior = container.style.scrollBehavior;
+        container.style.scrollBehavior = 'auto';
+        container.scrollTop = next;
+        container.style.scrollBehavior = previousBehavior;
+      }
+    }
+    // Re-measure after the (possibly clamped) scroll. A scrollable list that
+    // still could not park the origin (it hit a boundary) leaves the pointer
+    // over another row: arm the sweep guard so the auto-scroll artifact is
+    // never turned into a selection. A list with no scroller at all keeps the
+    // pre-existing sweep semantics untouched.
+    const settled = origin.getBoundingClientRect();
+    const pointerOnOrigin = anchor.pointerY >= settled.top && anchor.pointerY <= settled.bottom;
+    sweepResumeCardIdRef.current = container && !pointerOnOrigin ? anchor.sessionId : null;
+  }, [multiSelectMode, findRenderedCard]);
 
   const clearDragFeedback = useCallback(() => {
     setCenterTargetId(null);
@@ -772,6 +836,7 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
     window.removeEventListener('pointercancel', windowSweepEnd);
     const press = sweepPressRef.current;
     sweepPressRef.current = null;
+    sweepResumeCardIdRef.current = null;
     if (!press?.active) return;
     // A sweep/hold can end with a click on the press-origin card; that click
     // must not open it. Keep the guard briefly, like the drag-release guard.
@@ -795,6 +860,23 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
       if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < DRAG_START_THRESHOLD_PX) return;
       press.active = true;
       sweepSuppressClickRef.current = true;
+    }
+    // A clamped Select-entry correction can leave the pointer over a row the
+    // user never chose. Ignore motion until it reaches the origin card again,
+    // then resume the normal sweep from there (the origin is already toggled).
+    const resumeId = sweepResumeCardIdRef.current;
+    if (resumeId) {
+      const originEl = findRenderedCard(resumeId);
+      press.lastY = e.clientY;
+      if (!originEl) {
+        sweepResumeCardIdRef.current = null;
+      } else {
+        const rect = originEl.getBoundingClientRect();
+        if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          sweepResumeCardIdRef.current = null;
+        }
+      }
+      return;
     }
     toggleSweepSelection([press.id, ...collectCardIdsAlong(e.clientX, press.lastY, e.clientY)]);
     press.lastY = e.clientY;
@@ -821,6 +903,9 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
         sweepSuppressTimerRef.current = null;
       }
       sweepSuppressClickRef.current = false;
+      // Any new gesture starts without a pending Select-entry correction.
+      selectAnchorRef.current = null;
+      sweepResumeCardIdRef.current = null;
       sweepPressRef.current = {
         x: e.clientX,
         y: e.clientY,
@@ -835,8 +920,17 @@ export function SessionList({ onSessionClick, onSessionMenu }: SessionListProps)
           const press = sweepPressRef.current;
           if (!press || !cardEl?.isConnected) return;
           const store = useSessionStore.getState();
-          if (!store.multiSelectMode) store.toggleMultiSelect(id);
-          else if (!store.selectedIds.has(id)) store.toggleSelection(id);
+          if (!store.multiSelectMode) {
+            // Measure the pressed card in the pre-Select layout: the pointer
+            // offset is what must survive the re-layout.
+            const rect = cardEl.getBoundingClientRect();
+            selectAnchorRef.current = {
+              sessionId: id,
+              pointerY: press.y,
+              offsetY: press.y - rect.top,
+            };
+            store.toggleMultiSelect(id);
+          } else if (!store.selectedIds.has(id)) store.toggleSelection(id);
           // Entering Select already selected the origin; movement must not undo it.
           press.processedIds.add(id);
           press.active = true;

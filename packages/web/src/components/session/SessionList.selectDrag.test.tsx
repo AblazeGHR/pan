@@ -9,7 +9,7 @@
 // SessionList.drag.realBackend.test.tsx so these assertions cover the
 // production (non-mock) branch.
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, fireEvent, act, waitFor } from '@testing-library/react';
+import { render, fireEvent, act, cleanup, waitFor } from '@testing-library/react';
 import { SessionList } from './SessionList';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUIStore } from '@/stores/uiStore';
@@ -434,3 +434,189 @@ describe('SessionList select-mode selection drag', () => {
     }
   });
 });
+
+// Entering Select from a normal-mode hold re-renders the list (hidden
+// Sessions appear, the checkbox + selection bar change the layout). The card
+// that was pressed must end up under the pointer again at the same intra-card
+// offset, by scrolling ONLY the list's own container — and a clamped
+// correction must never let the following sweep toggle a row the pointer was
+// merely left over.
+describe('SessionList normal-mode hold re-parks the pressed Session', () => {
+  // Deterministic geometry: Select reveals two hidden cards ABOVE the origin.
+  const NORMAL_LAYOUT: Record<string, number> = { A: 0, B: 64, C: 128, D: 192 };
+  const SELECT_LAYOUT: Record<string, number> = {
+    H1: 0, H2: 64, A: 128, B: 192, C: 256, D: 320,
+  };
+  let scrollTop = 0;
+  let scrollHeight = 384;
+  let clientHeight = 300;
+
+  function stubAnchoredRects() {
+    rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        const id = this.dataset?.sessionCardId;
+        if (!id) return { ...NULL_RECT };
+        const map = useSessionStore.getState().multiSelectMode ? SELECT_LAYOUT : NORMAL_LAYOUT;
+        const layoutTop = map[id];
+        if (layoutTop === undefined) return { ...NULL_RECT };
+        const top = layoutTop - scrollTop;
+        return { ...NULL_RECT, top, bottom: top + CARD_H, height: CARD_H, width: 300, right: 300, y: top };
+      });
+  }
+
+  function makeScrollable(container: HTMLElement) {
+    container.style.overflowY = 'auto';
+    Object.defineProperty(container, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = value;
+      },
+    });
+    Object.defineProperty(container, 'scrollHeight', {
+      configurable: true,
+      get: () => scrollHeight,
+    });
+    Object.defineProperty(container, 'clientHeight', {
+      configurable: true,
+      get: () => clientHeight,
+    });
+  }
+
+  function pressWithMouse(el: HTMLElement, x: number, y: number) {
+    const event = new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: x, clientY: y });
+    Object.defineProperty(event, 'pointerType', { value: 'mouse' });
+    act(() => {
+      el.dispatchEvent(event);
+    });
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    useAppSettingsStore.setState({ ...DEFAULT_SETTINGS, loaded: true, showGroupBy: true });
+    scrollTop = 0;
+    scrollHeight = 384;
+    clientHeight = 300;
+    useSessionStore.setState({
+      sessions: [
+        mk('H1', 'Hidden one', { updatedAt: '2026-01-06T00:00:00.000Z' }),
+        mk('H2', 'Hidden two', { updatedAt: '2026-01-05T00:00:00.000Z' }),
+        mk('A', 'Alpha', { updatedAt: '2026-01-04T00:00:00.000Z' }),
+        mk('B', 'Bravo', { updatedAt: '2026-01-03T00:00:00.000Z' }),
+        mk('C', 'Charlie', { updatedAt: '2026-01-02T00:00:00.000Z' }),
+        mk('D', 'Delta', { updatedAt: '2026-01-01T00:00:00.000Z' }),
+      ],
+      currentSessionId: null,
+      multiSelectMode: false,
+      selectedIds: new Set<string>(),
+      sessionsLoading: false,
+      currentMessages: [],
+      hasMoreMessages: false,
+      historyLoading: false,
+      initialLoading: false,
+      historyLoadEnd: 0,
+      _loadSeq: 0,
+      _sessionWsTouchedSeq: {},
+    });
+    useUIStore.setState({
+      groupBy: 'none',
+      sortBy: 'recent',
+      customOrder: [],
+      searchQuery: '',
+      specialFilters: new Set(),
+      hiddenSessionIds: new Set(['H1', 'H2']),
+      collapsedGroups: new Set(),
+      toastQueue: [],
+    });
+    stubAnchoredRects();
+  });
+
+  afterEach(() => {
+    // These tests keep a press alive across window-level listeners; unmount so
+    // a later test's pointer events cannot reach a stale list instance.
+    cleanup();
+    rectSpy?.mockRestore();
+    rectSpy = null;
+  });
+
+  it('scrolls only the list container to put the origin back under the same offset', () => {
+    vi.useFakeTimers();
+    try {
+      // A list taller than the viewport, so the full 128px correction fits.
+      scrollHeight = 600;
+      const { container } = render(<SessionList />);
+      makeScrollable(container);
+      const scrollIntoView = 'scrollIntoView' in Element.prototype
+        ? vi.spyOn(Element.prototype, 'scrollIntoView')
+        : null;
+
+      // B sits at 64..128 in normal mode; hold 36px into it.
+      pressWithMouse(card(container, 'B'), 10, 100);
+      act(() => vi.advanceTimersByTime(500));
+
+      expect(useSessionStore.getState().multiSelectMode).toBe(true);
+      expect(selected()).toEqual(['B']);
+      // Hidden cards appearing above shift B by 128px; only the list scrolls.
+      expect(scrollTop).toBe(128);
+      expect(window.scrollY).toBe(0);
+      expect(document.documentElement.scrollTop).toBe(0);
+      expect(scrollIntoView?.mock.calls.length ?? 0).toBe(0);
+
+      const parked = card(container, 'B').getBoundingClientRect();
+      expect(parked.top + 36).toBe(100);
+
+      // The sweep starts from the parked pointer: only rows it crosses toggle.
+      pointerMove(10, 170);
+      expect(selected()).toEqual(['B', 'C']);
+      pointerUp();
+      expect(scrollTop).toBe(128);
+      scrollIntoView?.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clamps at the scroll boundary and never sweeps the row left under the pointer', () => {
+    vi.useFakeTimers();
+    try {
+      // Fixed 300px viewport over 384px of cards: only 84px of scroll exists.
+      scrollHeight = 384;
+      clientHeight = 300;
+      const { container } = render(<SessionList />);
+      makeScrollable(container);
+
+      // Hold 16px into B (64..128); the correction wants 128px of scroll.
+      pressWithMouse(card(container, 'B'), 10, 80);
+      act(() => vi.advanceTimersByTime(500));
+
+      expect(selected()).toEqual(['B']);
+      expect(scrollTop).toBe(84); // clamped, not thrown to an impossible offset
+      // B is now at 108..172: the pointer (80) sits over A — the card above.
+      expect(card(container, 'B').getBoundingClientRect().top).toBe(108);
+
+      pointerMove(10, 90); // still over A: motion is ignored, A must not toggle
+      expect(selected()).toEqual(['B']);
+
+      pointerMove(10, 115); // back inside the origin card: guard released
+      expect(selected()).toEqual(['B']);
+
+      pointerMove(10, 175); // crosses Charlie normally from here on
+      expect(selected()).toEqual(['B', 'C']);
+      pointerUp();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves toolbar / programmatic Select entry untouched', () => {
+    const { container } = render(<SessionList />);
+    makeScrollable(container);
+    act(() => {
+      useSessionStore.setState({ multiSelectMode: true, selectedIds: new Set(['A']) });
+    });
+    expect(scrollTop).toBe(0);
+    expect(selected()).toEqual(['A']);
+  });
+});
+

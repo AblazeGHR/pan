@@ -576,6 +576,250 @@ try {
     report.viewports[viewport.name] = result;
     await context.close();
   }
+  // ── 12) Normal-mode hold on a list that re-flows when Select opens ──
+  // Entering Select surfaces hidden Sessions and adds the selection bar, so the
+  // pressed card moves. The fix must re-park that same Session (by stable id)
+  // under the pointer, preserving the intra-card offset, by scrolling only the
+  // list — and the sweep that follows must not touch rows it merely passed.
+  {
+    const anchorFixture = () => {
+      const base = Date.UTC(2026, 1, 20);
+      const mk = (id, name, minutesAgo) => ({
+        id,
+        name,
+        updatedAt: new Date(base - minutesAgo * 60_000).toISOString(),
+        panAccess: {},
+        mcpServers: [],
+      });
+      const sessions = [];
+      for (let i = 0; i < 10; i += 1) sessions.push(mk(`s${i}`, `Session ${i}`, i));
+      // Hidden rows sort between s9 and s10; Select reveals them above s10.
+      for (let i = 0; i < 3; i += 1) sessions.push(mk(`h${i}`, `Hidden ${i}`, 9.5 + i * 0.1));
+      for (let i = 10; i < 24; i += 1) sessions.push(mk(`s${i}`, `Session ${i}`, i + 3));
+      return { sessions, failPatchFor: null, pinRevision: 0 };
+    };
+
+    const scrollOf = () =>
+      card(page, 's10').evaluate((cardEl) => {
+        const cardTop = cardEl.getBoundingClientRect().top;
+        let el = cardEl.parentElement;
+        while (el && !(getComputedStyle(el).overflowY === 'auto' && el.scrollHeight > el.clientHeight)) {
+          el = el.parentElement;
+        }
+        return el
+          ? { found: true, scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, cardTop }
+          : { found: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0, cardTop };
+      });
+
+    state = anchorFixture();
+    report.requests.length = 0;
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    const pageErrors = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await installApiStubs(page, 'anchor');
+    await page.goto(`${BASE}/react/`, { waitUntil: 'domcontentloaded' });
+    await page.evaluate(() => {
+      localStorage.clear();
+      localStorage.setItem('pan:dragEnabled', 'true');
+      localStorage.setItem('pan:hiddenSessions', JSON.stringify(['h0', 'h1', 'h2']));
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await card(page, 's0').waitFor({ state: 'visible', timeout: 15000 });
+
+    // Activate a Session first so "release must not open" is observable.
+    await card(page, 's0').click();
+    assert.equal(await activeId(page), 's0');
+
+    // Put the origin low in the viewport; disable native scroll anchoring so
+    // the reflow the fix targets is observable instead of auto-corrected.
+    await card(page, 's10').evaluate((cardEl) => {
+      let el = cardEl.parentElement;
+      while (el && !(getComputedStyle(el).overflowY === 'auto' && el.scrollHeight > el.clientHeight)) {
+        el = el.parentElement;
+      }
+      if (!el) throw new Error('expected a scrollable session list');
+      const c = el.getBoundingClientRect();
+      el.scrollTop += cardEl.getBoundingClientRect().top - c.top - 300;
+      el.style.overflowAnchor = 'none';
+    });
+    const before = await scrollOf();
+    assert.equal(before.found, true);
+    assert.ok(before.scrollHeight > before.clientHeight);
+    const pageScrollBefore = await page.evaluate(() => ({
+      window: window.scrollY,
+      document: document.scrollingElement.scrollTop,
+    }));
+
+    const cardBox = await card(page, 's10').boundingBox();
+    const titleBox = await card(page, 's10').getByTestId('session-preview-line').boundingBox();
+    const pointer = { x: cardBox.x + cardBox.width * 0.35, y: titleBox.y + titleBox.height / 2 };
+    const offsetY = pointer.y - cardBox.y;
+    await page.mouse.move(pointer.x, pointer.y);
+    await page.mouse.down();
+    await page.waitForTimeout(650);
+    assert.match(await selectionCount(page), /^1 selected/);
+    assert.equal(await card(page, 's10').locator('input').isChecked(), true);
+
+    const after = await scrollOf();
+    const hit = await page.evaluate(({ x, y }) => {
+      const el = document.elementFromPoint(x, y);
+      return el?.closest('[data-session-card-id]')?.getAttribute('data-session-card-id') ?? null;
+    }, pointer);
+    const pageScrollAfter = await page.evaluate(() => ({
+      window: window.scrollY,
+      document: document.scrollingElement.scrollTop,
+    }));
+
+    // 1. Real layout reflow happened: hidden rows are now rendered.
+    assert.ok(after.scrollHeight > before.scrollHeight, 'Select must re-flow the list');
+    // 2. Only the list scrolled, and it scrolled just enough to re-park the
+    //    origin at the SAME intra-card offset under the pointer.
+    assert.ok(after.scrollTop > before.scrollTop, 'expected a corrective list scroll');
+    assert.ok(Math.abs(after.cardTop + offsetY - pointer.y) <= 1,
+      `origin did not re-park: offset ${after.cardTop + offsetY - pointer.y}`);
+    assert.deepEqual(pageScrollAfter, pageScrollBefore, 'the page itself must not scroll');
+    assert.equal(hit, 's10', 'the pressed Session must be under the pointer again');
+    report.anchorScroll = {
+      scrollTopDelta: after.scrollTop - before.scrollTop,
+      scrollHeightDelta: after.scrollHeight - before.scrollHeight,
+      residual: Math.round(after.cardTop + offsetY - pointer.y),
+      pageScroll: pageScrollAfter,
+    };
+
+    // 3. Retracing a few pixels must not toggle anything new.
+    await page.mouse.move(pointer.x, pointer.y + 5, { steps: 3 });
+    await page.mouse.move(pointer.x, pointer.y, { steps: 3 });
+    assert.match(await selectionCount(page), /^1 selected/);
+
+    // 4. A real sweep onto the next card still works and selects only the two
+    //    rows the pointer crossed.
+    const nextId = await page.locator('[data-session-card-id]').evaluateAll((cards) => {
+      const index = cards.findIndex((el) => el.getAttribute('data-session-card-id') === 's10');
+      return cards[index + 1]?.getAttribute('data-session-card-id') ?? null;
+    });
+    assert.ok(nextId);
+    const nextBox = await card(page, nextId).boundingBox();
+    await page.mouse.move(nextBox.x + nextBox.width / 2, nextBox.y + nextBox.height / 2, { steps: 10 });
+    await page.mouse.move(pointer.x, pointer.y, { steps: 10 });
+    assert.match(await selectionCount(page), /^2 selected/);
+    assert.equal(await card(page, 's10').locator('input').isChecked(), true);
+    assert.equal(await card(page, nextId).locator('input').isChecked(), true);
+    await page.mouse.up();
+    assert.equal(await activeId(page), 's0', 'hold release must not open');
+    assert.match(await selectionCount(page), /^2 selected/);
+    assert.equal(await page.locator('[data-drag-ghost]').count(), 0, 'hold must not start a drag');
+    assert.equal(requestsOf('POST', '/api/sessions/order').length, 0);
+    report.anchorSweep = { neighbor: nextId, selection: 2, releaseOpened: false };
+
+    assert.deepEqual(pageErrors, [], `anchor: page errors: ${pageErrors.join('; ')}`);
+    await page.screenshot({ path: path.join(OUT, 'hold-anchor-scroll.png') });
+    await context.close();
+  }
+
+  // ── 13) Clamped correction at the end of a scrollable list ──
+  // The Select bar pushes the list content down. With the list viewport pinned
+  // (a resizable/constrained sidebar) the scroll range cannot grow, so the
+  // correction clamps at the scroll end and the pointer is left over the row
+  // above the origin. Sweeping must ignore that row until the pointer reaches
+  // the origin, then behave normally.
+  {
+    const base = Date.UTC(2026, 3, 20);
+    state = {
+      sessions: Array.from({ length: 12 }, (_, i) => ({
+        id: `a${i}`,
+        name: `Row ${i}`,
+        updatedAt: new Date(base - i * 60_000).toISOString(),
+        panAccess: {},
+        mcpServers: [],
+      })),
+      failPatchFor: null,
+      pinRevision: 0,
+    };
+    report.requests.length = 0;
+    const context = await browser.newContext({ viewport: { width: 1440, height: 560 } });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    const pageErrors = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await installApiStubs(page, 'anchor-clamped');
+    await page.goto(`${BASE}/react/`, { waitUntil: 'domcontentloaded' });
+    await page.evaluate(() => {
+      localStorage.clear();
+      localStorage.setItem('pan:dragEnabled', 'true');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await card(page, 'a0').waitFor({ state: 'visible', timeout: 15000 });
+    await card(page, 'a0').click();
+    assert.equal(await activeId(page), 'a0');
+
+    // Pin the list viewport so the Select bar cannot grow the scroll range,
+    // then scroll to the very end: the correction has nowhere to go.
+    const pinned = await card(page, 'a10').evaluate((cardEl) => {
+      let el = cardEl.parentElement;
+      while (el && !(getComputedStyle(el).overflowY === 'auto' && el.scrollHeight > el.clientHeight)) {
+        el = el.parentElement;
+      }
+      if (!el) throw new Error('expected a scrollable session list');
+      const height = el.clientHeight - 60;
+      el.style.flex = 'none';
+      el.style.height = `${height}px`;
+      el.scrollTop = el.scrollHeight;
+      return { height, scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+    });
+    assert.ok(pinned.scrollHeight > pinned.clientHeight);
+    assert.ok(pinned.scrollTop > 0);
+
+    const cardBox = await card(page, 'a10').boundingBox();
+    const previewBox = await card(page, 'a10').getByTestId('session-preview-line').boundingBox();
+    const pointer = { x: cardBox.x + cardBox.width * 0.35, y: previewBox.y + previewBox.height / 2 };
+    await page.mouse.move(pointer.x, pointer.y);
+    await page.mouse.down();
+    await page.waitForTimeout(650);
+    assert.match(await selectionCount(page), /^1 selected/);
+    assert.equal(await card(page, 'a10').locator('input').isChecked(), true);
+
+    const clamped = await page.evaluate(({ x, y }) => {
+      const el = document.elementFromPoint(x, y);
+      const origin = document.querySelector('[data-session-card-id="a10"]').getBoundingClientRect();
+      let scroller = document.querySelector('[data-session-card-id="a10"]').parentElement;
+      while (scroller && !(getComputedStyle(scroller).overflowY === 'auto')) scroller = scroller.parentElement;
+      return {
+        hit: el?.closest('[data-session-card-id]')?.getAttribute('data-session-card-id') ?? null,
+        gap: origin.top - y,
+        scrollTop: scroller?.scrollTop ?? null,
+        windowScroll: window.scrollY,
+        documentScroll: document.scrollingElement.scrollTop,
+      };
+    }, pointer);
+    assert.ok(clamped.gap > 2, `expected a clamped residual, gap ${clamped.gap}`);
+    assert.notEqual(clamped.hit, 'a10');
+    assert.ok(clamped.hit, 'expected a rendered row under the pointer');
+    assert.equal(clamped.windowScroll, 0);
+    assert.equal(clamped.documentScroll, 0);
+
+    // Moving inside the row the pointer was left over must not toggle it.
+    await page.mouse.move(pointer.x, pointer.y + 8, { steps: 3 });
+    assert.match(await selectionCount(page), /^1 selected/);
+    assert.equal(await card(page, clamped.hit).locator('input').isChecked(), false, 'unrelated row must stay untouched');
+
+    // Reaching the origin resumes the normal sweep; the next row then toggles.
+    const originBox = await card(page, 'a10').boundingBox();
+    const neighbourBox = await card(page, 'a11').boundingBox();
+    await page.mouse.move(pointer.x, originBox.y + originBox.height / 2, { steps: 6 });
+    assert.match(await selectionCount(page), /^1 selected/);
+    await page.mouse.move(pointer.x, neighbourBox.y + neighbourBox.height / 2, { steps: 6 });
+    assert.match(await selectionCount(page), /^2 selected/);
+    assert.equal(await card(page, 'a11').locator('input').isChecked(), true);
+    assert.equal(await card(page, clamped.hit).locator('input').isChecked(), false);
+    await page.mouse.up();
+    assert.equal(await activeId(page), 'a0', 'hold release must not open');
+    assert.deepEqual(pageErrors, [], `clamped anchor: page errors: ${pageErrors.join('; ')}`);
+    await page.screenshot({ path: path.join(OUT, 'hold-anchor-clamped.png') });
+    report.anchorClamped = { residual: Math.round(clamped.gap), skippedRow: clamped.hit, selection: 2 };
+    await context.close();
+  }
   report.ok = true;
 } catch (error) {
   report.error = error instanceof Error ? error.stack || error.message : String(error);
