@@ -301,3 +301,158 @@ def test_panel_config_gates_the_agent_projection_end_to_end(manifest, tmp_path):
         finally:
             await host.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('kind,expected', [
+    ('exit', 'cli_failed'), ('transport', 'cli_transport_unknown'),
+    ('lock', 'cli_lock_timeout'), ('pipe', 'cli_pipe_unavailable'),
+    ('timeout', 'cli_timeout'), ('spawn', 'cli_unavailable'),
+    ('json', 'invalid_json'), ('unavailable', 'quota_unavailable'),
+    ('budget', 'budget_exhausted'),
+])
+def test_cli_diagnostics_classify_without_payloads(tmp_path, monkeypatch, caplog, kind, expected):
+    from packages.cc_switch_bridge import provider as module
+    import subprocess
+    import time
+    secret = 'fixture-secret@example.test?token=secret-cookie'
+    bridge = Bridge(tmp_path)
+    stderr = secret
+    if kind in {'transport', 'lock', 'pipe'}:
+        stderr = json.dumps({'error': {
+            'transport': 'GUI quota query transport failed',
+            'lock': 'GUI/CLI lock timed out; command was not executed',
+            'pipe': 'GUI pipe unavailable; no standalone fallback was attempted',
+        }[kind]})
+    def run(*args, **kwargs):
+        assert kwargs['stdin'] == subprocess.DEVNULL
+        if kind == 'timeout':raise subprocess.TimeoutExpired(secret, 1, output=secret, stderr=secret)
+        if kind == 'spawn':raise OSError(secret)
+        payload = {'status': 'query_failed', 'available': False, 'error': secret}
+        return SimpleNamespace(returncode=1 if kind in {'exit','transport','lock','pipe'} else 0,
+            stdout=secret if kind=='json' else json.dumps(payload), stderr=stderr)
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    if kind == 'budget':bridge._deadline=time.monotonic()-1
+    if kind == 'unavailable':
+        assert bridge._call_cli(secret, ['--app','codex','provider','quota',secret,'--json'])['available'] is False
+    else:
+        with pytest.raises(ValueError):
+            bridge._call_cli(secret, ['--app','codex','provider','quota',secret,'--json'])
+    assert f'code={expected}' in caplog.text
+    assert 'operation=quota' in caplog.text
+    assert 'request=' in caplog.text and 'elapsed_ms=' in caplog.text
+    assert secret not in caplog.text
+    assert 'Traceback' not in caplog.text
+
+
+def test_cli_diagnostics_fast_success_silent_slow_success_reported(tmp_path, monkeypatch, caplog):
+    from packages.cc_switch_bridge import provider as module
+    ticks=[100.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda:ticks[0])
+    delay=[0]
+    def run(*args, **kwargs):
+        ticks[0]+=delay[0]
+        return SimpleNamespace(returncode=0, stdout='{"status":"ok","available":true}', stderr='cookie-secret')
+    monkeypatch.setattr(module.subprocess,'run',run)
+    bridge=Bridge(tmp_path)
+    args=['--app','codex','provider','quota','account-secret','--json']
+    assert bridge._call_cli('path-secret',args)['status']=='ok'
+    assert not caplog.records
+    delay[0]=2.1
+    bridge._call_cli('path-secret',args)
+    import re
+    assert 'phase=cli_process' in caplog.text and 'code=slow' in caplog.text
+    assert int(re.search(r'elapsed_ms=(\d+)',caplog.text)[1]) >= 2000
+    assert 'secret' not in caplog.text
+
+
+def test_cli_error_classifier_does_not_infer_http_from_sensitive_text():
+    from packages.cc_switch_bridge.provider import cli_failure_code
+    for raw in ('HTTP 429 token=secret', '{"error":"HTTP 401 https://secret/?token=429"}',
+                '{"error":{"code":401}}', '[]', '{"error":"GUI quota query transport failed secret"}'):
+        assert cli_failure_code(raw)=='cli_failed'
+
+
+def test_sample_unknown_and_budget_skips_have_safe_diagnostics(tmp_path, caplog):
+    import time
+    from packages.automation.quota_provider import sample
+    secret='fixture-private-account'
+    class FakeBridge:
+        def read_only(self, operation, arguments, **kwargs):
+            if operation=='list':
+                return {'currentProviderId':secret,'providers':[{'id':secret,'category':'official'}]}
+            raise RuntimeError('token=fixture-secret')
+    result,snapshot=sample(FakeBridge(),set(),time.time,time.monotonic()+5)
+    assert result['status']=='unknown' and snapshot['status']=='unknown'
+    assert 'failed=1 skipped=0' in caplog.text
+    caplog.clear()
+    sample(FakeBridge(),set(),time.time,time.monotonic()-1)
+    assert 'failed=0 skipped=1' in caplog.text
+    assert secret not in caplog.text and 'fixture-secret' not in caplog.text
+
+
+def test_sample_fast_known_success_silent(tmp_path, caplog):
+    from tests.test_quota_provider_source import injected
+    from packages.automation.quota_provider import sample
+    import time
+    _,bridge,_,_,_,now=injected(tmp_path)
+    result,snapshot=sample(bridge,set(),lambda:now,time.monotonic()+8)
+    assert result['status']==snapshot['status']=='known'
+    assert not caplog.records
+
+
+
+def test_helper_subprocess_writes_rotated_log_without_rpc_pollution(tmp_path):
+    import os
+    import subprocess
+    directory=tmp_path/'plugin';directory.mkdir()
+    (directory/'settings.json').write_text(json.dumps({'executable':str(tmp_path/'private-missing-cli')}),encoding='utf-8')
+    log_path=tmp_path/'diagnostics.log'
+    cfg=tmp_path/'fixture-config.json'
+    cfg.write_text(json.dumps({'logging':{'file':str(log_path),'console':True,'max_bytes':1024,'backup_count':2}}),encoding='utf-8')
+    # Patch config path only in this owned child, before helper logging setup.
+    script = "from pathlib import Path; from packages.core import config; config.CONFIG_FILE=Path(__import__('sys').argv[1]); from packages.cc_switch_bridge.provider import main; main()"
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith('PAN_')}
+    env['PAN_PLUGIN_DATA_DIR']=str(directory)
+    request={'jsonrpc':'2.0','id':1,'method':'capability.invoke','params':{'operation':'panel_list','arguments':{'app':'codex'}}}
+    child=subprocess.run([sys.executable,'-c',script,str(cfg)],input=json.dumps(request)+'\n',
+        text=True,encoding='utf-8',capture_output=True,env=env,cwd=REPO_ROOT,timeout=15)
+    assert child.returncode==0
+    reply=json.loads(child.stdout)
+    assert reply['id']==1 and reply['result']['isError'] is True
+    assert 'cc_switch_diagnostic' not in child.stdout
+    saved=log_path.read_text('utf-8')
+    assert 'phase=cli_spawn' in saved and 'code=cli_unavailable' in saved
+    assert 'private-missing-cli' not in saved+child.stderr
+    assert 'Traceback' not in saved+child.stderr
+
+
+def test_bridge_lock_failure_diagnostic_does_not_log_exception(tmp_path, caplog):
+    from contextlib import contextmanager
+    bridge=Bridge(tmp_path,FakeCli())
+    @contextmanager
+    def failed():
+        raise ValueError('fixture-secret-account')
+        yield
+    bridge._lock=failed
+    with pytest.raises(ValueError):bridge.invoke('panel_list',{'app':'codex'})
+    assert 'phase=bridge_lock' in caplog.text and 'code=lock_failed' in caplog.text
+    assert 'fixture-secret' not in caplog.text
+
+
+
+def test_quota_normalization_and_cache_failures_safe(tmp_path, monkeypatch, caplog):
+    bridge=Bridge(tmp_path,FakeCli())
+    (tmp_path/'quota-codex.json').write_text('fixture-secret-invalid-json',encoding='utf-8')
+    assert bridge._quota('codex','p-a')['quota']['status']=='ok'
+    assert 'code=cache_unreadable' in caplog.text
+    caplog.clear()
+    bridge.runner=lambda *args,**kwargs: ['fixture-secret-invalid-shape']
+    with pytest.raises(AttributeError):bridge._quota('codex','p-a')
+    assert 'code=invalid_quota_shape' in caplog.text
+    caplog.clear()
+    bridge.runner=FakeCli()
+    def fail_write(*args,**kwargs):raise OSError('fixture-secret-write')
+    monkeypatch.setattr(Path,'write_text',fail_write)
+    with pytest.raises(OSError):bridge._quota('codex','p-a')
+    assert 'code=cache_write_failed' in caplog.text
+    assert 'fixture-secret' not in caplog.text
