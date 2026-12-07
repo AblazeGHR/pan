@@ -1,6 +1,7 @@
 """Capability helper. Never imports cc-switch or opens its database directly."""
 import json
 import math
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +14,43 @@ from contextlib import contextmanager
 
 APPS = {'codex', 'claude', 'gemini'}
 SETTINGS_FILE = 'provider-flags.json'
+log = logging.getLogger(__name__)
+SLOW_SECONDS = 2
+
+
+def diagnostic(request_id, operation, phase, started, code, exit_code=None):
+    """Only caller-owned labels/numbers; never exception text or CLI payloads."""
+    log.warning('cc_switch_diagnostic request=%s operation=%s phase=%s elapsed_ms=%d code=%s exit_code=%s',
+                request_id, operation, phase, max(0, int((time.monotonic()-started)*1000)),
+                code, exit_code)
+
+
+def cli_operation(args):
+    # Never interpolate argv: it can contain account ids or private paths.
+    if args == ['--version']:return 'version'
+    if len(args) >= 4 and args[0] == '--app' and args[2] == 'provider':
+        return args[3] if args[3] in {'list', 'quota', 'switch'} else 'other'
+    if args[:2] == ['auth', 'status']:return 'auth_status'
+    if args[:2] == ['auth', 'default']:return 'auth_default'
+    return 'other'
+
+
+def cli_failure_code(stderr):
+    # Exact fixed envelopes from the CLI only. Arbitrary substrings (including
+    # HTTP numbers inside URLs/ids) cannot establish an upstream diagnosis.
+    try:value = json.loads(stderr)
+    except (ValueError, TypeError):return 'cli_failed'
+    message = value.get('error') if isinstance(value, dict) else None
+    if not isinstance(message, str):return 'cli_failed'
+    return {
+        'GUI quota query transport failed': 'cli_transport_unknown',
+        'GUI/CLI lock timed out; command was not executed': 'cli_lock_timeout',
+        'Cannot open GUI/CLI command lock': 'cli_lock_unavailable',
+        'Cannot acquire GUI/CLI command lock': 'cli_lock_unavailable',
+        'GUI pipe unavailable; no standalone fallback was attempted': 'cli_pipe_unavailable',
+        'GUI request timed out; outcome unknown, do not replay': 'cli_pipe_timeout',
+        'Close the original CC Switch GUI/legacy CLI before quota refresh or switching; parallel credential writers are not supported': 'cli_writer_conflict',
+    }.get(message, 'cli_failed')
 
 
 class BridgeError(ValueError):
@@ -164,6 +202,7 @@ class Bridge:
         self.data_dir = Path(data_dir)
         self.settings = ProviderSettings(self.data_dir)
         self.runner = runner or self._run
+        self._diagnostic_id = uuid.uuid4().hex
 
     def private_launch_supported(self):
         """Internal capability probe only; never list/read a live profile.
@@ -219,13 +258,17 @@ class Bridge:
         raw = local.runner(['--app', 'codex', 'provider', 'quota', provider_id, '--json'])
         if not isinstance(raw,dict) or raw.get('providerId') != provider_id or raw.get('app') != 'codex':
             raise ValueError('Quota provider identity mismatch')
-        return {'id': provider_id, 'app': 'codex', 'quota': normalize_quota(raw, strict=True)}
+        quota = normalize_quota(raw, strict=True)
+        if quota['status'] == 'unknown':
+            diagnostic(local._diagnostic_id, 'quota', 'quota_validation', time.monotonic(), 'quota_unknown')
+        return {'id': provider_id, 'app': 'codex', 'quota': quota}
 
     def _run(self, args, json_output=True):
         settings = self.data_dir / 'settings.json'
         configured = json.loads(settings.read_text(encoding='utf-8')) if settings.exists() else {}
         executable = configured.get('executable') or os.environ.get('PAN_CC_SWITCH_CLI') or shutil.which('cc-switch')
         if not executable:
+            diagnostic(self._diagnostic_id, cli_operation(args), 'cli_resolve', time.monotonic(), 'cli_not_found')
             raise CliError('cli_not_found', '未找到 GUI Fork 的 cc-switch 入口；请安装或在插件 settings.json 配置 executable')
         if getattr(self, '_verified_executable', None) != executable:
             try:
@@ -240,26 +283,45 @@ class Bridge:
         return self._call_cli(executable, args, json_output)
 
     def _call_cli(self, executable, args, json_output=True):
+        started = time.monotonic()
+        operation = cli_operation(args)
+        def emit(phase, code, exit_code=None):
+            diagnostic(self._diagnostic_id, operation, phase, started, code, exit_code)
         remaining = getattr(self, '_deadline', time.monotonic() + 10) - time.monotonic()
         if remaining <= 0:
+            emit('budget', 'budget_exhausted')
             raise ValueError('本次查询预算已用完；请刷新状态，勿自动重试切换')
         try:
             result = subprocess.run([executable, *args], capture_output=True, timeout=min(10, remaining),
                 encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         except subprocess.TimeoutExpired as exc:
+            emit('cli_process', 'cli_timeout')
             raise ValueError('CLI 超时，操作结果不确定；请重新读取状态，勿自动重试切换') from exc
         except OSError as exc:
+            emit('cli_spawn', 'cli_unavailable')
             raise CliError('cli_unavailable', '无法启动已配置的 cc-switch CLI') from exc
         if result.returncode:
+            emit('cli_process', cli_failure_code(result.stderr), result.returncode)
             # CLI errors can contain credentials; never relay raw stdout/stderr.
             raise CliError('cli_failed', f'cc-switch 执行失败（退出码 {result.returncode}）；请在本机检查 CLI')
+        if time.monotonic() - started >= SLOW_SECONDS:
+            emit('cli_process', 'slow', result.returncode)
         if not json_output:
             return None
+        started = time.monotonic()
         try:
-            return json.loads(result.stdout)
+            value = json.loads(result.stdout)
         except ValueError as exc:
+            emit('cli_parse', 'invalid_json', result.returncode)
             raise CliError('cli_incompatible', 'CLI 未返回兼容的 JSON；请使用 cc-switch GUI Fork 的控制台入口') from exc
+        if operation == 'quota' and isinstance(value, dict):
+            result_value = value.get('result')
+            quota = result_value.get('quota') if isinstance(result_value, dict) else None
+            if (value.get('status') != 'ok' or value.get('available') is not True or value.get('error')
+                    or isinstance(quota, dict) and (quota.get('error') or quota.get('success') is False)):
+                emit('quota_result', 'quota_unavailable', result.returncode)
+        return value
 
     def listing(self, app, panel=False):
         """Read the CLI list. Agent views hide every non-manually gated profile.
@@ -279,6 +341,7 @@ class Bridge:
         try:
             cache = json.loads(cache_file.read_text(encoding='utf-8')) if cache_file.exists() else {}
         except (ValueError, OSError):
+            diagnostic(self._diagnostic_id, 'cache', 'quota_cache_read', time.monotonic(), 'cache_unreadable')
             cache = {}
         providers = []
         for row in raw['providers']:
@@ -333,9 +396,20 @@ class Bridge:
     def invoke(self, operation, arguments):
         # Several CLI reads surround a write. Keep their combined deadline below
         # the host RPC deadline so the helper can report uncertainty explicitly.
+        self._diagnostic_id = uuid.uuid4().hex
         self._deadline = time.monotonic() + 24
-        with self._lock():
-            return self._invoke(operation, arguments)
+        started = time.monotonic()
+        acquired = False
+        try:
+            with self._lock():
+                acquired = True
+                if time.monotonic() - started >= SLOW_SECONDS:
+                    diagnostic(self._diagnostic_id, 'invoke', 'bridge_lock', started, 'slow')
+                return self._invoke(operation, arguments)
+        except Exception:
+            if not acquired:
+                diagnostic(self._diagnostic_id, 'invoke', 'bridge_lock', started, 'lock_failed')
+            raise
 
     @contextmanager
     def _lock(self):
@@ -485,17 +559,28 @@ class Bridge:
 
     def _quota(self, app, provider_id):
         raw = self.runner(['--app', app, 'provider', 'quota', provider_id, '--json'])
-        quota = normalize_quota(raw)
+        started = time.monotonic()
+        try:
+            quota = normalize_quota(raw)
+        except Exception:
+            diagnostic(self._diagnostic_id, 'quota', 'quota_normalize', started, 'invalid_quota_shape')
+            raise
         self.data_dir.mkdir(parents=True, exist_ok=True)
         path = self.data_dir / f'quota-{app}.json'
         try:
             cache = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
         except (ValueError, OSError):
+            diagnostic(self._diagnostic_id, 'cache', 'quota_cache_read', time.monotonic(), 'cache_unreadable')
             cache = {}
         cache[provider_id] = quota
         temporary = path.with_suffix('.' + uuid.uuid4().hex + '.tmp')
-        temporary.write_text(json.dumps(cache, ensure_ascii=False), encoding='utf-8')
-        os.replace(temporary, path)
+        started = time.monotonic()
+        try:
+            temporary.write_text(json.dumps(cache, ensure_ascii=False), encoding='utf-8')
+            os.replace(temporary, path)
+        except OSError:
+            diagnostic(self._diagnostic_id, 'quota', 'quota_cache_write', started, 'cache_write_failed')
+            raise
         return {'id': provider_id, 'app': app, 'quota': quota}
 
 
@@ -535,6 +620,9 @@ def error_text(exc):
 
 
 def main():
+    # Reuse Pan's configured size/day rotation; never write diagnostics to RPC stdout.
+    from packages.core.logging_setup import setup_logging
+    setup_logging()
     sys.stdin.reconfigure(encoding='utf-8')
     sys.stdout.reconfigure(encoding='utf-8')
     bridge = Bridge(os.environ['PAN_PLUGIN_DATA_DIR'])

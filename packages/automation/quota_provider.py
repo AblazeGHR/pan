@@ -2,12 +2,15 @@
 import hashlib
 import json
 import math
+import logging
+import uuid
 import time
 
 from . import quota_identity as identity
 
 DOMAIN='cc-switch-provider:codex'
 MAX_OFFICIAL=32
+log=logging.getLogger(__name__)
 TIERS={'five_hour':'fiveHour','seven_day':'week','5 小时':'fiveHour','7 天':'week'}
 
 
@@ -54,22 +57,29 @@ def window_sample(value,provider_id,now):
 
 def sample(bridge,disabled,clock,deadline):
     """One bounded sample, reads outside all policy/business locks. No retry."""
+    started=time.monotonic();request_id=uuid.uuid4().hex
+    phase='catalog_before';failed=skipped=0
     now=clock();unknown={'status':'unknown','identityDomain':DOMAIN}
     result={'identityDomain':DOMAIN,'status':'unknown','currentProviderId':None,'providers':[],
             'observedAt':now,'reason':'provider_catalog_unavailable','stable':False}
     try:
         before=catalog(bridge.read_only('list',{'app':'codex'},deadline=deadline))
         current,official=before;result['currentProviderId']=current
+        phase='quota'
         for pid in official:
             if pid in disabled:
                 result['providers'].append({'id':pid,'status':'disabled'});continue
             row={'id':pid,'status':'unknown','reason':'provider_quota_unavailable'}
             if time.monotonic()<deadline:
                 try:row=window_sample(bridge.read_only('quota',{'app':'codex','id':pid},deadline=deadline),pid,clock())
-                except Exception:pass  # fixed diagnostics only; no raw errors/credentials
+                except Exception:
+                    failed+=1  # Never log exception text or provider identity.
+            else:skipped+=1
             result['providers'].append(row)
+        phase='catalog_after'
         after=catalog(bridge.read_only('list',{'app':'codex'},deadline=deadline))
         if before!=after or time.monotonic()>=deadline:raise ValueError('provider_catalog_changed_or_expired')
+        phase='validation'
         result['stable']=True
         result['catalogDigest']=hashlib.sha256(json.dumps(before,separators=(',',':')).encode()).hexdigest()
         now=clock();result['observedAt']=now
@@ -87,3 +97,11 @@ def sample(bridge,disabled,clock,deadline):
         result['reason']='provider_catalog_unavailable_or_changed'
         # Earlier per-provider observations remain diagnostics, not selectable.
         return result,unknown
+
+    finally:
+        elapsed=time.monotonic()-started
+        if result['status']!='known' or elapsed>=2:
+            # reason/phase are assigned above, never copied from external data.
+            log.warning('cc_switch_sample request=%s phase=%s elapsed_ms=%d code=%s failed=%d skipped=%d',
+                        request_id,phase,max(0,int(elapsed*1000)),
+                        'sample_unknown' if result['status']!='known' else 'slow',failed,skipped)
