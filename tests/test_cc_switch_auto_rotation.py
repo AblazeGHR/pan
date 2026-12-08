@@ -231,8 +231,8 @@ def test_local_missing_session_does_not_block_later_issue_or_quota(tmp_path, mon
             reads.append(sid)
             return SimpleNamespace(adapter='codex') if sid == 's1' else None
 
-        async def store_read(fn, *args):
-            return fn(*args)
+        async def store_read(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
 
         async def api_get_session(sid, **kwargs):
             assert sid == 's1' and kwargs == {'historyLimit': 1}
@@ -270,6 +270,7 @@ def test_local_missing_session_does_not_block_later_issue_or_quota(tmp_path, mon
             assert samples == ['sample']
             assert len(saved['batches']) == 1
             batch = saved['batches'][0]
+            assert batch['inventoryPending'] is False and batch['workers'] == {}
             assert batch['targets'][0]['trigger']['issueId'] == 'z-live'
             assert batch['quotaDecision'] == {'decision': 'unknown'}
             assert batch['status'] == 'observed_only'
