@@ -212,6 +212,119 @@ def controller(path, api=None, jobs=lambda: []):
     return Controller(path, api, lambda: api.tail, jobs, bridge=Bridge(path, FakeCli()))
 
 
+def test_local_missing_session_does_not_block_later_issue_or_quota(tmp_path, monkeypatch):
+    """Use the real host adapter, controller and ledger, with synthetic host IO."""
+    import asyncio
+    from types import SimpleNamespace
+    from packages.cc_switch_bridge.runtime import LocalPan
+    from packages.automation import quota_provider
+    from test_codex_limit_rotate_script import issue, detail
+
+    missing = issue('a-missing')
+    missing['payload']['correlation']['sessionId'] = 'gone'
+    missing['system']['sessionId'] = 'gone'
+    live = issue('z-live')
+    reads, samples = [], []
+
+    async def scenario():
+        def get_session(sid):
+            reads.append(sid)
+            return SimpleNamespace(adapter='codex') if sid == 's1' else None
+
+        async def store_read(fn, *args):
+            return fn(*args)
+
+        async def api_get_session(sid, **kwargs):
+            assert sid == 's1' and kwargs == {'historyLimit': 1}
+            return detail(live)
+
+        async def api_list():
+            return {'workers': []}
+
+        class LocalEvents(LocalPan):
+            def events(self, cursor):
+                return {'events': [], 'nextAfter': cursor}
+
+        server = SimpleNamespace(_summary_session_get=get_session, _store_read=store_read,
+            api_get_session=api_get_session, api_list=api_list,
+            sess=SimpleNamespace(list_all=lambda **kwargs: []))
+        api = LocalEvents(server, asyncio.get_running_loop())
+        c = Controller(tmp_path, api, lambda: 0, lambda: [], bridge=Bridge(tmp_path, FakeCli()))
+        c.configure({'enabled': True, 'mode': 'new', 'expectedRevision': 0})
+        path = c.ledger_path(c.read())
+        ledger = rotation.Ledger(path, True)
+        ledger.data['pending'] = {e['id']: rotation.valid_issue(e) for e in (missing, live)}
+        ledger.save()
+
+        def sample(*args):
+            samples.append('sample')
+            return {}, {'status': 'unknown'}
+
+        monkeypatch.setattr(quota_provider, 'sample', sample)
+        try:
+            await asyncio.to_thread(c.scan)
+            saved = rotation.Ledger(path, False).data
+            assert saved['pending'] == {}
+            assert saved['seen']['a-missing']['outcome'] == 'stale'
+            assert saved['seen']['z-live']['outcome'] == 'matched'
+            assert samples == ['sample']
+            assert len(saved['batches']) == 1
+            batch = saved['batches'][0]
+            assert batch['targets'][0]['trigger']['issueId'] == 'z-live'
+            assert batch['quotaDecision'] == {'decision': 'unknown'}
+            assert batch['status'] == 'observed_only'
+            assert not batch.get('switch') and not batch['targets'][0].get('continuation')
+            # Settled admission cannot duplicate the target on the next scan.
+            await asyncio.to_thread(c.scan)
+            assert len(rotation.Ledger(path, False).data['batches']) == 1
+        finally:
+            c._release()
+
+    asyncio.run(scenario())
+    assert reads[0:2] == ['gone', 's1']
+
+
+@pytest.mark.parametrize('adapter', [None, 'other'])
+def test_local_unavailable_session_read_is_stale_but_effects_stay_denied(adapter):
+    import asyncio
+    from types import SimpleNamespace
+    from packages.cc_switch_bridge.runtime import LocalPan
+
+    async def scenario():
+        async def store_read(fn, *args):
+            return fn(*args)
+        target = SimpleNamespace(adapter=adapter) if adapter else None
+        server = SimpleNamespace(_store_read=store_read,
+            _summary_session_get=lambda sid: target)
+        api = LocalPan(server, asyncio.get_running_loop())
+        result = await api.dispatch('GET', '/api/sessions/gone?historyLimit=1', {})
+        assert result == {'id': 'gone', 'adapter': adapter}
+        assert rotation.correlate({'correlation': {'sessionId': 'gone'}}, result) == 'stale'
+        for method, path, body in [
+            ('POST', '/api/sessions/wake', {'sessionIds': ['gone']}),
+            ('POST', '/api/sessions/gone/worker/delayed-restart', {}),
+            ('GET', '/api/sessions/gone/worker/delayed-restart', {}),
+        ]:
+            with pytest.raises(rotation.Uncertain, match='unavailable'):
+                await api.dispatch(method, path, body)
+    asyncio.run(scenario())
+
+
+def test_local_session_store_failure_is_not_a_missing_session():
+    import asyncio
+    from types import SimpleNamespace
+    from packages.cc_switch_bridge.runtime import LocalPan
+
+    async def scenario():
+        async def store_read(fn, *args):
+            raise OSError('synthetic store failure')
+        server = SimpleNamespace(_store_read=store_read, _summary_session_get=lambda sid: None)
+        api = LocalPan(server, asyncio.get_running_loop())
+        with pytest.raises(OSError, match='synthetic store failure'):
+            await api.dispatch('GET', '/api/sessions/gone', {})
+    asyncio.run(scenario())
+
+
 def test_disabled_first_start_and_explicit_baseline(tmp_path):
     c = controller(tmp_path)
     assert c.status()['ledgerState'] == 'absent'

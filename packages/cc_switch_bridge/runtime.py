@@ -47,6 +47,13 @@ class LocalPan(Pan):
             sid = match[1]
         target = await server._store_read(server._summary_session_get, sid)
         if target is None or target.adapter != 'codex':
+            if method == 'GET' and route == f'/api/sessions/{sid}':
+                # An authoritative missing/replaced Session is stale admission
+                # evidence, as on the HTTP path. Let correlate retire only this
+                # pending issue; raising here aborts all later issues and quota
+                # inspection. Store failures still propagate, and effects plus
+                # their receipt reads retain the unavailable-target guard.
+                return {'id': sid, 'adapter': target.adapter if target else None}
             raise Uncertain('rotation target unavailable')
         if route == '/api/sessions/wake' and method == 'POST':
             # Same-incident validation remains at the existing Wake write boundary.
