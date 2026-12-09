@@ -27,7 +27,96 @@ def test_readonly_defaults_and_legacy_data(monkeypatch, tmp_path):
     assert loaded.to_dict()["readonly_session"] is False
 
 
-def test_readonly_api_requires_existing_managed_relationship():
+def test_user_can_toggle_unmanaged_root_and_preserves_compare_and_set():
+    root = sess.create('unmanaged-root')
+    assert root.readonly_session is False and root.managed_by is None
+    with actor('user'):
+        for enabled in (True, False):
+            result = asyncio.run(server.api_readonly({'sessionId': root.id,
+                'readonlySession': enabled, 'expectedReadonlySession': not enabled}))
+            assert result['ok'] and root.readonly_session is enabled
+        stale = asyncio.run(server.api_readonly({'sessionId': root.id,
+            'readonlySession': True, 'expectedReadonlySession': True}))
+        assert stale['error']['code'] == 'state_changed'
+        assert root.readonly_session is False and root.managed_by is None
+
+
+@pytest.mark.parametrize('existing,protected_slot', [(existing, slot) for existing in (False, True)
+    for slot in ('child', 'grandchild', 'parent', 'subscriber', 'unrelated-root', 'unrelated-child')] + [(True, 'B-child')])
+def test_handoff_relation_migration_preserves_protection(existing, protected_slot):
+    a = sess.create('source')
+    b = sess.create('destination') if existing else None
+    child = sess.create('child')
+    assert sess.claim(a.id, child.id) is None
+    grandchild = sess.create('grandchild')
+    assert sess.claim(child.id, grandchild.id) is None
+    unrelated = sess.create('unrelated')
+    unrelated_child = sess.create('unrelated-child')
+    assert sess.claim(unrelated.id, unrelated_child.id) is None
+    parent = sess.create('parent')
+    if protected_slot == 'parent':
+        assert sess.claim(parent.id, a.id) is None
+        if b:
+            assert sess.claim(parent.id, b.id) is None
+    subscriber = sess.create('subscriber')
+    subscriber.report_subscriptions.add(a.id)
+    b_child = sess.create('B-child')
+    if b:
+        assert sess.claim(b.id, b_child.id) is None
+    protected = {'B-child': b_child, 'child': child, 'grandchild': grandchild, 'parent': parent,
+        'subscriber': subscriber, 'unrelated-root': unrelated,
+        'unrelated-child': unrelated_child}[protected_slot]
+    protected.readonly_session = True
+    for item in (subscriber, protected):
+        sess.save(item)
+    unrelated_before = {item.id: item.to_dict() for item in (unrelated, unrelated_child)}
+    body = {'handoffPrompt': 'brief', **({'targetSessionId': b.id} if b else {})}
+    with actor('agent'):
+        result = asyncio.run(server.api_session_handoff(a.id, body))
+    assert not result.get('error'), result
+    assert a.name.startswith('(archive) ') and a.managed_by
+    assert child.managed_by == a.managed_by and grandchild.managed_by == child.id
+    assert protected.readonly_session is True
+    if protected_slot == 'B-child':
+        assert b_child.managed_by == b.id and b_child.id in b.managed
+    assert sess.get(protected.id).to_dict()['readonly_session'] is True
+    assert {item.id: item.to_dict() for item in (unrelated, unrelated_child)} == unrelated_before
+    with actor('agent'):
+        denied = asyncio.run(server.api_readonly({'managerId': protected.managed_by,
+            'sessionId': protected.id, 'readonlySession': False}))
+        assert not denied.get('ok') and protected.readonly_session is True
+        direct = server._source_access_error(protected, None)
+        assert direct['error']['code'] == 'readonly_session'
+        assert direct['error']['sessionId'] == protected.id
+
+
+@pytest.mark.parametrize('existing,protected_slot', [(False, 'A'), (True, 'A'), (True, 'B')])
+@pytest.mark.parametrize('entry', ['http-handler', 'core'])
+def test_handoff_direct_protection_rejects_without_effects(existing, protected_slot, entry):
+    a = sess.create('source')
+    b = sess.create('destination') if existing else None
+    protected = a if protected_slot == 'A' else b
+    protected.readonly_session = True
+    sess.save(protected)
+    before = {item.id: item.to_dict() for item in sess.list_all()}
+    with actor('agent'):
+        if entry == 'core':
+            result = sess.handoff_session(a.id, 'brief', target_session_id=b.id if b else None)
+            assert isinstance(result, str) and 'Block agent control' in result
+        else:
+            result = asyncio.run(server.api_session_handoff(a.id, {'handoffPrompt': 'brief',
+                **({'targetSessionId': b.id} if b else {})}))
+            assert result['error']['code'] == 'readonly_session'
+            assert result['error']['sessionId'] == protected.id
+    assert {item.id: item.to_dict() for item in sess.list_all()} == before
+
+
+def test_agent_readonly_api_requires_existing_managed_relationship():
+    with actor("agent"):
+        _assert_agent_readonly_relationship()
+
+
+def _assert_agent_readonly_relationship():
     manager, child = _pair()
     result = asyncio.run(server.api_readonly({
         "managerId": manager.id, "sessionId": child.id, "readonlySession": True,
@@ -37,7 +126,7 @@ def test_readonly_api_requires_existing_managed_relationship():
     result = asyncio.run(server.api_readonly({
         "managerId": manager.id, "sessionId": child.id, "readonlySession": False,
     }))
-    assert result["readonlySession"] is False
+    assert result["error"]["code"] == "readonly_session"
 
     other = sess.Session(id="other", name="other")
     sess._cache[other.id] = other

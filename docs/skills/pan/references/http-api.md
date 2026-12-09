@@ -666,3 +666,18 @@ lifecycle and recovery contracts; BAC does not add checks or initiator tracking
 to those executions. Ordinary native Session-message delivery retains its
 existing source validation, and authenticated human online operations remain
 available. A generic Job's notification target is not a direct Session control.
+
+Session protection applies to every Session, including top-level MA and unmanaged
+Sessions. New and legacy Sessions default to readonlySession=false; explicit true
+values remain durable. Authorized Dashboard users can POST /api/readonly with
+sessionId, readonlySession and optional expectedReadonlySession without managerId.
+Agents retain the existing manager-only toggle permission; once protected, no
+Agent (including self or manager) can clear it. Turning it off restores existing
+permissions, including self-handoff to new or existing B, without granting access.
+Handoff checks only direct targets A (archive) and existing B (brief/settings).
+Protection does not block relationship inheritance/transfer, including manager,
+managed, relationship references and effective Workspace inheritance; every
+protection flag stays unchanged. Other relationship mutation endpoints retain
+their existing whole-subtree protection. A protected A/B rejects before writes;
+readonly_session includes the blocking sessionId/sessionName and its name. Current false values
+do not prove that protection was off at the time of an earlier refusal.

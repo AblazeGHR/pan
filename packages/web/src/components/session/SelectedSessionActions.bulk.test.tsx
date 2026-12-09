@@ -135,6 +135,23 @@ afterEach(() => {
 });
 
 describe('SelectedSessionActions bulk Manage', () => {
+  it('applies protection to unmanaged selected Sessions without assigning a manager', async () => {
+    const unmanaged = seedSessions().map(s => ({ ...s, managedBy: null }));
+    useSessionStore.setState({ sessions: unmanaged });
+    apiMocks.fetchSession.mockImplementation(async (id: string) => ({ ...unmanaged.find(s => s.id === id)! }));
+    render(<SelectedSessionActions />);
+    openMenu();
+    await act(async () => { fireEvent.click(menuItem('Manage')); });
+    const toggle = document.querySelector('input[aria-label="Block agent control"]') as HTMLInputElement;
+    expect(toggle.disabled).toBe(false);
+    await act(async () => { fireEvent.click(toggle); });
+    await act(async () => { fireEvent.click(applyButton()); });
+    expect(apiMocks.setSessionReadonly).toHaveBeenCalledWith(null, 'a', true, false);
+    expect(apiMocks.setSessionReadonly).toHaveBeenCalledWith(null, 'b', true, false);
+    expect(apiMocks.claimSession).not.toHaveBeenCalled();
+    expect(apiMocks.setReportsToManager).not.toHaveBeenCalled();
+  });
+
   it('exposes a Manage bulk entry in select mode', () => {
     render(<SelectedSessionActions />);
     openMenu();

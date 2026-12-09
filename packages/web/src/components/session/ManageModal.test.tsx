@@ -248,7 +248,7 @@ describe('ManageModal', () => {
     expect(readonly.getAttribute('aria-pressed')).toBe('false');
     fireEvent.click(readonly);
     await waitFor(() =>
-      expect(apiMock.setSessionReadonly).toHaveBeenCalledWith('mgr', 's1', true),
+      expect(apiMock.setSessionReadonly).toHaveBeenCalledWith('mgr', 's1', true, false),
     );
     // The readonly path must not touch management or report subscriptions.
     expect(apiMock.unclaimSession).not.toHaveBeenCalled();
@@ -270,7 +270,7 @@ describe('ManageModal', () => {
     );
     fireEvent.click(readonly);
     await waitFor(() =>
-      expect(apiMock.setSessionReadonly).toHaveBeenCalledWith('mgr', 's1', true),
+      expect(apiMock.setSessionReadonly).toHaveBeenCalledWith('mgr', 's1', true, false),
     );
     // No optimistic local update on failure: the toggle stays off and the
     // manage link is untouched.
@@ -295,7 +295,10 @@ describe('ManageModal', () => {
     expect(await screen.findByText('Unmanaged')).toBeTruthy();
     expect(box.queryByRole('button', { name: 'Unmanage' })).toBeNull();
     expect(box.queryByRole('button', { name: 'Stop reports' })).toBeNull();
-    expect(box.queryByRole('button', { name: 'Block agent control' })).toBeNull();
+    const toggle = box.getByRole('button', { name: 'Block agent control' });
+    expect(toggle.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(apiMock.setSessionReadonly).toHaveBeenCalledWith(null, 's1', true, false));
   });
 
   it('patches a single pan_access flag without touching the others', async () => {
@@ -382,6 +385,19 @@ describe('ManageModal', () => {
     );
   });
 
+  it('protects an unmanaged candidate without claiming it', async () => {
+    apiMock.fetchSession.mockResolvedValue(mk('s1', 'Owner', { managed: [] }));
+    useSessionStore.setState({ sessions: [mk('s1', 'Owner'), mk('solo', 'Solo', { readonlySession: false })] });
+    render(<ManageModal open onClose={() => {}} sessionId="s1" />);
+    const toggle = await waitFor(() => section(1).getByRole('button', { name: 'Block agent control' }));
+    expect(toggle.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(apiMock.setSessionReadonly).toHaveBeenCalledWith('s1', 'solo', true, false));
+    expect(apiMock.claimSession).not.toHaveBeenCalled();
+    expect(apiMock.unclaimSession).not.toHaveBeenCalled();
+    expect(apiMock.reportSubscribe).not.toHaveBeenCalled();
+  });
+
   it('shows readonly beside Subscribe and persists managed-session toggles', async () => {
     apiMock.fetchSession.mockResolvedValue(
       mk('s1', 'Boss', { managed: ['child'], reportSubscriptions: [] }),
@@ -392,13 +408,13 @@ describe('ManageModal', () => {
 
     render(<ManageModal open onClose={() => {}} sessionId="s1" />);
 
-    const readonly = await screen.findByRole('button', { name: 'Block agent control' });
+    const readonly = await waitFor(() => section(1).getByRole('button', { name: 'Block agent control' }));
     expect(readonly.getAttribute('aria-pressed')).toBe('false');
     fireEvent.click(readonly);
     await waitFor(() =>
-      expect(apiMock.setSessionReadonly).toHaveBeenCalledWith('s1', 'child', true),
+      expect(apiMock.setSessionReadonly).toHaveBeenCalledWith('s1', 'child', true, undefined),
     );
-    expect(await screen.findByRole('button', { name: 'Block agent control' })).toBeTruthy();
+    expect(await waitFor(() => section(1).getByRole('button', { name: 'Block agent control' }))).toBeTruthy();
   });
 
   it('wraps candidate rows on narrow layouts and keeps action buttons intact', async () => {

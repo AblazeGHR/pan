@@ -156,8 +156,17 @@ def test_management_paths_cannot_change_protected_descendant_membership(operatio
                 return await server.api_report_subscribe({'managerId': a.id, 'sessionId': root.id})
             if operation == 'delete-root':
                 return await server.api_delete_session(root.id)
-            return await server.api_session_handoff(root.id, {'targetSessionId': a.id})
-    assert asyncio.run(run()).get('error', {}).get('code') == 'readonly_session'
+            return await server.api_session_handoff(root.id, {'targetSessionId': a.id, 'handoffPrompt': 'brief'})
+    result = asyncio.run(run())
+    if operation == 'handoff':
+        # Revision 2 exempts handoff relationship migration, not direct writes.
+        assert not result.get('error'), result
+        assert child.managed_by == a.id and child.readonly_session is True
+        assert session.effective_workspace_ids(child) == [w.id]
+        with actor('agent'):
+            assert server._source_access_error(child, None)['error']['code'] == 'readonly_session'
+        return
+    assert result.get('error', {}).get('code') == 'readonly_session'
     assert snapshot(w) == before
 
 

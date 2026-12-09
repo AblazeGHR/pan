@@ -1240,8 +1240,11 @@ def session_unclaim_many(session_ids: list[str]) -> dict:
 def session_readonly(session_id: str, enabled: bool = True) -> dict:
     """Set or clear Block agent control (legacy readonlySession) on a managed Session.
 
-    Once enabled, all Agent control is blocked, including this tool clearing it;
-    an authenticated user can toggle it online. Source labels cannot bypass it.
+    Every Session defaults off; authenticated Dashboard users may toggle any
+    Session without a manager. This Agent tool retains its manager-only access.
+    Once enabled, all direct Agent control is blocked, including self/manager
+    and this tool clearing it. Handoff relationship transfers preserve flags
+    and do not treat relation-only nodes as direct targets. Source labels cannot bypass it.
 
     This operation never claims a session: the caller must be its current
     manager. Use ``enabled=False`` to unreadonly it.

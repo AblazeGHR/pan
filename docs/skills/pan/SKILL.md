@@ -395,6 +395,9 @@ MA 的验收记录见 [MA 行为准则](references/ma.md#验收与收尾)，TA �
 | `session_batch_delete` | `session_ids` | 批量删除多个会话（逐个过 managed 隔离检查，等价 HTTP `POST /api/sessions/batch-delete`） |
 | `session_handoff` | `session_id`（来源A）, `handoff_prompt`(**必填**), `target_session_id?`（已有B）, `copy_settings?`, `override_original_prompt?`(=false), `original_prompt?`, `adapter?`, `model?`, `permission_mode?` | **替身交接**（§2.7）：先确认新建/已有。省略 target 才新建（copy 默认true）；已有 B 默认保留设置/CLI上下文/实际system_prompt，copy=true/adapter覆写拒绝。original 元数据按 A/本次值覆盖，永不改已有 B 有效系统提示词；简报普通入队，返回原 queueItemId，未知不重投。[逐字段来源与限制](references/handoff.md) |
 | `session_readonly` | `session_id`, `enabled?`(默认 true) | 为**当前 manager 已管理**的 Session 设置 Block agent control（禁止 Agent 操作，兼容字段 readonlySession）；不会自动 claim。开启后所有 Agent 的修改/控制被拒绝，包括 Agent 自行关闭该开关；已授权用户可在线开关并继续发消息、编辑队列。调用身份来自可信 IPC，source=user 不能绕过；需 `PAN_AGENT_SESSION_ID` |
+
+所有 Session（含顶层 MA、独立 Session、直接/间接 TA）的保护默认关闭；授权 Dashboard 用户可在卡片、Manage 自身/列表与批量设置切换，不要求 manager。Agent 工具保留原管理权限，开启后不能自行解除。替身交接仅对 A 和已有 B 的直接效应检查保护，关系迁移保留其它节点的 true 值且不以此阻止交接；其它关系写入口的整树门禁不变。
+
 | `session_claim` | `session_id` | 当前 agent（`PAN_AGENT_SESSION_ID`）认领会话，建立 managed 关系（立项 4.2）。**claim 自动 report_subscribe**（订阅即接管，开启完成报告推送；后端实现）。走 `POST /api/claim`（带 `_check_access(claim=True)` 隔离检查）；目标已被他人管理则拒绝。需 `PAN_AGENT_SESSION_ID` |
 | `session_claim_many` | `session_ids` | 批量认领：逐个处理，返回 `{"ok": true, "claimed": [...], "failed": [{"sessionId", "error"}]}`，单个失败不影响其余 |
 | `session_unclaim` | `session_id` | 当前 agent 解除对会话的**整个 managed 关系**（**自动连带退订报告，session 变无主**，后端实现）。走 `POST /api/unclaim`（带 `_check_access` 隔离检查，受限 caller 只能解绑自己管理的）；仅当前 manager 可解绑。⚠️ 只想停止完成报告推送、保留管理 → 用 `report_unsubscribe`（§5 四操作对比）。需 `PAN_AGENT_SESSION_ID` |

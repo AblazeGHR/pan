@@ -54,6 +54,11 @@ def blocked(session, *, agent_origin=False):
                 and (kind == 'agent' or kind is None and agent_origin))
 
 
+def is_agent():
+    """Use transport-bound authority, never a caller-supplied manager ID."""
+    return _actor.get() == 'agent'
+
+
 def worker_task(coroutine):
     """A spawned Worker's own loops are not the spawning tool invocation."""
     with actor(None):

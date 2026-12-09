@@ -36,7 +36,7 @@ def test_block_agent_control_owned_http(tmp_path, monkeypatch):
     monkeypatch.setattr(h, 'SERVER_LAUNCHER', h.ROOT / 'tests/support/automation_http_server.py')
     runtime = h._PanRuntime(root)
     baseline = os.environ.get('PAN_TEST_BLOCK_BASELINE') == '1'
-    out = Path('artifacts/block-agent-control') / ('red' if baseline else 'green')
+    out = Path(os.environ.get('BLOCK_AGENT_CONTROL_EVIDENCE_DIR', 'artifacts/block-agent-control')) / ('red' if baseline else 'green')
     out.mkdir(parents=True, exist_ok=True)
     evidence = {'sourceSha': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), 'port': h.PORT}
     client = httpx.Client(base_url=runtime.base_url, trust_env=False, timeout=25)
@@ -92,6 +92,41 @@ def test_block_agent_control_owned_http(tmp_path, monkeypatch):
         address = json.loads((root / 'core-ipc.json').read_text())['address']
         def ipc(sid, path, body, method='POST'):
             return request({'operation': 'core_http', 'session_id': sid, 'method': method, 'path': path, 'body': body}, address)
+        # Revision 2: only A / existing B are direct protection targets.
+        for existing in (False, True):
+            a = create('owned-handoff-source-' + str(existing))
+            c = create('owned-handoff-child-' + str(existing))
+            u = create('owned-unrelated-protected-' + str(existing))
+            assert post('/api/claim', {'managerId': a, 'sessionId': c})['ok']
+            for sid in (c, u):
+                assert post('/api/readonly', {'sessionId': sid, 'readonlySession': True})['ok']
+            b = create('owned-handoff-existing') if existing else None
+            if b:
+                assert client.patch(f'/api/sessions/{b}/queue/paused', json={'paused': True}).json()['ok']
+            body = {'handoffPrompt': 'owned brief', **({'targetSessionId': b} if b else {})}
+            for protected in ([a, b] if b else [a]):
+                assert post('/api/readonly', {'sessionId': protected, 'readonlySession': True})['ok']
+                snapshots = {sid: client.get(f'/api/sessions/{sid}').json() for sid in (a, c, u, *([b] if b else []))}
+                refused = ipc(a, f'/api/sessions/{a}/handoff', body)
+                assert refused['error']['code'] == 'readonly_session', refused
+                for sid, before_session in snapshots.items():
+                    after_session = client.get(f'/api/sessions/{sid}').json()
+                    for key in ('name', 'managedBy', 'managed', 'readonlySession', 'handoffReceipt', 'queuePending'):
+                        assert after_session.get(key) == before_session.get(key), (sid, key)
+                assert post('/api/readonly', {'sessionId': protected, 'readonlySession': False})['ok']
+            moved = ipc(a, f'/api/sessions/{a}/handoff', body)
+            assert not moved.get('error'), moved
+            successor = client.get(f'/api/sessions/{a}').json()['managedBy']
+            assert successor and (not b or successor == b)
+            assert client.get(f'/api/sessions/{c}').json()['managedBy'] == successor
+            for sid in (c, u):
+                assert client.get(f'/api/sessions/{sid}').json()['readonlySession'] is True
+                assert ipc(other, f'/api/sessions/{sid}', {'name': 'must-not-change'}, 'PATCH')['error']['code'] == 'readonly_session'
+            evidence['handoffExisting' if existing else 'handoffNew'] = {
+                'protectedRelationMigrated': True, 'unrelatedRootIgnored': True,
+                'directTargetsRejectedWithoutEffects': True, 'protectionRetained': True}
+        ui_root = create('owned-ui-unmanaged-root')
+        assert client.get(f'/api/sessions/{ui_root}').json()['readonlySession'] is False
         probes = []
         for sid in [manager, other, target]:
             for source in ['user', 'agent', 'automation', 'qq']:
@@ -135,7 +170,7 @@ def test_block_agent_control_owned_http(tmp_path, monkeypatch):
         # Restore protection in the historical baseline so UI reproduction sees it.
         toggle(True)
         env = {k: v for k, v in os.environ.items() if not k.startswith('PAN_')}
-        env.update(PAN_TEST_AUTH_PASSWORD=password, PAN_TEST_BLOCK_TARGET=target,
+        env.update(PAN_TEST_AUTH_PASSWORD=password, PAN_TEST_BLOCK_TARGET=target, PAN_TEST_BLOCK_ROOT=ui_root, PAN_TEST_AUTH_TOKEN=token,
                    PAN_TEST_BLOCK_BASELINE='1' if baseline else '0')
         browser = subprocess.run([shutil.which('node'), str(h.ROOT / 'packages/web/e2e/block-agent-control-live.mjs'),
             runtime.base_url, str(out.resolve())], cwd=h.ROOT / 'packages/web', env=env,

@@ -586,10 +586,10 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
 
   // Block all Agent control; user changes are confirmed by the server.
   const toggleManagedReadonly = async (enabled: boolean) => {
-    if (!managerId || !managedBy || managedBusy) return;
+    if (!managerId || managedBusy) return;
     setManagedBusy(true);
     try {
-      await setSessionReadonly(managedBy, managerId, enabled);
+      await setSessionReadonly(managedBy, managerId, enabled, isManagedReadonly);
       setDetailSession((d) => (d ? { ...d, readonlySession: enabled } : d));
       useSessionStore.getState().updateSession(managerId, {
         readonlySession: enabled,
@@ -782,12 +782,12 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
   };
 
   const toggleReadonly = async (targetId: string, enabled: boolean) => {
-    if (!managerId || !detailSession || busyId || !managedIds.has(targetId)) return;
+    if (!managerId || !detailSession || busyId) return;
     setBusyId(targetId);
     const target = sessions.find((s) => s.id === targetId);
     const label = target?.name || targetId;
     try {
-      await setSessionReadonly(managerId, targetId, enabled);
+      await setSessionReadonly(managerId, targetId, enabled, target?.readonlySession);
       useSessionStore.getState().updateSession(targetId, { readonlySession: enabled });
       showToast(`${enabled ? 'Block agent control enabled' : 'Block agent control disabled'} for "${label}"`);
       await loadSessions();
@@ -995,6 +995,34 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
                   </button>
                 </div>
               )}
+              {!managedBy && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Authenticated users can toggle Agent control online. */}
+                  <button
+                    type="button"
+                    onClick={() => toggleManagedReadonly(!isManagedReadonly)}
+                    disabled={managedBusy}
+                    aria-pressed={isManagedReadonly}
+                    title={
+                      isManagedReadonly
+                        ? 'Click to allow Agent operations'
+                        : 'Click to prohibit all Agent operations (禁止 Agent 操作)'
+                    }
+                    className={`shrink-0 inline-flex items-center whitespace-nowrap gap-0.5 sm:gap-1 rounded border px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-medium transition-colors disabled:opacity-60 disabled:pointer-events-none ${
+                      isManagedReadonly
+                        ? 'border-amber-500/50 bg-amber-500/10 text-amber-400'
+                        : 'border-border-default bg-bg-tertiary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+                    }`}
+                  >
+                    {isManagedReadonly ? (
+                      <Lock size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" />
+                    ) : (
+                      <Unlock size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" />
+                    )}
+                    Block agent control
+                  </button>
+                </div>
+              )}
             </div>
           </section>
 
@@ -1121,15 +1149,13 @@ export function ManageSessionsPanel({ open, sessionId, onViewRelationship }: Man
                       {isSubscribed ? <Check size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" /> : <Bell size={12} className="h-2.5 w-2.5 sm:h-3 sm:w-3" />}
                       {isSubscribed ? 'Subscribed' : 'Subscribe'}
                     </button>
-                    {/* Preserve the existing managed-relationship requirement. */}
+                    {/* Protection belongs to the Session, independently of management. */}
                     <button
                       type="button"
                       onClick={() => toggleReadonly(c.id, !isReadonly)}
-                      disabled={busyId !== null || !isManaged}
+                      disabled={busyId !== null}
                       aria-pressed={isReadonly}
-                      title={!isManaged
-                        ? 'Manage this session first'
-                        : isReadonly
+                      title={isReadonly
                           ? 'Click to allow Agent operations'
                           : 'Click to prohibit all Agent operations (禁止 Agent 操作)'}
                       className={`shrink-0 inline-flex items-center whitespace-nowrap gap-0.5 sm:gap-1 rounded border px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-medium transition-colors disabled:opacity-50 disabled:pointer-events-none ${

@@ -1679,7 +1679,7 @@ export async function reportUnsubscribe(
 }
 
 export async function setSessionReadonly(
-  managerId: string,
+  managerId: string | null | undefined,
   sessionId: string,
   enabled: boolean,
   expectedCurrent?: boolean,
