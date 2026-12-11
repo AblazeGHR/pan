@@ -142,7 +142,10 @@ def test_real_watcher_unified_chromium_cancel_and_original_notice(tmp_path, monk
         login = client.post('/api/automation/login', headers={'Origin': runtime.base_url}, json={'key': password})
         assert login.status_code == 200
         client.headers['Authorization'] = 'Bearer ' + login.json()['token']
-        sid = client.post('/api/sessions', json={'name': 'Watcher notice target', 'adapter': 'codex', 'mcpServers': []}).json()['id']
+        created = client.post('/api/sessions', json={'name': 'Watcher-Notice-Target', 'adapter': 'codex', 'mcpServers': []})
+        assert created.status_code == 200 and isinstance(created.json().get('id'), str), {
+            'status': created.status_code, 'response': created.json()}
+        sid = created.json()['id']
         assert client.patch('/api/sessions/' + sid + '/queue/paused', json={'paused': True}).status_code == 200
         script_auth.initialize(root, 'watcher', {'enabled': True, 'sessions': [sid],
             'rules': [{'method': method, 'path': path} for method, path in sorted(script_auth.RULES)]})
@@ -169,8 +172,10 @@ def test_real_watcher_unified_chromium_cancel_and_original_notice(tmp_path, monk
             assert repeat.status_code == 200 and repeat.json()['status'] == 'cancelled'
             assert repeat.json()['terminalEventId'] == event
         queue = client.get('/api/sessions/' + sid + '/queue').json()
-        notices = [item for item in queue['items'] if item.get('jobId') == job['jobId']]
-        assert len(notices) == 1 and notices[0]['noticeKind'] == 'background_job_terminal'
+        notices = [item for item in queue['items'] if item.get('meta', {}).get('jobId') == job['jobId']]
+        assert len(notices) == 1 and notices[0]['meta']['noticeKind'] == 'background_job_terminal'
+        assert notices[0]['meta']['eventId'] == event
+        assert notices[0]['meta']['targetSessionId'] == sid
         assert queue['queuePaused'] is True
         assert client.post('/api/background-jobs/job_unrelated_history/cancel').status_code == 410
         assert client.patch('/api/background-jobs/' + job['jobId'], json={'argv': ['other-command']}).status_code in (401, 410)
