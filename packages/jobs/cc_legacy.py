@@ -35,7 +35,7 @@ class _Parser(argparse.ArgumentParser):
 
 
 def watcher_arguments(argv, cwd):
-    """Recognize the frozen script, interpreter and its original CLI grammar."""
+    """Recognize historical argv only; this is never a new launch authority."""
     project = Path(__file__).resolve().parents[2]
     if (not isinstance(argv, list) or len(argv) < 2
             or not all(isinstance(v, str) for v in argv)
@@ -61,28 +61,6 @@ def watcher_arguments(argv, cwd):
     return args, path
 
 
-def validate_watcher_request(root, argv, cwd, target, get_session, *, api_origin):
-    """An authenticated user may launch only this profile's known watcher."""
-    args, path = watcher_arguments(argv, cwd)
-    session = get_session(target)
-    if session is None:
-        raise ValueError('Watcher target Session does not exist')
-    if args.script_profile:
-        if not args.script_data_dir or path(args.script_data_dir) != Path(root).resolve() or args.api:
-            raise ValueError('Watcher IPC profile belongs to another Pan instance')
-        from packages.web import script_auth
-        directory, config, _ = script_auth._paths(root, args.script_profile)
-        for item in (directory.parent, directory, config):
-            script_auth._private(item)
-        profile = script_auth.validate_profile(script_auth._read_json(config)['policy'])
-        if (not profile['enabled'] or (profile['targetMode'] == 'fixed' and target not in profile['sessions'])
-                or (profile['targetMode'] == 'codex' and session.adapter != 'codex')):
-            raise ValueError('Watcher target is outside its configured IPC profile')
-    elif not args.preflight_ledger:
-        from urllib.parse import urlsplit
-        if not args.api or urlsplit(args.api)._replace(path='', query='', fragment='') != urlsplit(api_origin)._replace(path='', query='', fragment=''):
-            raise ValueError('Watcher HTTP API belongs to another Pan instance')
-    return args
 
 
 @contextmanager
@@ -102,14 +80,6 @@ def watcher_pass(owner, root):
             db.execute('DELETE FROM legacy_leases WHERE id=?', (lease,))
 
 
-def require_watcher_start(target, argv, cwd, registry_root):
-    scope = _watcher_scope.get()
-    if scope is None or scope['runner']:
-        raise PermissionError('Generic legacy Job start is retired')
-    from packages.core import background_jobs as jobs
-    if jobs._root(registry_root).resolve() != scope['root']:
-        refused('Watcher start attempted another registry')
-    watcher_arguments(argv, cwd)
 
 
 def _watcher_digest(job):
@@ -135,11 +105,7 @@ def _check_watcher(scope, db, job, *, create=False):
     _grants(db)
     digest = _watcher_digest(job)
     if create:
-        if scope['runner']:
-            refused('Watcher Runner cannot create Jobs')
-        owner._check(db, owner.token if owner.lock.file is not None else None)
-        db.execute('INSERT INTO cc_watcher_grants VALUES(?,?,?,?)', (job['jobId'], digest, *owner.token))
-        db.execute('INSERT INTO legacy_leases VALUES(?)', ('cc-watcher:' + job['jobId'],))
+        refused('External watcher creation retired; existing owned history only')
     grant = db.execute('SELECT digest,epoch,nonce FROM cc_watcher_grants WHERE job_id=?', (job['jobId'],)).fetchone()
     row = db.execute('SELECT epoch,nonce,state FROM owner WHERE singleton=1').fetchone()
     if (not scope['runner'] and grant is not None and row is not None and grant[0] == digest
@@ -182,13 +148,15 @@ def watcher_writer(name, values, root):
         return None
     if Path(root).resolve() != scope['root']:
         refused('Watcher writer attempted another registry')
+    if name in {'_create', '_spawn_background_runner'}:
+        refused('External watcher launch retired; existing owned finish only')
     if name in {'reconcile_running', 'retry_due'} and not scope['runner']:
         return watcher_pass(scope['owner'], root)
     from packages.core import background_jobs as jobs
     job = values.get('job') or jobs.get(values.get('job_id'), root)
     if name == 'cancel' and scope['runner']:
         refused('Watcher Runner cannot cancel other Jobs')
-    if name not in {'_create', '_update', '_write_job', '_spawn_background_runner', 'cancel',
+    if name not in {'_update', '_write_job', 'cancel',
                     'claim_hidden_runner', 'runner_spawn', 'runner_update'} or not isinstance(job, dict):
         refused('Watcher scope cannot use a generic legacy operation')
     if name == '_update' and (values.get('replace') is not None or set(values.get('changes', {})) & {

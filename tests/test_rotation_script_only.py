@@ -2,7 +2,7 @@
 import copy
 import json
 import pytest
-from scripts import codex_limit_rotate as rotate
+from packages.cc_switch_bridge import rotation as rotate
 from tests.test_codex_limit_rotate_script import issue, detail, RecoveryBridge
 
 class ExistingAPI:

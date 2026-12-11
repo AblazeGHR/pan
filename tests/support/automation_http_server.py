@@ -67,26 +67,5 @@ if os.environ.get('PAN_E2E_SCRIPT_EVENT_SEED') == '1':
                 app.state.automation.events.append(event, [])
             return {'count': len(events)}
         return await io(seed)
-if os.environ.get('PAN_E2E_WATCHER_HOLD') == '1':
-    # Hold the real watcher's first IPC read at a synthetic transport boundary.
-    # Its production script, old POST and independent Runner stay unchanged.
-    import asyncio
-    from packages.web import script_auth
-    original_bind = script_auth.bind
-    def bind_held_script(runtime, root):
-        original_bind(runtime, root)
-        original_call = runtime.script_http
-        async def held_call(name, credential, method, path, body):
-            if method == 'GET' and path.startswith('/api/automation/events') and (data / 'hold-watcher').is_file():
-                (data / 'watcher-entered').write_text('entered', encoding='utf-8')
-                for _ in range(1200):
-                    if not (data / 'hold-watcher').is_file():
-                        break
-                    await asyncio.sleep(.05)
-                else:
-                    raise TimeoutError('Owned watcher hold was not released')
-            return await original_call(name, credential, method, path, body)
-        runtime.script_http = held_call
-    script_auth.bind = bind_held_script
 from tests.support.isolated_http_server import main
 main()

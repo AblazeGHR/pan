@@ -87,7 +87,7 @@ def test_collection_projection_preserves_cursor_without_global_counts():
     projected = script_auth.project_collection(profile(), '/api/automation/events',
         {'events': [{'seq': 5, 'event': conflict}], 'nextAfter': 5})
     assert [r['seq'] for r in projected['events']] == [5]
-    from scripts.codex_limit_rotate import valid_issue
+    from packages.cc_switch_bridge.rotation import valid_issue
     assert valid_issue(projected['events'][0]['event']) is None
     assert 'ses_other' not in json.dumps(projected)
     assert result['nextAfter'] == 3 and 'storage' not in result
@@ -100,7 +100,7 @@ def test_collection_projection_preserves_cursor_without_global_counts():
 
 @pytest.mark.skipif(os.name != 'nt', reason='script client is unsupported on this platform')
 def test_ipc_denial_never_falls_back_to_http(tmp_path, monkeypatch):
-    from scripts.codex_limit_rotate import PanScriptIPC, AuthDenied
+    from packages.cc_switch_bridge.rotation import PanScriptIPC, AuthDenied
     from packages.plugins import ipc
     address = r'\\.\pipe\pan-script-123-' + 'a' * 32
     (tmp_path / 'script-ipc.json').write_text(json.dumps({'address': address, 'pid': 123}))
@@ -115,7 +115,7 @@ def test_ipc_denial_never_falls_back_to_http(tmp_path, monkeypatch):
 
 
 def test_remote_pipe_locator_does_not_read_or_send_secret(tmp_path, monkeypatch):
-    from scripts.codex_limit_rotate import PanScriptIPC, Uncertain
+    from packages.cc_switch_bridge.rotation import PanScriptIPC, Uncertain
     (tmp_path / 'script-ipc.json').write_text(json.dumps({'address': r'\\remote\pipe\pan-script-123-' + 'a' * 32, 'pid': 123}))
     monkeypatch.setattr(script_auth, 'load_client', lambda *_: pytest.fail('must not decrypt for remote locator'))
     with pytest.raises(Uncertain): PanScriptIPC(tmp_path, 'owned').events(0)
@@ -271,11 +271,12 @@ def test_private_profile_and_real_local_ipc_read_revoke(tmp_path, monkeypatch):
 def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeypatch, target_mode):
     import secrets
     import socket
+    import subprocess
     import httpx
     import sys
     import time
     from packages.automation.auth import UserAuth
-    from scripts.codex_limit_rotate import PanScriptIPC, Ledger, observe
+    from packages.cc_switch_bridge.rotation import PanScriptIPC, Ledger, observe
     from tests import test_real_queue_http_e2e as h
     monkeypatch.setenv('PAN_E2E_SCRIPT_EVENT_SEED', '1')
 
@@ -320,7 +321,7 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         if target_mode == 'codex':
             ids = {item['id'] for item in api.get('/api/sessions?summary=1')['sessions']}
             assert added in ids and unrelated not in ids
-            from scripts.codex_limit_rotate import AuthDenied
+            from packages.cc_switch_bridge.rotation import AuthDenied
             with pytest.raises(AuthDenied): api.session(unrelated)
         assert isinstance(api.events(0)['nextAfter'], int)
         ledger = Ledger(root / 'owned-ledger.json', True)
@@ -330,21 +331,14 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         assert api.restart_state(sid) is None
         auth = {'Authorization': 'Bearer ' + login.json()['token']}
         assert client.patch(f'/api/sessions/{sid}/queue/paused', json={'paused': True}, headers=auth).status_code == 200
-        argv = [sys.executable, str(h.ROOT / 'scripts/codex_limit_rotate.py'),
+        argv = [sys.executable, '-m', 'packages.cc_switch_bridge.rotation',
                 '--script-profile', 'watcher', '--script-data-dir', str(root),
                 '--ledger', str(root / 'runner-ledger.json'), '--bridge-data', str(root / 'fake-bridge'), '--execute']
-        job = client.post('/api/background-jobs', headers=auth, json={'targetSessionId': sid,
-            'name': 'Owned script IPC scan', 'argv': argv, 'cwd': str(h.ROOT)}).json()
-        assert job.get('jobId'), job
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            job = client.get('/api/background-jobs/' + job['jobId'], headers=auth).json()
-            if job.get('status') in {'completed', 'failed', 'cancelled'}: break
-            time.sleep(.1)
-        assert job.get('status') == 'completed', job.get('status')
-        assert job.get('exitCode') == 0
+        result = subprocess.run(argv, cwd=h.ROOT, capture_output=True, text=True, timeout=25)
+        assert result.returncode == 0, result.stdout + result.stderr
         assert json.loads((root / 'runner-ledger.json').read_text())['cursor'] >= 0
-        log = (root / 'background_jobs' / 'logs' / (job['jobId'] + '.log')).read_text(encoding='utf-8')
+        log = result.stdout + result.stderr
+        job = {'pluginModuleTest': True}
         assert 'scan_complete' in log
         secret = script_auth.load_client(root, 'watcher')
         assert secret not in log and secret not in json.dumps(job) and secret not in json.dumps(argv)
@@ -393,22 +387,16 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         readonly_bridge = root / 'readonly-fake-bridge'
         original = {'version': 1, 'cursor': start, 'pending': {}, 'seen': {}, 'batches': []}
         runner_ledger.write_text(json.dumps(original))
-        argv = [sys.executable, str(h.ROOT / 'scripts/codex_limit_rotate.py'), '--script-profile', 'watcher',
+        argv = [sys.executable, '-m', 'packages.cc_switch_bridge.rotation', '--script-profile', 'watcher',
                 '--script-data-dir', str(root), '--ledger', str(runner_ledger), '--bridge-data', str(readonly_bridge)]
-        job = client.post('/api/background-jobs', headers=auth, json={'targetSessionId': sid,
-            'name': 'Owned filtered IPC scan', 'argv': argv, 'cwd': str(h.ROOT)}).json()
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            job = client.get('/api/background-jobs/' + job['jobId'], headers=auth).json()
-            if job.get('status') in {'completed', 'failed', 'cancelled'}: break
-            time.sleep(.1)
-        assert job.get('status') == 'completed' and job.get('exitCode') == 0
-        output = (root / 'background_jobs' / 'logs' / (job['jobId'] + '.log')).read_text(encoding='utf-8')
+        result = subprocess.run(argv, cwd=h.ROOT, capture_output=True, text=True, timeout=25)
+        assert result.returncode == 0, result.stdout + result.stderr
+        output = result.stdout
         health = next(json.loads(line) for line in output.splitlines() if '"scan_complete"' in line)
         assert health['cursor'] >= third['nextAfter'] and health['pendingCount'] == 2
         assert json.loads(runner_ledger.read_text()) == original and not readonly_bridge.exists()
         script_auth.revoke(root, 'watcher')
-        from scripts.codex_limit_rotate import AuthDenied
+        from packages.cc_switch_bridge.rotation import AuthDenied
         with pytest.raises(AuthDenied): api.events(0)
         assert client.get('/api/sessions', headers={'Authorization': 'Bearer invalid'}).status_code == 401
     finally:
@@ -424,7 +412,7 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
     from packages.plugins.ipc import Bridge
     from packages.plugins.runtime import Runtime
     from packages.web import server
-    from scripts import codex_limit_rotate as rotate
+    from packages.cc_switch_bridge import rotation as rotate
     from tests.test_codex_limit_rotate_script import issue, detail, policy_detail, RecoveryBridge
 
     async def run():
@@ -490,7 +478,7 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
         ledger = rotate.Ledger(root / 'owned-ledger.json', True)
         switcher = RecoveryBridge()
         try:
-            from scripts.codex_limit_rotate import AuthDenied
+            from packages.cc_switch_bridge.rotation import AuthDenied
             visible = await asyncio.to_thread(api.get, '/api/list')
             assert 'private-other-worker' not in json.dumps(visible)
             assert 'private-diagnostic-canary' not in json.dumps(await asyncio.to_thread(api.session, 's1'))
@@ -594,7 +582,7 @@ def test_sensitive_system_identity_is_masked_without_dropping_event():
 
 def test_redacted_correlation_still_fences_native_identity_changes():
     from tests.test_codex_limit_rotate_script import issue, detail
-    from scripts.codex_limit_rotate import valid_issue, correlate
+    from packages.cc_switch_bridge.rotation import valid_issue, correlate
     event = issue()
     event['system']['threadId'] = event['payload']['correlation']['threadId'] = 'private-thread-before'
     projected = script_auth.project_collection({'sessions': {'s1'}}, '/api/automation/events',
@@ -608,7 +596,7 @@ def test_redacted_correlation_still_fences_native_identity_changes():
 
 def test_delegated_event_target_scope_and_source_consistency():
     import copy
-    from scripts.codex_limit_rotate import valid_issue
+    from packages.cc_switch_bridge.rotation import valid_issue
     from tests.test_codex_limit_rotate_script import issue
     event=issue('delegated')
     event['system']['sessionId']=event['payload']['correlation']['sessionId']='ses_allowed'

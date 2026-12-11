@@ -598,6 +598,8 @@ def _validate_command(argv: Any, cwd: Any) -> tuple[list[str], Path]:
             or not all(isinstance(x, str) and x for x in argv)
             or not argv[0].strip()):
         raise ValueError("argv must be a non-empty string array")
+    from packages.jobs.retired_rotation import reject
+    reject(argv)
     return list(argv), _validate_cwd(cwd)
 
 
@@ -690,61 +692,6 @@ def _spawn_background_runner_unlocked(job: dict, registry_root: str | Path | Non
         return _normalize_job(current)
 
 
-def _start_watcher(target_session_id: str, argv: list[str], cwd: str, *,
-          hide_window: bool = True,
-          label: str | None = None,
-          name: str | None = None,
-          description: str | None = None,
-          creator_session_id: str | None = None,
-          registry_root: str | Path | None = None) -> dict:
-    from packages.jobs.cc_legacy import require_watcher_start
-    require_watcher_start(target_session_id, argv, cwd, registry_root)
-    from packages.jobs.window import validate_hide_window
-    validate_hide_window(hide_window)
-    name = normalize_name(name)
-    if name is None:
-        raise ValueError("name is required")
-    if len(name) > 200:
-        raise ValueError("name must be at most 200 characters")
-    if not _sessions.get(target_session_id):
-        raise ValueError("target session does not exist")
-    creator_sid, creator_error = _worker._normalize_source_session_id(creator_session_id)
-    if creator_error:
-        raise ValueError(creator_error)
-    argv, cwd_path = _validate_command(argv, cwd)
-    if registry_root is None:
-        from packages.jobs import pan_bridge
-        remote = pan_bridge.request("start", {
-            "targetSessionId": target_session_id, "creatorSessionId": creator_sid,
-            "argv": argv, "cwd": str(cwd_path), "label": label,
-            "hideWindow": hide_window,
-            "name": name, "description": description,
-        })
-        if remote is not None:
-            public = pan_bridge.public_job(remote)
-            _scheduled_task_emit({"type": "job.created", "jobId": public["jobId"],
-                                  "job": job_public_view(public)})
-            return public
-    job_id = "job_" + secrets.token_hex(12)
-    now = time.time()
-    log_path = _root(registry_root) / "logs" / f"{job_id}.log"
-    job = {
-        "jobId": job_id, "targetSessionId": target_session_id, "argv": argv,
-        "hideWindow": hide_window,
-        "kind": BACKGROUND_PROCESS_KIND, "operation": "run",
-        "creatorSessionId": creator_sid,
-        "sourceStruct": normalize_source({"type": "agent",
-                                          "sessionId": creator_sid}),
-        "targetStruct": normalize_target(target_session_id),
-        "name": normalize_name(name) or default_job_name(registry_root),
-        "description": normalize_description(description),
-        "commandSummary": " ".join(argv[:3]) + (" …" if len(argv) > 3 else ""),
-        "cwd": str(cwd_path), "label": label, "status": "starting",
-        "createdAt": now, "updatedAt": now, "pid": None, "processCreatedAt": None,
-        "logPath": str(log_path), "notificationState": "pending", "terminalEventId": None,
-    }
-    _create(job, registry_root=registry_root)
-    return _spawn_background_runner(job, registry_root=registry_root)
 
 
 
@@ -2205,9 +2152,5 @@ _RETIRED_ENTRYPOINTS = frozenset({
 
 
 def __getattr__(name):
-    if name == 'start':
-        from packages.jobs.cc_legacy import watcher_scope
-        if watcher_scope():
-            return _start_watcher
     from packages.jobs.retired import missing
     return missing(name, _RETIRED_ENTRYPOINTS)

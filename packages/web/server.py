@@ -11708,32 +11708,15 @@ RETIRED_LEGACY_WRITE = {"code": "retired",
 
 
 @app.post('/api/background-jobs')
-async def api_cc_watcher_background_start(data: dict, request: Request):
-    # Revision 3 permits exactly the original external watcher launch chain.
-    # UserAuth remains the request authority; the script's IPC profile independently
-    # bounds its targets. Ordinary legacy argv writers retain their tombstone.
+async def _retired_background_create(data: dict, request: Request):
+    # Revision6 retains the canonical-only write boundary. The former external
+    # watcher launch exception is removed; history reads/safe finish remain.
     from packages.automation.authorization import principal
-    if await principal(request) != 'user':
-        raise HTTPException(410, detail=RETIRED_LEGACY_WRITE)
-    from packages.jobs.cc_legacy import validate_watcher_request, watcher_pass
-    try:
-        await asyncio.to_thread(validate_watcher_request, DATA_DIR, data.get('argv'),
-            data.get('cwd'), data.get('targetSessionId'), sess.get, api_origin=str(request.base_url))
-    except (OSError, ValueError, KeyError, TypeError):
-        raise HTTPException(410, detail=RETIRED_LEGACY_WRITE)
-    final = getattr(app.state, 'job_final_service', None)
-    if final is None:
-        raise HTTPException(503, 'Canonical profile owner unavailable')
-    try:
-        with watcher_pass(final.owner, background_jobs._root()):
-            return background_jobs.start(
-                data.get('targetSessionId'), data.get('argv'), data.get('cwd'),
-                label=data.get('label'), name=data.get('name'),
-                hide_window=data.get('hideWindow', True), creator_session_id=data.get('creatorSessionId'))
-    except ValueError as exc:
-        return {'ok': False, 'error': {'code': 'invalid_job', 'message': str(exc)}}
-    except OSError as exc:
-        return {'ok': False, 'error': {'code': 'runner_spawn_failed', 'message': str(exc)}}
+    await principal(request)
+    raise HTTPException(410, detail=RETIRED_LEGACY_WRITE)
+
+
+_retired_background_create.retirement_boundary = True
 
 
 async def _retired_legacy_write(request: Request):
