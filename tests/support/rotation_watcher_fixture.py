@@ -42,7 +42,9 @@ class FakeBridge:
 # Only the independently launched test watcher receives a synthetic clock.
 if '--bridge-data' in sys.argv:
     control = FakeBridge(sys.argv[sys.argv.index('--bridge-data') + 1])
-    codex_limit_rotate.inspect_quota.__defaults__ = (control.now,)
+    # The plugin function has both now and fallback_filters positional defaults.
+    # Override only the synthetic clock; retain the source filter default too.
+    codex_limit_rotate.inspect_quota.__defaults__ = (control.now, None)
     codex_limit_rotate.reconcile.__defaults__ = (control.now,)
     if control.control().get('loseWakeResponse'):
         original_request = codex_limit_rotate.PanScriptIPC.request
