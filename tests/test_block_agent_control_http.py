@@ -36,7 +36,7 @@ def test_block_agent_control_owned_http(tmp_path, monkeypatch):
     monkeypatch.setattr(h, 'SERVER_LAUNCHER', h.ROOT / 'tests/support/automation_http_server.py')
     runtime = h._PanRuntime(root)
     baseline = os.environ.get('PAN_TEST_BLOCK_BASELINE') == '1'
-    out = Path(os.environ.get('BLOCK_AGENT_CONTROL_EVIDENCE_DIR', 'artifacts/block-agent-control')) / ('red' if baseline else 'green')
+    out = Path(os.environ.get('BLOCK_AGENT_CONTROL_EVIDENCE_DIR', str(tmp_path / 'block-agent-control'))) / ('red' if baseline else 'green')
     out.mkdir(parents=True, exist_ok=True)
     evidence = {'sourceSha': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), 'port': h.PORT}
     client = httpx.Client(base_url=runtime.base_url, trust_env=False, timeout=25)
