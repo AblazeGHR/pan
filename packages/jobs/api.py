@@ -656,7 +656,14 @@ async def patch_job(job_id: str, data: dict, request: Request = None):
     def lookup():
         with service.transaction(readonly=True) as db:
             binding = binding_for_job(service, db, job_id)
-            canonical = service._get(db, 'job', job_id) is not None if binding is None else False
+            canonical = False
+            if binding is None:
+                try:
+                    service._get(db, 'job', job_id)
+                except KeyError:
+                    pass  # Original quota/legacy JSON rows have no canonical Job.
+                else:
+                    canonical = True
             return binding, canonical
     binding, canonical = await io(lookup)
     if binding is None:
