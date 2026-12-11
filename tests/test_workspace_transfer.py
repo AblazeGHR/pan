@@ -710,10 +710,8 @@ def test_lifespan_navigation_matrix_during_actual_commit(tree, tmp_path, monkeyp
 
 
 def test_lifespan_second_isolated_process_cannot_take_profile_owner(tree, tmp_path, monkeypatch):
-    import os
     import socket
-    import subprocess
-    import sys
+    import httpx
     from tests import test_real_queue_http_e2e as harness
     ports = []
     for _ in range(2):
@@ -724,27 +722,50 @@ def test_lifespan_second_isolated_process_cannot_take_profile_owner(tree, tmp_pa
     monkeypatch.setattr(harness, 'PORT', ports[0])
     monkeypatch.setattr(harness, 'SERVER_LAUNCHER', harness.ROOT / 'tests/support/workspace_transfer_http_server.py')
     first = _authenticated_runtime(harness, tmp_path)
+    second = None
     try:
         first.start()
         existing = {str(p.relative_to(tmp_path)): p.read_bytes() for name in ('sessions', 'workspaces')
                     for p in (tmp_path / name).glob('*.json')}
-        env = dict(os.environ)
-        env['PAN_E2E_DATA_ROOT'] = str(tmp_path)
-        env['PYTHONPATH'] = str(harness.ROOT) + os.pathsep + env.get('PYTHONPATH', '')
-        second = subprocess.run([sys.executable, str(harness.SERVER_LAUNCHER), '--port', str(ports[1]),
-                                 '--data-root', str(tmp_path)], cwd=str(harness.ROOT), env=env,
-                                capture_output=True, text=True, timeout=15)
-        assert second.returncode != 0 and 'profile already owned' in second.stderr, second.stderr
+        # Main's outer OwnerFence serves nonexecuting maintenance diagnostics on
+        # collision. Keep that contract and prove transfer cannot bypass it.
+        class MaintenanceRuntime(harness._PanRuntime):
+            def _health_ok(self):
+                try:
+                    response = httpx.get(self.base_url + '/api/health',
+                                         headers=first.auth_headers, timeout=.5, trust_env=False)
+                    return (response.status_code == 503 and
+                            response.json()['error']['code'] == 'runtime_ownership_unverified')
+                except httpx.HTTPError:
+                    return False
+
+        monkeypatch.setattr(harness, 'PORT', ports[1])
+        second = MaintenanceRuntime(tmp_path)
+        second.start()
+        for path, body in (('/api/workspace-transfer/export', {'workspaceId': tree[0].id}),
+                           ('/api/workspace-transfer/commit', {})):
+            response = httpx.post(second.base_url + path, json=body,
+                                  headers=first.auth_headers, timeout=5, trust_env=False)
+            assert response.status_code == 503
+            assert response.json()['error']['code'] == 'runtime_ownership_unverified'
+        second.stop()
+        assert harness._port_is_free(ports[1])
+        monkeypatch.setattr(harness, 'PORT', ports[0])
         after = {str(p.relative_to(tmp_path)): p.read_bytes() for name in ('sessions', 'workspaces')
                  for p in (tmp_path / name).glob('*.json')}
         assert after == existing
-        import httpx
         response = httpx.post(first.base_url + '/api/workspace-transfer/export',
                               json={'workspaceId': tree[0].id}, headers=first.auth_headers,
                               timeout=5, trust_env=False)
         assert response.status_code == 200 and response.json()['ok']
     finally:
-        first.stop()
+        try:
+            if second is not None:
+                monkeypatch.setattr(harness, 'PORT', ports[1])
+                second.stop()
+        finally:
+            monkeypatch.setattr(harness, 'PORT', ports[0])
+            first.stop()
 
 
 def test_practical_profile_lock_released_when_owner_process_exits(tree, tmp_path):

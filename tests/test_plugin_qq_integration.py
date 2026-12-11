@@ -23,6 +23,11 @@ from tests.job_retirement_native_fixture import h as canonical_h  # noqa: F401
 
 @pytest.fixture
 def upstream(monkeypatch):
+    # Every subprocess must reach only this owned loopback recorder. Inherited
+    # proxy URLs otherwise make httpx initialize unrelated SOCKS transports.
+    for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+                 'http_proxy', 'https_proxy', 'all_proxy'):
+        monkeypatch.delenv(name, raising=False)
     calls = []
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -63,8 +68,7 @@ def test_all_seven_qq_tools_keep_legacy_wire_contract(mode, upstream, tmp_path, 
         manifest = load_manifests(["manifest.json", "packages/mcp/manifest.json"])
         catalog = Catalog(manifest)
         binding = {"plugin_id": "qq", "enabled": True, "mode": mode}
-        session = sess.Session(id="ses_qq_fixture", name="QQ fixture", adapter_config={"plugin_bindings": [
-            binding, {"plugin_id": "pan", "enabled": True, "mode": "standalone"}]})
+        session = sess.Session(id="ses_qq_fixture", name="QQ fixture", adapter_config={"plugin_bindings": [binding]})
         runtime = Runtime(lambda: manifest, lambda sid: session if sid == session.id else None)
         # bind/unbind now cross the private Core IPC gate. The upstream is
         # still the owned wire recorder, reached through the real permit layer.
@@ -113,6 +117,7 @@ def test_all_seven_qq_tools_keep_legacy_wire_contract(mode, upstream, tmp_path, 
                         return result.structuredContent or json.loads(next(c.text for c in result.content if c.type == "text"))
                     common = {"target_type": "private", "target_id": "123456", "bot_uin": "999999"}
                     sent = await call("send_message", {**common, "text": "isolated fixture"})
+                    assert not sent.get("error"), sent
                     assert sent["message_id"] == "fixture-message"
                     await call("send_file", {**common, "file_path": "D:/gateway/test-fixture.txt", "name": "fixture.txt"})
                     await call("read_conversation", {"target_id": "123456", "bot_uin": "999999"})

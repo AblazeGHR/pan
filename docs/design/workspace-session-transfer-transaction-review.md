@@ -19,6 +19,17 @@ under D:/project/Pan/.workflow/practical-to-main-20261211, not inferred from the
 older numerical results below. Windows/POSIX power-loss durability and arbitrary
 external filesystem readers remain outside this cooperative contract.
 
+The main integration regression exercises duplicate-profile startup as an
+authenticated maintenance instance: transfer export and commit must return
+`runtime_ownership_unverified` (503), Session/Workspace bytes must remain
+unchanged, and the original owner's export must still work. It retires both
+owned process trees by PID and creation time. Source's expectation of immediate
+process exit cannot replace main's existing nonexecuting diagnostics contract.
+QQ wire regressions begin without the Pan plugin permit and verify rejection
+before enabling it. Their owned loopback upstream and stdio children exclude
+inherited proxy transports; all seven protocol calls remain checked in all
+three plugin modes.
+
 This document began as a design review. The online commit candidate is now
 implemented in the transfer module and direct stores, while the broader
 cross-process proof remains bounded by the fencing limits below. Baseline for
