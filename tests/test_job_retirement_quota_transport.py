@@ -1,4 +1,4 @@
-"""Real TCP quota boundary. The missing canonical query remains an open gap."""
+"""Real TCP source quota host; generic legacy writers stay fenced."""
 from contextlib import contextmanager
 import copy
 import socket
@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import httpx
 import uvicorn
+import pytest
 
 from packages.actions.typed_executor import TypedExecutor
 from packages.automation.api import install
@@ -73,9 +74,21 @@ def test_quota_real_tcp_cas_reopen_and_legacy_writer_fence(h):
         assert accepted.status_code == 200, accepted.text
         original = accepted.json()['job']
         jid = original['jobId']
-        aggregate = h.service.final.get(jid)
-        assert not aggregate['runs'] and not aggregate['attempts'] and not aggregate['effects']
-        assert [row['id'] for row in client.get('/api/jobs', headers=headers).json()['items']] == [jid]
+        # The user-approved Practical monitor is a protected source registry
+        # record. It must not silently create a second canonical execution.
+        from packages.core import background_jobs
+        from packages.jobs.final_contracts import ContractError
+        registry_root = h.automation.quota_policy.root
+        retained = background_jobs.get(jid, registry_root)
+        assert retained['action'] == {'api': 'quota_query'}
+        assert retained['quotaPolicy']['purpose'] == 'once'
+        assert retained['status'] == 'scheduled' and retained['enabled'] is True
+        with pytest.raises(KeyError):
+            h.service.final.get(jid)
+        assert client.get('/api/jobs', headers=headers).json()['items'] == []
+        with pytest.raises(ContractError, match='fence'):
+            background_jobs._update(jid, {'enabled': False}, registry_root=registry_root)
+        assert background_jobs.get(jid, registry_root) == retained
         before = h.automation.quota_policy.store.read()
         assert before['commands'] == {}
         assert Store(h.automation.ledger.path.parent).read() == before
@@ -87,6 +100,14 @@ def test_quota_real_tcp_cas_reopen_and_legacy_writer_fence(h):
         assert reopened['disabledAccountIds'] == ['owned-disabled']
         duplicate = client.post(path + '/query-jobs', headers=headers, json={
             'kind': 'once', 'expectedRevision': reopened['revision']})
-        assert duplicate.status_code == 200 and duplicate.json()['job'] == original
-        assert h.service.final.get(jid) == aggregate
+        assert duplicate.status_code == 200
+        # Frozen source loads add the standard operation field to the retained
+        # view; every other field and the original identity must be identical.
+        expected_view = background_jobs.job_public_view(retained)
+        assert expected_view == {**original, 'operation': 'run'}
+        assert duplicate.json()['job'] == expected_view
+        with pytest.raises(KeyError):
+            h.service.final.get(jid)
+        assert client.get('/api/jobs', headers=headers).json()['items'] == []
+        assert background_jobs.get(jid, registry_root) == retained
         assert h.automation.quota_policy.store.read() == before

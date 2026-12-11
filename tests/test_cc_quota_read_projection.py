@@ -152,6 +152,7 @@ def test_unmapped_history_needs_exact_original_completed_command(tmp_path, opera
 
 def test_owned_full_http_chromium_quota_projection(tmp_path, monkeypatch):
     import os
+    import shutil
     from pathlib import Path
     import socket
     import subprocess
@@ -168,6 +169,8 @@ def test_owned_full_http_chromium_quota_projection(tmp_path, monkeypatch):
         reservation.bind(('127.0.0.1', 0)); port = reservation.getsockname()[1]
     assert port not in (8767, 8768)
     project = Path(__file__).resolve().parents[1]
+    node = shutil.which('node')
+    assert node is not None, 'Node is required for the real quota Chromium fixture'
     monkeypatch.setattr(fixture, 'PORT', port)
     monkeypatch.setattr(fixture, 'SERVER_LAUNCHER', project / 'tests/support/quota_projection_http_server.py')
     runtime = fixture._PanRuntime(root)
@@ -208,7 +211,7 @@ def test_owned_full_http_chromium_quota_projection(tmp_path, monkeypatch):
                 assert client.post('/api/background-jobs/' + identity + '/cancel').status_code == 410
             env = {**os.environ, 'PAN_TEST_BASE': runtime.base_url, 'PAN_TEST_PASSWORD': password,
                    'PAN_TEST_EVIDENCE': str(evidence)}
-            result = subprocess.run(['D:/software/nodeJs/node.exe', str(project / 'packages/web/e2e/cc-quota-readonly.e2e.mjs')],
+            result = subprocess.run([node, str(project / 'packages/web/e2e/cc-quota-readonly.e2e.mjs')],
                 cwd=project / 'packages/web', env=env, capture_output=True, text=True, encoding='utf8', timeout=60)
             (evidence / 'chromium.log').write_text(result.stdout + result.stderr, encoding='utf8')
             assert result.returncode == 0, result.stdout + result.stderr

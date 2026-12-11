@@ -85,7 +85,12 @@ if (root / 'enable-transfer-barriers').exists():
     CodexAdapter.default_model = property(lambda _self: 'isolated-test-model')
 CodexAdapter.model_efforts = property(prohibited)
 import subprocess
-subprocess.Popen = prohibited
+class ProhibitedPopen(subprocess.Popen):
+    # Preserve Popen's type/subscription contract for Windows MCP annotations;
+    # every actual process construction still fails before any OS effect.
+    def __init__(self, *args, **kwargs):
+        prohibited(*args, **kwargs)
+subprocess.Popen = ProhibitedPopen
 from packages.core import inbox_service
 async def no_inbox_recovery(*args, **kwargs):
     return None

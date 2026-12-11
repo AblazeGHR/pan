@@ -331,6 +331,26 @@ def test_legacy_thinking_alias_and_binding_are_not_silently_lost(tree):
     assert any(e['code'] == 'character_unavailable' for e in preflight['issues'])
 
 
+def test_owned_launcher_process_guard_preserves_windows_mcp_type_contract(tmp_path):
+    import ast
+    import subprocess
+    from pathlib import Path
+    from types import SimpleNamespace
+    source = Path(__file__).parent / 'support/workspace_transfer_http_server.py'
+    tree = ast.parse(source.read_text(encoding='utf8'))
+    declarations = [node for node in tree.body
+                    if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                    and node.name in ('prohibited', 'ProhibitedPopen')]
+    assert {node.name for node in declarations} == {'prohibited', 'ProhibitedPopen'}
+    namespace = {'root': tmp_path, 'subprocess': SimpleNamespace(Popen=subprocess.Popen)}
+    exec(compile(ast.Module(body=declarations, type_ignores=[]), str(source), 'exec'), namespace)
+    guard = namespace['ProhibitedPopen']
+    assert guard[bytes].__origin__ is guard
+    with pytest.raises(AssertionError, match='provider discovery prohibited'):
+        guard(['must-not-spawn'])
+    assert (tmp_path / 'forbidden-discovery').read_text(encoding='utf8') == 'called'
+
+
 def test_lifespan_http_auth_and_business_data_unchanged(tree, tmp_path, monkeypatch):
     import hashlib
     import httpx

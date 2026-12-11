@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import shutil
 import subprocess
 from types import SimpleNamespace
 
@@ -17,6 +18,8 @@ import pytest
 
 
 def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
+    node = shutil.which('node')
+    assert node is not None, 'Node is required for the real production Chromium fixture'
     from packages.web import server
     from packages.core import config, source_notifications as notifications
     from packages.core.manifest_loader import load_manifests, REPO_ROOT
@@ -156,12 +159,12 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
                 plugin.controller.path.unlink()
                 env = {**os.environ, 'PAN_TEST_BASE': base, 'PAN_TEST_EVIDENCE': str(evidence),
                        'PAN_TEST_PASSWORD': 'owned-test-password-cc-rotation'}
-                process = await asyncio.to_thread(subprocess.run, ['D:/software/nodeJs/node.exe',
+                process = await asyncio.to_thread(subprocess.run, [node,
                     str(REPO_ROOT / 'packages/web/e2e/cc-switch-auto-rotation.e2e.mjs')], env=env,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150, **command_window_options())
                 (evidence / 'http-browser.log').write_bytes(process.stdout)
                 assert process.returncode == 0, process.stdout.decode('utf-8', errors='replace')[-4000:]
-                cache = await asyncio.to_thread(subprocess.run, ['D:/software/nodeJs/node.exe',
+                cache = await asyncio.to_thread(subprocess.run, [node,
                     str(REPO_ROOT / 'packages/web/e2e/cc-switch-panel-cache.e2e.mjs')], env=env,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150, **command_window_options())
                 (evidence / 'cache-http-browser.log').write_bytes(cache.stdout)

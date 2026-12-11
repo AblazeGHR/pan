@@ -120,7 +120,10 @@ def test_server_uses_canonical_close_without_retired_stop_loop():
     from pathlib import Path
     source = (Path(__file__).resolve().parents[1] / 'packages/web/server.py').read_text(encoding='utf-8')
     tree = ast.parse(source)
-    lifespan = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_owned_lifespan')
+    wrapper = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_owned_lifespan')
+    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+               and node.func.id == '_transfer_owned_lifespan' for node in ast.walk(wrapper))
+    lifespan = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_transfer_owned_lifespan')
     closes = [node for node in ast.walk(lifespan) if isinstance(node, ast.Try)
               and any(isinstance(child, ast.Await) and ast.unparse(child.value) == 'final_jobs.close()'
                       for statement in node.finalbody for child in ast.walk(statement))]

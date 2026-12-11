@@ -14,6 +14,29 @@ def test_all_production_consumers_have_no_static_legacy_host_imports():
     assert result["staticLegacyHostImports"] == []
     assert result["literalDynamicLegacyHostImports"] == []
     assert result["unreviewedProductionDynamicImports"] == []
+    assert [{k: row[k] for k in ('path', 'module')}
+            for row in result['approvedQuotaRecordParserImports']] == [
+                {'path': 'packages/automation/quota_policy.py', 'module': 'packages.scheduler.store'}]
+
+
+def test_quota_parser_exception_does_not_allow_other_legacy_imports(tmp_path):
+    from scripts.check_scheduler_dependencies import scan
+    path = tmp_path / 'packages/automation/quota_policy.py'
+    path.parent.mkdir(parents=True)
+    path.write_text('''from packages.scheduler.store import _job_from_payload
+class Runtime:
+    def unrelated(self):
+        from packages.scheduler.store import _job_from_payload
+    def _ensure_job(self):
+        from packages.scheduler.store import _job_from_payload
+        from packages.scheduler.store import create
+        from packages.scheduler.time_events import tick
+''', encoding='utf8')
+    result = scan(tmp_path)
+    assert len(result['approvedQuotaRecordParserImports']) == 1
+    assert [(row['line'], row['module']) for row in result['staticLegacyHostImports']] == [
+        (1, 'packages.scheduler.store'), (4, 'packages.scheduler.store'),
+        (7, 'packages.scheduler.store'), (8, 'packages.scheduler.time_events')]
 
 
 def test_web_import_and_canonical_startup_reopen_without_loading_either_legacy_host(tmp_path):

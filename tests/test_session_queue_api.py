@@ -303,6 +303,11 @@ def test_patch_order_http_route_precedes_item_route(monkeypatch, tmp_path):
         s = _setup_session("ses_q")
         mixed = copy.deepcopy(MIXED)
         s.queue_pending = mixed
+        # Prepare stable retained queue identities before constructing the
+        # request. The route itself must not be asked to order random IDs
+        # that existed only in a detached legacy projection.
+        from packages.core import worker
+        worker._migrate_queue_delivery_state(s)
         ids = [srv._queue_item_id(item) for item in mixed]
         response = client.patch(
             "/api/sessions/ses_q/queue/order",

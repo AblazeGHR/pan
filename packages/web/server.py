@@ -582,7 +582,8 @@ ws_clients: set[WebSocket] = set()
 def _bind_cc_registry_notifications():
     """Only approved monitor/watcher contexts reach the original WS callbacks."""
     from packages.jobs.cc_legacy import scoped_registry
-    previous = {key: background_jobs._scheduled_task_hooks[key]
+    missing = object()
+    previous = {key: background_jobs._scheduled_task_hooks.get(key, missing)
                 for key in ('on_event', 'on_event_strict')}
     def emit(event):
         if scoped_registry():
@@ -598,7 +599,13 @@ def _bind_cc_registry_notifications():
         result = callback(event)
         return await result if inspect.isawaitable(result) else result
     background_jobs.register_scheduled_tasks(on_event=emit, on_event_strict=strict)
-    return lambda: background_jobs._scheduled_task_hooks.update(previous)
+    def restore():
+        for key, value in previous.items():
+            if value is missing:
+                background_jobs._scheduled_task_hooks.pop(key, None)
+            else:
+                background_jobs._scheduled_task_hooks[key] = value
+    return restore
 
 
 def _bind_final_change_notifications(service):

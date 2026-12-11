@@ -39,6 +39,42 @@ def test_no_import_alias_attribute_or_literal_getattr_can_reach_a_removed_leaf()
     assert production_references(ROOT) == []
 
 
+def test_retained_source_terminal_helpers_have_only_historical_watcher_caller(monkeypatch):
+    from scripts import audit_r6_leaves as audit
+    assert audit.RETAINED_HISTORY == {'packages/core/background_jobs.py': [
+        '_terminal_broadcast_candidate', '_mark_terminal_broadcast']}
+    extended = {path: list(names) for path, names in audit.REMOVED.items()}
+    extended['packages/core/background_jobs.py'] += audit.RETAINED_HISTORY['packages/core/background_jobs.py']
+    monkeypatch.setattr(audit, 'REMOVED', extended)
+    refs = audit.production_references(ROOT)
+    assert [(row['path'], row['owner'], row['target']) for row in refs] == [
+        ('packages/core/background_jobs.py', 'recover_watcher_notifications',
+         'packages.core.background_jobs._terminal_broadcast_candidate'),
+        ('packages/core/background_jobs.py', 'recover_watcher_notifications',
+         'packages.core.background_jobs._mark_terminal_broadcast')]
+
+
+def test_retained_terminal_marker_cannot_write_unrelated_history_under_canonical_owner(tmp_path, monkeypatch):
+    from packages.jobs.runtime_owner import OwnerFence
+    from packages.jobs.final_contracts import ContractError
+    root = tmp_path / 'background_jobs'
+    monkeypatch.setenv('PAN_BACKGROUND_JOBS_DIR', str(root))
+    row = {'jobId': 'job_unrelated', 'kind': 'background-process', 'status': 'completed',
+           'argv': ['never-run'], 'notificationState': 'pending'}
+    background_jobs._create(row, root)
+    path = background_jobs._job_path(row['jobId'], root)
+    before = path.read_bytes()
+    owner = OwnerFence(tmp_path)
+    owner.claim(0)
+    owner.set_state('active')
+    try:
+        with pytest.raises(ContractError, match='fence'):
+            background_jobs._mark_terminal_broadcast(row['jobId'], root)
+        assert path.read_bytes() == before
+    finally:
+        owner.release()
+
+
 @pytest.mark.parametrize("path,name", [(path, name) for path, names in REPLACED.items() for name in names])
 def test_old_python_producer_refuses_before_store_lease_job_or_run(tmp_path, path, name):
     from packages.automation.authorization import _MARKER, _SCOPE_KEY

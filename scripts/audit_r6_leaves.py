@@ -24,8 +24,7 @@ REMOVED = {
         "_reconcile_scheduled_processes", "_redeliver_undelivered",
         "_advance_paused_entries", "_repair_missing_next_fire",
         "_backlog_undelivered_fire", "_fire_scheduled_entry",
-        "run_due_scheduled_tasks", "_terminal_broadcast_candidate",
-        "_mark_terminal_broadcast", "_broadcast_independent_terminals",
+        "run_due_scheduled_tasks", "_broadcast_independent_terminals",
         "recover_notifications", "_recovery_loop", "start_recovery_loop",
     ],
     "packages/jobs/system_actions.py": ["invoke", "execute"],
@@ -33,6 +32,14 @@ REMOVED = {
         "_emit", "_emit_strict", "_consume", "_ensure_registered",
         "start_loop", "tick_once", "run_now",
     ],
+}
+
+# Revision3/6 explicitly retains source terminal bookkeeping solely for the
+# verified historical watcher lifecycle. These are not execution producers.
+# Their write authority and non-target-record negatives are tested with the
+# original owner/grant/record identity in test_cc_practical_watcher_binding.
+RETAINED_HISTORY = {
+    'packages/core/background_jobs.py': ['_terminal_broadcast_candidate', '_mark_terminal_broadcast'],
 }
 
 REPLACED = {

@@ -141,10 +141,26 @@ def test_other_adapter_readonly_and_security_gate_reject(target, monkeypatch):
     s.adapter = "claude"
     assert request(app, {"enabled": True}).status_code == 409
     s.adapter = "codex"; s.readonly_session = True
-    assert request(app, {"enabled": True}).status_code == 409
+    # The protected flag now blocks Agent control; the authenticated user's
+    # configuration remains available. Exercise the blocked authority here.
+    from packages.core.agent_control import actor
+    with actor('agent'):
+        assert request(app, {"enabled": True}).status_code == 409
     monkeypatch.setattr(api, "_enter", lambda req: (None, api.fail(403, "forbidden-origin")))
     assert request(app, {"enabled": True}).status_code == 403
     assert "native_control_next" not in s.adapter_config
+
+
+def test_user_can_configure_agent_protected_session(target):
+    from packages.core.agent_control import actor
+    app, s, _ = target
+    s.readonly_session = True
+    with actor('user'):
+        response = request(app, {'enabled': True})
+    assert response.status_code == 200, response.text
+    assert s.adapter_config['native_control_next'] is True
+    assert s.readonly_session is True and s.cli_session_id == 'same-thread'
+    assert s.history == [{'role': 'user', 'content': 'keep'}]
 
 
 @pytest.mark.parametrize("enabled", [True, False])

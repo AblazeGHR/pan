@@ -155,8 +155,9 @@ async def test_original_terminal_notice_retries_once_and_never_touches_non_cc_hi
         owner.release()
 
 
+@pytest.mark.parametrize('registered', [True, False])
 @async_test
-async def test_original_ws_callbacks_are_bound_only_for_approved_registry_scope(tmp_path, monkeypatch):
+async def test_original_ws_callbacks_are_bound_only_for_approved_registry_scope(tmp_path, monkeypatch, registered):
     from packages.web import server
     seen = []
     def emit(event):
@@ -166,8 +167,8 @@ async def test_original_ws_callbacks_are_bound_only_for_approved_registry_scope(
         return True
     monkeypatch.setattr(server.scheduler_api, 'on_event', emit)
     monkeypatch.setattr(server.scheduler_api, 'emit_strict', strict)
-    monkeypatch.setitem(jobs._scheduled_task_hooks, 'on_event', None)
-    monkeypatch.setitem(jobs._scheduled_task_hooks, 'on_event_strict', None)
+    original_hooks = {'on_event': None, 'on_event_strict': None} if registered else {}
+    monkeypatch.setattr(jobs, '_scheduled_task_hooks', dict(original_hooks))
     restore = server._bind_cc_registry_notifications()
     owner = OwnerFence(tmp_path)
     owner.claim(0)
@@ -183,5 +184,4 @@ async def test_original_ws_callbacks_are_bound_only_for_approved_registry_scope(
     finally:
         restore()
         owner.release()
-    assert jobs._scheduled_task_hooks['on_event'] is None
-    assert jobs._scheduled_task_hooks['on_event_strict'] is None
+    assert jobs._scheduled_task_hooks == original_hooks

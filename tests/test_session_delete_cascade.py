@@ -51,6 +51,11 @@ def test_batch_endpoint_expands_child_first_and_keeps_worker_cleanup(monkeypatch
     scheduled = []
 
     class FakeSessions:
+        def list_all(self, *, load_history):
+            assert load_history is False
+            return [_sess.Session(id='parent', name='parent', managed=['child']),
+                    _sess.Session(id='child', name='child', managed_by='parent')]
+
         def expand_managed_descendants(self, roots):
             assert roots == ["parent"]
             return ["child"]

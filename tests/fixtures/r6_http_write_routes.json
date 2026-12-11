@@ -27,7 +27,7 @@
   [
     "POST",
     "/api/background-jobs",
-    "_retired_legacy_write"
+    "_retired_background_create"
   ],
   [
     "POST",

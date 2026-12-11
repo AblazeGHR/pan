@@ -167,12 +167,20 @@ def test_owner_blocks_legacy_quota_query_host_before_query_or_effect(canonical, 
     h = canonical
     quota = QuotaRuntime(h.automation.ledger.path.parent, h.root.parent / 'background_jobs')
     before = quota.store.read()
-    with pytest.raises(ContractError, match='fence'):
-        if method == 'ensure_job':
+    # Revision3 restores the source host monitor, not the old generic writer.
+    # Its manual-mode tick is inert and create_monitor rejects before query;
+    # direct admission outside the host scope still meets the owner fence.
+    if method == 'ensure_job':
+        with pytest.raises(ContractError, match='fence'):
             quota.ensure_job(before, 'once', 0)
-        else:
-            asyncio.run(getattr(quota, method)())
+    elif method == 'tick_jobs':
+        asyncio.run(quota.tick_jobs())
+    else:
+        with pytest.raises(ValueError, match='Automatic policy required'):
+            asyncio.run(quota.create_monitor())
     assert quota.store.read() == before
+    with h.service.transaction(readonly=True) as db:
+        assert h.service._all(db, 'job') == []
 
 
 @pytest.mark.parametrize('method', ['reserve', 'checkpoint', 'quarantine', 'remove_owned', 'compose', 'recover', 'cancel'])

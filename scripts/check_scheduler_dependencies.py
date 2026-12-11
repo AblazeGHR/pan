@@ -11,7 +11,7 @@ RETIRED = {"packages.scheduler.store", "packages.scheduler.time_events"}
 
 
 def scan(root):
-    static, dynamic, errors = [], [], []
+    static, dynamic, errors, quota_reads = [], [], [], []
     files = sorted((root / "packages").rglob("*.py"))
     for path in files:
         source = path.read_text(encoding="utf-8-sig")
@@ -22,6 +22,11 @@ def scan(root):
         except SyntaxError as exc:
             errors.append({"path": relative, "line": exc.lineno, "message": exc.msg})
             continue
+        quota_imports = {id(child) for fn in tree.body if isinstance(fn, ast.ClassDef) and fn.name == 'Runtime'
+                         for method in fn.body if isinstance(method, ast.FunctionDef) and method.name == '_ensure_job'
+                         for child in ast.walk(method) if isinstance(child, ast.ImportFrom)
+                         and child.module == 'packages.scheduler.store' and child.level == 0
+                         and [(alias.name, alias.asname) for alias in child.names] == [('_job_from_payload', None)]}
         for node in ast.walk(tree):
             modules = []
             if isinstance(node, ast.Import):
@@ -32,7 +37,13 @@ def scan(root):
                     module = importlib.util.resolve_name("." * node.level + module, package)
                 modules = [module, *(module + "." + alias.name for alias in node.names)]
             for module in sorted(set(modules) & RETIRED):
-                static.append({"path": relative, "line": node.lineno, "module": module})
+                hit = {"path": relative, "line": node.lineno, "module": module}
+                if (relative == 'packages/automation/quota_policy.py' and id(node) in quota_imports):
+                    # Frozen Practical protected quota-query record parsing.
+                    # No general scheduler host/dispatch import is allowed.
+                    quota_reads.append(hit)
+                else:
+                    static.append(hit)
             if isinstance(node, ast.Call):
                 name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
                 if name not in {"import_module", "__import__", "find_spec", "spec_from_file_location", "exec_module"}:
@@ -50,6 +61,7 @@ def scan(root):
     unreviewed = [row for row in dynamic if "/e2e/" not in row["path"]
                   and (row["path"], row["literal"]) not in reviewed]
     return {"files": len(files), "staticLegacyHostImports": static, "dynamicCandidates": dynamic,
+            "approvedQuotaRecordParserImports": quota_reads,
             "literalDynamicLegacyHostImports": [row for row in dynamic if row["literal"] in RETIRED],
             "unreviewedProductionDynamicImports": unreviewed,
             "pythonParseErrors": errors}
