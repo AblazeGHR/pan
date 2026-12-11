@@ -619,4 +619,3 @@ describe('SessionList normal-mode hold re-parks the pressed Session', () => {
     expect(selected()).toEqual(['A']);
   });
 });
-
