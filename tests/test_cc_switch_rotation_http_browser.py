@@ -86,19 +86,31 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
             # Fixture-only integration with main's current real UserAuth format;
             # CC production files remain the exact frozen Practical blobs.
             svc.auth.initialize(password)
-            await svc.start()
-            async with panel_lifespan(app, lambda: manifest, tmp_path / 'data') as host:
-                async with runtime.lifespan(server) as plugin:
-                    runtime_box.append(plugin)
-                    bridge = plugin.controller.bridge
-                    for action, operation in [('list', 'panel_list'), ('quota', 'panel_quota'),
-                                              ('config', 'panel_config'), ('order', 'panel_order')]:
-                        async def execute(arguments, operation=operation):
-                            return await asyncio.to_thread(bridge.invoke, operation, arguments)
-                        host.local_executors[('cc-switch-bridge', 'accounts', 'cc-switch-bridge.' + operation)] = execute
-                    yield
-            await svc.close()
-            app.state.automation = None
+            # Main's generic Automation event host requires a real canonical
+            # owner. Only the isolated fixture is composed; CC stays frozen.
+            from packages.jobs.final_service import bind
+            final = bind(app, svc, tmp_path / 'canonical')
+            final.owner.claim(0)
+            final.owner.set_state('active')
+            try:
+                await svc.start()
+                async with panel_lifespan(app, lambda: manifest, tmp_path / 'data') as host:
+                    async with runtime.lifespan(server) as plugin:
+                        runtime_box.append(plugin)
+                        bridge = plugin.controller.bridge
+                        for action, operation in [('list', 'panel_list'), ('quota', 'panel_quota'),
+                                                  ('config', 'panel_config'), ('order', 'panel_order')]:
+                            async def execute(arguments, operation=operation):
+                                return await asyncio.to_thread(bridge.invoke, operation, arguments)
+                            host.local_executors[('cc-switch-bridge', 'accounts', 'cc-switch-bridge.' + operation)] = execute
+                        yield
+            finally:
+                try:
+                    await svc.close()
+                finally:
+                    await final.close()
+                    app.state.automation = None
+                    app.state.job_final_service = None
         monkeypatch.setattr(server.app.router, 'lifespan_context', owned)
         sock = socket.socket()
         sock.bind(('127.0.0.1', 0))

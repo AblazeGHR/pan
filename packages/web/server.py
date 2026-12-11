@@ -398,7 +398,6 @@ async def _transfer_owned_lifespan(app: FastAPI, owner):
                                 _log('[Pan] ACP local transport unavailable on this platform')
                             elif (sess.SESSION_DIR.parent / 'acp').is_dir():
                                 from packages.acp.local import Listener
-                                import sys
                                 try:
                                     acp_listener = Listener(sess.SESSION_DIR.parent, sys.modules[__name__])
                                     acp_listener.start()
