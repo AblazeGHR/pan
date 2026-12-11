@@ -59,7 +59,7 @@ export function sanitizeBehavior(value: unknown): BehaviorSettings {
   return { autoLockIllegalQueue: raw.autoLockIllegalQueue !== false };
 }
 export interface TerminalBehaviorSettings { autoReportByErrorType: Record<string, boolean>; illegalByErrorType?: string[] }
-export const DEFAULT_TERMINAL_BEHAVIOR: TerminalBehaviorSettings = { autoReportByErrorType: {} };
+export const DEFAULT_TERMINAL_BEHAVIOR: TerminalBehaviorSettings = { autoReportByErrorType: {}, illegalByErrorType: [] };
 export function sanitizeTerminalBehavior(value: unknown): TerminalBehaviorSettings {
   const raw = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   const entries = raw.autoReportByErrorType && typeof raw.autoReportByErrorType === 'object'

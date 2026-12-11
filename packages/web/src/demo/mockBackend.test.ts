@@ -37,7 +37,7 @@ describe('frontend mock backend', () => {
 
   it('rejects handoff instead of pretending relationship transfer succeeded', async () => {
     await expect(handoffSession('mock-alpha', { handoffPrompt: 'brief' })).rejects.toThrow(
-      'Session handoff is unavailable in demo mode',
+      'Session handoff is unavailable in demo mode. Connect to an independent Pan instance.',
     );
   });
 

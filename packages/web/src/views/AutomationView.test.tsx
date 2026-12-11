@@ -43,7 +43,7 @@ beforeEach(async () => {
     }
     const body = JSON.parse(init.body as string || '{}') as Record<string, unknown>;
     writes.push({ url, init, body });
-    if (url.endsWith('/login')) return response({ token: 'private-token', expiresIn: 43200 });
+    if (url.endsWith('/login')) return response({ expiresIn: 43200 });
     if (rejectStatus) return response({ detail: 'rejected' }, rejectStatus);
     if (url.endsWith('/triggers')) {
       const item = { ...saved, ...body.item as object, revision: Number(body.expectedRevision) + 1 };
@@ -67,10 +67,14 @@ it('deduplicates refresh and rejects an old read after mutation invalidation', a
   release(response(stale)); await first;
   expect(useAutomationStore.getState().data?.automation.revision).toBe(2);
 });
-it('sends Bearer for cancel and never retries rejected effects', async () => {
+it('uses cookie auth for cancel and never retries rejected effects', async () => {
   await automationLogin('secret'); rejectStatus = 409;
+  expect(useAutomationAuth.getState()).toMatchObject({ token: null, authenticated: true });
   await expect(automationRequest('automation/runs/r1/cancel', 'POST', { expectedRevision: 3 })).rejects.toMatchObject({ status: 409 });
-  expect(writes.filter((w) => w.url.endsWith('/cancel'))).toHaveLength(1);
+  const cancellations = writes.filter((w) => w.url.endsWith('/cancel'));
+  expect(cancellations).toHaveLength(1);
+  expect(cancellations[0]!.init.credentials).toBe('same-origin');
+  expect(new Headers(cancellations[0]!.init.headers).has('Authorization')).toBe(false);
 });
 it('creates the Event target template as a normal Action using the registry revision', async () => {
   render(<TestRouter><AutomationView /></TestRouter>);
