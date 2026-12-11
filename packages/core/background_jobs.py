@@ -58,6 +58,7 @@ class _RunnerSpawnFailed(OSError):
 
 
 def _legacy_write(fn):
+    from functools import wraps
     from packages.jobs.runtime_owner import legacy_writer
     signature = inspect.signature(fn)
     def profile(*args, **kwargs):
@@ -68,7 +69,21 @@ def _legacy_write(fn):
         return Path(root).resolve().parent
     # Reserve before acquiring a store/job lock. Only the final file commit
     # takes the authority transaction, so lock order cannot invert with RMW.
-    return legacy_writer(profile, reservation=fn.__name__ != "_write_job")(fn)
+    fenced = legacy_writer(profile, reservation=fn.__name__ != "_write_job")(fn)
+    @wraps(fn)
+    def scoped(*args, **kwargs):
+        from packages.jobs.cc_legacy import quota_writer
+        values = signature.bind_partial(*args, **kwargs).arguments
+        if fn.__name__ == '_write_job':
+            root = Path(values['path']).parent.parent
+        else:
+            root = values.get('registry_root') or os.environ.get('PAN_BACKGROUND_JOBS_DIR') or DEFAULT_ROOT
+        scope = quota_writer(fn.__name__, values, root)
+        if scope is None:
+            return fenced(*args, **kwargs)
+        with scope:
+            return fn(*args, **kwargs)
+    return scoped
 
 
 def _root(registry_root: str | Path | None = None) -> Path:
@@ -226,6 +241,14 @@ def _save(job: dict, registry_root: str | Path | None = None) -> dict:
 
 @_legacy_write
 def _create(job: dict, registry_root: str | Path | None = None) -> dict:
+    from packages.jobs.cc_legacy import scoped_registry
+    if scoped_registry():
+        with _lock, _job_lock(job["jobId"], registry_root):
+            path = _job_path(job["jobId"], registry_root)
+            if path.exists():
+                raise ValueError("job id already exists")
+            _write_job(path, job, created=True)
+        return job
     from packages.jobs.final_runtime.coordinator import JsonRegistryStore
     return JsonRegistryStore(_root(registry_root)).publish(job, create=True, publisher=_write_job)
 
@@ -233,6 +256,16 @@ def _create(job: dict, registry_root: str | Path | None = None) -> dict:
 @_legacy_write
 def _update(job_id: str, changes: dict[str, Any], *, replace: dict | None = None,
             registry_root: str | Path | None = None) -> dict:
+    from packages.jobs.cc_legacy import scoped_registry
+    if scoped_registry():
+        with _lock, _job_lock(job_id, registry_root):
+            path = _job_path(job_id, registry_root)
+            current = replace if replace is not None else _load_path(path)
+            if not current:
+                raise ValueError("job not found")
+            current.update(changes)
+            _write_job(path, current)
+            return current
     from packages.jobs.final_runtime.coordinator import JsonRegistryStore
     return JsonRegistryStore(_root(registry_root)).update(job_id, changes, replace=replace, publisher=_write_job)
 

@@ -280,7 +280,7 @@ def install(server):
         try:
             result=await service().engine.io(policy.store.set_host,
                 {'enabled':data['enabled'],'sessionRoles':data['sessionRoles']},data['expectedRevision'])
-            await policy.cancel_obsolete_jobs(await canonical_actor(request))
+            await policy.cancel_obsolete_jobs()
             return result
         except Conflict as exc:raise HTTPException(409,str(exc)) from exc
         except ValueError as exc:raise HTTPException(400,str(exc)) from exc
@@ -295,7 +295,7 @@ def install(server):
         if policy is None:raise HTTPException(503,'Quota policy unavailable')
         try:
             result=await service().engine.io(policy.store.set_disabled,data['disabledAccountIds'],data['expectedRevision'])
-            await policy.cancel_obsolete_jobs(await canonical_actor(request))
+            await policy.cancel_obsolete_jobs()
             return result
         except Conflict as exc:raise HTTPException(409,str(exc)) from exc
         except ValueError as exc:raise HTTPException(400,str(exc)) from exc
@@ -308,8 +308,8 @@ def install(server):
         policy=getattr(service(),'quota_policy',None)
         if policy is None:raise HTTPException(503,'Quota policy unavailable')
         try:
-            result=await service().engine.io(policy.store.configure,data['mode'],data['maSessionId'],data['expectedRevision'],await canonical_actor(request))
-            await policy.cancel_obsolete_jobs(await canonical_actor(request))
+            result=await service().engine.io(policy.store.configure,data['mode'],data['maSessionId'],data['expectedRevision'])
+            await policy.cancel_obsolete_jobs()
             return result
         except ValueError as exc:raise HTTPException(409,str(exc)) from exc
         except OSError as exc:raise HTTPException(503,'Quota policy persistence failed') from exc
@@ -320,9 +320,8 @@ def install(server):
         if set(data)!={'kind','expectedRevision'}:raise HTTPException(400,'Expected kind/expectedRevision')
         policy=getattr(service(),'quota_policy',None)
         if policy is None:raise HTTPException(503,'Quota policy unavailable')
-        try:return {'job':await policy.create_monitor(data['kind'],data['expectedRevision'],await canonical_actor(request))}
+        try:return {'job':await policy.create_monitor(data['kind'],data['expectedRevision'])}
         except ValueError as exc:raise HTTPException(409,str(exc)) from exc
-        except RuntimeError as exc:raise HTTPException(503,str(exc)) from exc
         except OSError as exc:raise HTTPException(503,'Quota Job persistence failed; reload before retry') from exc
 
     @router.post('/api/automation/triggers')

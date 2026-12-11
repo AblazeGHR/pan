@@ -50,8 +50,6 @@ class Service:
         self._runtime_issue_observer = self._observe_runtime_mapping
         from .quota_policy import Runtime as QuotaPolicy
         self.quota_policy = QuotaPolicy(root, Path(root).parent / 'background_jobs')
-        from .quota_host import bind_readonly
-        bind_readonly(self.quota_policy, worker, Path(root).parent)
 
     def canonical(self):
         final = getattr(self, 'final_jobs', None)
@@ -285,6 +283,7 @@ class Service:
             self.wake.clear()
             retry = False
             try:
+                await self.quota_policy.tick()
                 if loop.time() >= maintenance_at:
                     await self.maintenance()
                     maintenance_at = loop.time() + 60
@@ -327,7 +326,7 @@ class Service:
             failures = min(failures + 1, 5) if retry else 0
             # Retry only Event-to-Run persistence, never a failed/uncertain Action.
             # A wake or plugin-ready interrupts this bounded failure backoff.
-            delay = min(2**failures, 30) if retry else max(.1, maintenance_at-loop.time())
+            delay = min(2**failures, 30) if retry else min(1, max(.1, maintenance_at-loop.time()))
             try:
                 await asyncio.wait_for(self.wake.wait(), timeout=delay)
             except TimeoutError:
@@ -344,6 +343,10 @@ class Service:
         if self.auth.path.exists():
             await self.engine.io(self.auth.key)
         await self.engine.io(self.events.initialize)
+        from .quota_host import production
+        self.quota_policy.adapter = production(self.quota_policy.store, self.worker, self.ledger.path.parent.parent)
+        self.quota_policy.adapter.runtime = self.quota_policy
+        await self.quota_policy.recover()
         self.loop = asyncio.get_running_loop()
         self.started = True
         self.dispatcher = asyncio.create_task(self.dispatch(), name='automation-event-dispatch')
