@@ -380,16 +380,25 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         third = api.events(second['nextAfter'])
         assert len(third['events']) == 1
         runner_ledger = root / 'readonly-ledger.json'
+        readonly_bridge = root / 'readonly-fake-bridge'
+        assert not readonly_bridge.exists()
+        # The previous execute scan owns fake-bridge. Read-only scanning must
+        # neither mutate that existing fixture nor create its separate bridge.
+        existing_bridge = root / 'fake-bridge'
+        existing_bridge_bytes = {p.relative_to(existing_bridge): p.read_bytes()
+                                 for p in existing_bridge.rglob('*') if p.is_file()}
         original = {'version': 1, 'cursor': start, 'pending': {}, 'seen': {}, 'batches': []}
         runner_ledger.write_text(json.dumps(original))
         argv = [sys.executable, '-m', 'packages.cc_switch_bridge.rotation', '--script-profile', 'watcher',
-                '--script-data-dir', str(root), '--ledger', str(runner_ledger), '--bridge-data', str(root / 'fake-bridge')]
+                '--script-data-dir', str(root), '--ledger', str(runner_ledger), '--bridge-data', str(readonly_bridge)]
         result = subprocess.run(argv, cwd=h.ROOT, capture_output=True, text=True, timeout=25)
         assert result.returncode == 0, result.stdout + result.stderr
         output = result.stdout
         health = next(json.loads(line) for line in output.splitlines() if '"scan_complete"' in line)
         assert health['cursor'] >= third['nextAfter'] and health['pendingCount'] == 2
-        assert json.loads(runner_ledger.read_text()) == original and not (root / 'fake-bridge').exists()
+        assert json.loads(runner_ledger.read_text()) == original and not readonly_bridge.exists()
+        assert existing_bridge_bytes == {p.relative_to(existing_bridge): p.read_bytes()
+                                         for p in existing_bridge.rglob('*') if p.is_file()}
         script_auth.revoke(root, 'watcher')
         from packages.cc_switch_bridge.rotation import AuthDenied
         with pytest.raises(AuthDenied): api.events(0)
