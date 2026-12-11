@@ -223,6 +223,8 @@ def test_local_panel_build_enable_serves_immutable_react_builds_and_lifecycle(tm
                 assert executable, "no production Chromium is installed for this Playwright revision"
                 browser = playwright.chromium.launch(headless=True, executable_path=executable)
             page = browser.new_page(viewport={"width": 1280, "height": 960})
+            page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            page.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             page.on("pageerror", lambda error: page_errors.append("pageerror"))
             browser_events = []
             page.on("response", lambda response: browser_events.append({

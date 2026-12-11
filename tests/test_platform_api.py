@@ -2,8 +2,8 @@
 
 两个层面：
 
-1. 真实平台：``/api/platform`` 只返回平台名 + 能力布尔值，无需 user key /
-   实例身份，也不泄露路径、账号或版本。
+1. 真实平台：匿名访问遭拒，已认证的 ``/api/platform`` 只返回平台名与
+   能力布尔值，不泄露路径、账号或版本。
 2. 模拟不支持平台（monkeypatch 平台层）：Terminal / Rewind / main lifecycle
    返回稳定的 ``501 unsupported_platform``，不是 500、不是半启动。
 

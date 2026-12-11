@@ -39,6 +39,36 @@ def test_history_encoding_converts_only_non_json_leaves(monkeypatch):
 from packages.web import server
 
 
+def test_inner_policy_and_authenticated_outer_cache_contracts(tmp_path, monkeypatch):
+    """Source 35d70f38: independently retain inner and outer HTTP policy."""
+    from tests.support.owned_http_auth import owned_bearer
+    from packages.core import session as sess
+    headers = owned_bearer(server.app, tmp_path, monkeypatch)
+    target = sess.create('owned-inner-policy', history=[
+        {'role': 'assistant', 'content': 'synthetic body ' * 1000}])
+    app = FastAPI()
+    app.include_router(server.app.router)
+    inner = server.HTTPPolicyMiddleware(app)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(inner), base_url='http://owned') as policy, \
+                httpx.AsyncClient(transport=httpx.ASGITransport(server.app), base_url='http://owned', headers=headers) as user:
+            summary = await policy.get('/api/sessions?summary=1')
+            assert summary.status_code == 200
+            assert summary.headers['cache-control'] == 'private, no-cache'
+            same = await policy.get('/api/sessions?summary=1', headers={'If-None-Match': summary.headers['etag']})
+            assert same.status_code == 304 and same.headers['cache-control'] == 'private, no-cache'
+            for path in ('/api/sessions', f'/api/sessions/{target.id}?view=metadata',
+                         f'/api/sessions/{target.id}/history?limit=20'):
+                response = await policy.get(path)
+                assert response.status_code == 200
+                assert response.headers['cache-control'] == 'no-cache, no-store, must-revalidate'
+            outer = await user.get('/api/sessions?summary=1')
+            assert outer.status_code == 200 and outer.headers['cache-control'] == 'no-store'
+            assert outer.headers['etag']
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("accepted,compressed", [
     ("gzip, br", True), ("gzip;q=0.5", True), ("*", True),
     ("gzip;q=0, *;q=1", False), ("identity", False),
