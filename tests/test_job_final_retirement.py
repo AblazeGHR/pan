@@ -99,7 +99,16 @@ def test_durable_job_route_is_not_bound_to_its_old_handler(method, path):
         assert name not in vars(server)
     routes = matching_routes(method, path)
     assert routes
-    assert all(is_retirement(route.endpoint) for route in routes)
+    assert all(is_retirement(route.endpoint) or cc_watcher_successor(method, path, route.endpoint)
+               for route in routes)
+
+
+def cc_watcher_successor(method, path, handler):
+    # Revision 3 authorizes one exact exception. Generic User/MCP argv refusal
+    # remains exercised below and in test_cc_practical_watcher_binding.
+    from packages.web import server
+    return ((method, path) == ('POST', '/api/background-jobs')
+            and handler is server.api_cc_watcher_background_start)
 
 
 def canonical_successor(method, path, handler):
@@ -120,7 +129,8 @@ def test_old_write_reaches_no_effectful_handler(method, path):
     for route in routes:
         owner = route.endpoint.__module__
         assert (is_retirement(route.endpoint) or owner == "packages.jobs.final_api"
-                or canonical_successor(method, path, route.endpoint)), (
+                or canonical_successor(method, path, route.endpoint)
+                or cc_watcher_successor(method, path, route.endpoint)), (
             method, path, owner, route.endpoint.__name__)
 
 
@@ -207,6 +217,7 @@ def test_retirement_is_implemented_at_the_route_table_not_by_hiding_paths():
         assert routes, (method, path)
         assert all(is_retirement(r.endpoint) or r.endpoint.__module__ == "packages.jobs.final_api"
                    or canonical_successor(method, path, r.endpoint)
+                   or cc_watcher_successor(method, path, r.endpoint)
                    for r in routes), (method, path)
 
 

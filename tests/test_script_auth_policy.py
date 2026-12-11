@@ -277,6 +277,7 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
     from packages.automation.auth import UserAuth
     from scripts.codex_limit_rotate import PanScriptIPC, Ledger, observe
     from tests import test_real_queue_http_e2e as h
+    monkeypatch.setenv('PAN_E2E_SCRIPT_EVENT_SEED', '1')
 
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -359,6 +360,7 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
             if raw['nextAfter'] == start:
                 break
             start = raw['nextAfter']
+        seeded_events = []
         for n in range(201):
             if n in (100, 200):
                 event = issue('fixture-quota-' + str(n))
@@ -370,7 +372,9 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
                                      'confidence': 'unstructured', 'body': 'private-mixed-body'}}
             else:
                 event = {'id': 'fixture-filtered-' + str(n), 'type': 'fixture.other', 'payload': {}}
-            store.append(event, [])
+            seeded_events.append(event)
+        seeded = client.post('/api/test-fixtures/script-events', headers=auth, json={'events': seeded_events})
+        assert seeded.status_code == 200 and seeded.json()['count'] == 201
         first = api.events(start)
         assert first['events'] == [] and first['nextAfter'] > start
         second = api.events(first['nextAfter'])
@@ -386,10 +390,11 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         third = api.events(second['nextAfter'])
         assert len(third['events']) == 1
         runner_ledger = root / 'readonly-ledger.json'
+        readonly_bridge = root / 'readonly-fake-bridge'
         original = {'version': 1, 'cursor': start, 'pending': {}, 'seen': {}, 'batches': []}
         runner_ledger.write_text(json.dumps(original))
         argv = [sys.executable, str(h.ROOT / 'scripts/codex_limit_rotate.py'), '--script-profile', 'watcher',
-                '--script-data-dir', str(root), '--ledger', str(runner_ledger), '--bridge-data', str(root / 'fake-bridge')]
+                '--script-data-dir', str(root), '--ledger', str(runner_ledger), '--bridge-data', str(readonly_bridge)]
         job = client.post('/api/background-jobs', headers=auth, json={'targetSessionId': sid,
             'name': 'Owned filtered IPC scan', 'argv': argv, 'cwd': str(h.ROOT)}).json()
         deadline = time.monotonic() + 25
@@ -401,7 +406,7 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         output = (root / 'background_jobs' / 'logs' / (job['jobId'] + '.log')).read_text(encoding='utf-8')
         health = next(json.loads(line) for line in output.splitlines() if '"scan_complete"' in line)
         assert health['cursor'] >= third['nextAfter'] and health['pendingCount'] == 2
-        assert json.loads(runner_ledger.read_text()) == original and not (root / 'fake-bridge').exists()
+        assert json.loads(runner_ledger.read_text()) == original and not readonly_bridge.exists()
         script_auth.revoke(root, 'watcher')
         from scripts.codex_limit_rotate import AuthDenied
         with pytest.raises(AuthDenied): api.events(0)

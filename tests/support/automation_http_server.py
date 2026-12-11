@@ -48,5 +48,24 @@ if os.environ.get('PAN_TEST_AUTH_CHANNEL_FIXTURE') == '1':
 if os.environ.get('PAN_E2E_POLICY_FAULT'):
     from tests.support.policy_stop_faults import install
     install(data)
+if os.environ.get('PAN_E2E_SCRIPT_EVENT_SEED') == '1':
+    # Test-only seeding runs on the owned host. The external fixture must not
+    # acquire a second writer against the canonical profile owner.
+    from packages.web.server import app
+    from fastapi import Request, HTTPException
+    from packages.automation.authorization import principal
+    from packages.plugins.lifecycle import io
+    @app.post('/api/test-fixtures/script-events')
+    async def script_events(body: dict, request: Request):
+        if await principal(request) != 'user':
+            raise HTTPException(403, 'User required')
+        events = body.get('events')
+        if set(body) != {'events'} or not isinstance(events, list) or len(events) > 201:
+            raise HTTPException(400, 'Invalid owned fixture batch')
+        def seed():
+            for event in events:
+                app.state.automation.events.append(event, [])
+            return {'count': len(events)}
+        return await io(seed)
 from tests.support.isolated_http_server import main
 main()

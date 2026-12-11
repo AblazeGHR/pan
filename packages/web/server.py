@@ -370,6 +370,7 @@ async def _transfer_owned_lifespan(app: FastAPI, owner):
                     bind_core_ipc(plugin_runtime, app, sess.get)
                     from packages.web.script_auth import bind as bind_script_ipc
                     bind_script_ipc(plugin_runtime, DATA_DIR)
+                    unbind_cc_registry = lambda: None
                     try:
                         final_jobs = bind_final_jobs(app, automation, sess.SESSION_DIR.parent / 'job-final', owner=owner)
                         _bind_qq_channel_provider(final_jobs)
@@ -378,6 +379,7 @@ async def _transfer_owned_lifespan(app: FastAPI, owner):
                         final_jobs.outbox_sender = send_final_notice
                         _bind_final_change_notifications(final_jobs)
                         await final_jobs.start(activation=load_config().get('job_runtime_activation'))
+                        unbind_cc_registry = _bind_cc_registry_notifications()
                         await automation.start()
                         from packages.interactions.runtime import bind as bind_interactions
                         if getattr(app.state, 'interaction_trigger_adapter', None) is None:
@@ -428,6 +430,7 @@ async def _transfer_owned_lifespan(app: FastAPI, owner):
                                 try:
                                     await automation.close()
                                 finally:
+                                    unbind_cc_registry()
                                     try:
                                         if final_jobs is not None:
                                             await final_jobs.close()
@@ -574,6 +577,28 @@ async def _deliver_due_reminders() -> int:
     return delivered
 
 ws_clients: set[WebSocket] = set()
+
+
+def _bind_cc_registry_notifications():
+    """Only approved monitor/watcher contexts reach the original WS callbacks."""
+    from packages.jobs.cc_legacy import scoped_registry
+    previous = {key: background_jobs._scheduled_task_hooks[key]
+                for key in ('on_event', 'on_event_strict')}
+    def emit(event):
+        if scoped_registry():
+            return scheduler_api.on_event(event)
+        callback = previous['on_event']
+        return callback(event) if callable(callback) else False
+    async def strict(event):
+        if scoped_registry():
+            return await scheduler_api.emit_strict(event)
+        callback = previous['on_event_strict']
+        if not callable(callback):
+            return False
+        result = callback(event)
+        return await result if inspect.isawaitable(result) else result
+    background_jobs.register_scheduled_tasks(on_event=emit, on_event_strict=strict)
+    return lambda: background_jobs._scheduled_task_hooks.update(previous)
 
 
 def _bind_final_change_notifications(service):
@@ -11682,6 +11707,35 @@ RETIRED_LEGACY_WRITE = {"code": "retired",
                         "message": "Legacy Job write entrypoint retired; use the canonical /api API"}
 
 
+@app.post('/api/background-jobs')
+async def api_cc_watcher_background_start(data: dict, request: Request):
+    # Revision 3 permits exactly the original external watcher launch chain.
+    # UserAuth remains the request authority; the script's IPC profile independently
+    # bounds its targets. Ordinary legacy argv writers retain their tombstone.
+    from packages.automation.authorization import principal
+    if await principal(request) != 'user':
+        raise HTTPException(410, detail=RETIRED_LEGACY_WRITE)
+    from packages.jobs.cc_legacy import validate_watcher_request, watcher_pass
+    try:
+        await asyncio.to_thread(validate_watcher_request, DATA_DIR, data.get('argv'),
+            data.get('cwd'), data.get('targetSessionId'), sess.get, api_origin=str(request.base_url))
+    except (OSError, ValueError, KeyError, TypeError):
+        raise HTTPException(410, detail=RETIRED_LEGACY_WRITE)
+    final = getattr(app.state, 'job_final_service', None)
+    if final is None:
+        raise HTTPException(503, 'Canonical profile owner unavailable')
+    try:
+        with watcher_pass(final.owner, background_jobs._root()):
+            return background_jobs.start(
+                data.get('targetSessionId'), data.get('argv'), data.get('cwd'),
+                label=data.get('label'), name=data.get('name'),
+                hide_window=data.get('hideWindow', True), creator_session_id=data.get('creatorSessionId'))
+    except ValueError as exc:
+        return {'ok': False, 'error': {'code': 'invalid_job', 'message': str(exc)}}
+    except OSError as exc:
+        return {'ok': False, 'error': {'code': 'runner_spawn_failed', 'message': str(exc)}}
+
+
 async def _retired_legacy_write(request: Request):
     """Refuse a pre-canonical durable Job mutation after authenticating it.
 
@@ -11789,8 +11843,7 @@ async def api_background_job_cancel(job_id: str, request: Request = None):
 
 
 # Explicit negative controls only: none of these routes owns a producer.
-for _path, _method in (("/api/background-jobs", "POST"),
-                       ("/api/session-message-jobs", "POST"),
+for _path, _method in (("/api/session-message-jobs", "POST"),
                        ("/api/background-jobs/{job_id}", "PATCH"),
                        ("/api/background-jobs/{job_id}/retry", "POST")):
     app.add_api_route(_path, _retired_legacy_write, methods=[_method],

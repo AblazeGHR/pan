@@ -72,13 +72,15 @@ def _legacy_write(fn):
     fenced = legacy_writer(profile, reservation=fn.__name__ != "_write_job")(fn)
     @wraps(fn)
     def scoped(*args, **kwargs):
-        from packages.jobs.cc_legacy import quota_writer
+        from packages.jobs.cc_legacy import quota_writer, watcher_writer
         values = signature.bind_partial(*args, **kwargs).arguments
         if fn.__name__ == '_write_job':
             root = Path(values['path']).parent.parent
         else:
             root = values.get('registry_root') or os.environ.get('PAN_BACKGROUND_JOBS_DIR') or DEFAULT_ROOT
         scope = quota_writer(fn.__name__, values, root)
+        if scope is None:
+            scope = watcher_writer(fn.__name__, values, root)
         if scope is None:
             return fenced(*args, **kwargs)
         with scope:
@@ -342,7 +344,8 @@ def list_jobs(registry_root: str | Path | None = None) -> list[dict]:
                 job = pan_bridge.public_job(item)
                 if job["jobId"] not in local_ids:
                     jobs.append(job)
-    return sorted(jobs, key=_job_creation_sort_key, reverse=True)
+    from packages.jobs.cc_legacy import watcher_records
+    return sorted(watcher_records(jobs, _root(registry_root)), key=_job_creation_sort_key, reverse=True)
 
 
 def _job_creation_sort_key(job: dict) -> tuple[float, str]:
@@ -685,6 +688,64 @@ def _spawn_background_runner_unlocked(job: dict, registry_root: str | Path | Non
         current["updatedAt"] = time.time()
         _write_job(path, current)
         return _normalize_job(current)
+
+
+def _start_watcher(target_session_id: str, argv: list[str], cwd: str, *,
+          hide_window: bool = True,
+          label: str | None = None,
+          name: str | None = None,
+          description: str | None = None,
+          creator_session_id: str | None = None,
+          registry_root: str | Path | None = None) -> dict:
+    from packages.jobs.cc_legacy import require_watcher_start
+    require_watcher_start(target_session_id, argv, cwd, registry_root)
+    from packages.jobs.window import validate_hide_window
+    validate_hide_window(hide_window)
+    name = normalize_name(name)
+    if name is None:
+        raise ValueError("name is required")
+    if len(name) > 200:
+        raise ValueError("name must be at most 200 characters")
+    if not _sessions.get(target_session_id):
+        raise ValueError("target session does not exist")
+    creator_sid, creator_error = _worker._normalize_source_session_id(creator_session_id)
+    if creator_error:
+        raise ValueError(creator_error)
+    argv, cwd_path = _validate_command(argv, cwd)
+    if registry_root is None:
+        from packages.jobs import pan_bridge
+        remote = pan_bridge.request("start", {
+            "targetSessionId": target_session_id, "creatorSessionId": creator_sid,
+            "argv": argv, "cwd": str(cwd_path), "label": label,
+            "hideWindow": hide_window,
+            "name": name, "description": description,
+        })
+        if remote is not None:
+            public = pan_bridge.public_job(remote)
+            _scheduled_task_emit({"type": "job.created", "jobId": public["jobId"],
+                                  "job": job_public_view(public)})
+            return public
+    job_id = "job_" + secrets.token_hex(12)
+    now = time.time()
+    log_path = _root(registry_root) / "logs" / f"{job_id}.log"
+    job = {
+        "jobId": job_id, "targetSessionId": target_session_id, "argv": argv,
+        "hideWindow": hide_window,
+        "kind": BACKGROUND_PROCESS_KIND, "operation": "run",
+        "creatorSessionId": creator_sid,
+        "sourceStruct": normalize_source({"type": "agent",
+                                          "sessionId": creator_sid}),
+        "targetStruct": normalize_target(target_session_id),
+        "name": normalize_name(name) or default_job_name(registry_root),
+        "description": normalize_description(description),
+        "commandSummary": " ".join(argv[:3]) + (" …" if len(argv) > 3 else ""),
+        "cwd": str(cwd_path), "label": label, "status": "starting",
+        "createdAt": now, "updatedAt": now, "pid": None, "processCreatedAt": None,
+        "logPath": str(log_path), "notificationState": "pending", "terminalEventId": None,
+    }
+    _create(job, registry_root=registry_root)
+    return _spawn_background_runner(job, registry_root=registry_root)
+
 
 
 @_legacy_write
@@ -2001,6 +2062,111 @@ def _save_terminal_broadcast_ledger(ledger: dict) -> None:
     _atomic_write(path, {"jobs": ledger})
 
 
+def _terminal_broadcast_candidate(job: dict, root: str | Path) -> dict | None:
+    """（legacy 路径）读取待补发终态的当前视图；只读，不做任何写入。
+
+    分离 runner 只把终态落盘（自身没有 WS 通道，独立进程所有权不变）；
+    恢复循环在此观测到未广播的终态后，由调用方以严格契约发布，成功后才
+    通过 _mark_terminal_broadcast 持久化幂等标记。发布前崩溃只会让下一
+    tick 重发同一状态（客户端幂等 upsert）；先标记后发布则可能因一次
+    广播失败而永久卡住旧状态，故顺序必须是发布成功 → 标记。
+    scheduled 子任务不在 /api/jobs 列表内且由父任务 finalize 负责广播，
+    这里跳过，避免 GUI upsert 引入列表外作业。
+    """
+    if job.get("scheduledParentJobId"):
+        return None
+    event_id = job.get("terminalEventId") or f"{job['jobId']}:terminal"
+    if job.get("terminalEventEmittedFor") == event_id:
+        return None
+    with _lock, _job_lock(job["jobId"], root):
+        current = _load_path(_job_path(job["jobId"], root))
+        if not current:
+            return None
+        current_event_id = (current.get("terminalEventId")
+                            or f"{current['jobId']}:terminal")
+        if (current.get("status") not in {"completed", "failed", "cancelled"}
+                or current.get("terminalEventEmittedFor") == current_event_id):
+            return None
+        return job_public_view(current)
+
+
+
+def _mark_terminal_broadcast(job_id: str, root: str | Path) -> None:
+    """成功发布后持久化幂等标记；纯簿记，不触碰 updatedAt（否则会把
+    retention 的完成年龄刷新，让本应清理的终态记录逃过清理）。"""
+    with _lock, _job_lock(job_id, root):
+        current = _load_path(_job_path(job_id, root))
+        if not current:
+            return
+        current_event_id = (current.get("terminalEventId")
+                            or f"{current['jobId']}:terminal")
+        if current.get("terminalEventEmittedFor") == current_event_id:
+            return
+        current["terminalEventEmittedFor"] = current_event_id
+        _write_job(_job_path(job_id, root), current)
+
+
+
+async def recover_watcher_notifications(owner) -> int:
+    """Only admitted external watcher records use the original notice loop."""
+    from packages.jobs.cc_legacy import watcher_pass
+    delivered = 0
+    with watcher_pass(owner, _root()):
+        reconcile_running(_root())
+        for root in {_root()}:
+            for job in list_jobs(root):
+                if job.get("kind") in {SERVICE_LIFECYCLE_KIND, SESSION_MESSAGE_KIND,
+                                        SESSION_BROADCAST_KIND, SCHEDULED_TASK_KIND}:
+                    continue
+                if job.get("status") not in {"completed", "failed", "cancelled"}:
+                    continue
+                broadcast = _terminal_broadcast_candidate(job, root)
+                if broadcast is not None and await _scheduled_task_emit_strict({
+                        "type": "job.updated",
+                        "jobId": broadcast["jobId"],
+                        "job": broadcast}):
+                    _mark_terminal_broadcast(broadcast["jobId"], root)
+                if (job.get("notificationState") in {"delivered", "not_applicable"}):
+                    continue
+                # Hold the cross-process job lock through projection and terminal
+                # notification marking; enqueue_notice is idempotent after a crash.
+                with _lock, _job_lock(job["jobId"], root):
+                    current = _load_path(_job_path(job["jobId"], root))
+                    if (not current
+                            or current.get("notificationState") in {"delivered", "not_applicable"}
+                            or current.get("status") not in {"completed", "failed", "cancelled"}):
+                        continue
+                    target = current.get("targetSessionId")
+                    if not target:
+                        current["notificationState"] = "not_applicable"
+                        current["updatedAt"] = time.time()
+                        _write_job(_job_path(current["jobId"], root), current)
+                        continue
+                    event_id = current.get("terminalEventId") or f"{current['jobId']}:terminal"
+                    text = json.dumps({
+                        "jobId": current["jobId"],
+                        "status": current["status"],
+                        "exitCode": current.get("exitCode"),
+                        "logPath": current.get("logPath"),
+                    }, ensure_ascii=False)
+                    result = await _worker.enqueue_notice(
+                        target, text, source="automation", event_id=event_id,
+                        notice_kind="background_job_terminal",
+                        job_id=current["jobId"],
+                        notice_status=current["status"],
+                        creator_session_id=current.get("creatorSessionId"),
+                        target_session_ids=[target],
+                    )
+                    if result.get("ok"):
+                        current["notificationState"] = "delivered"
+                        current["terminalEventId"] = event_id
+                        current["updatedAt"] = time.time()
+                        _write_job(_job_path(current["jobId"], root), current)
+                        delivered += 1
+    return delivered
+
+
+
 async def stop_recovery_loop() -> None:
     """Retained shutdown adapter; no legacy recovery task can be started."""
     return
@@ -2030,8 +2196,6 @@ _RETIRED_ENTRYPOINTS = frozenset({
     '_backlog_undelivered_fire',
     '_fire_scheduled_entry',
     'run_due_scheduled_tasks',
-    '_terminal_broadcast_candidate',
-    '_mark_terminal_broadcast',
     '_broadcast_independent_terminals',
     'recover_notifications',
     '_recovery_loop',
@@ -2040,5 +2204,9 @@ _RETIRED_ENTRYPOINTS = frozenset({
 
 
 def __getattr__(name):
+    if name == 'start':
+        from packages.jobs.cc_legacy import watcher_scope
+        if watcher_scope():
+            return _start_watcher
     from packages.jobs.retired import missing
     return missing(name, _RETIRED_ENTRYPOINTS)

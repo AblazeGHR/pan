@@ -17,6 +17,10 @@ def main() -> int:
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--attempt-id")
     args = parser.parse_args()
+    from packages.jobs.cc_legacy import admitted_watcher, watcher_runner
+    if admitted_watcher(args.job_id, jobs._root()):
+        with watcher_runner(args.job_id, jobs._root()):
+            return _run_legacy.__wrapped__(args)
     from packages.jobs.runtime_owner import OwnerFence
     with OwnerFence(jobs._root().parent).legacy_pass():
         return _run_legacy(args)

@@ -37,3 +37,45 @@ uncertain-result recovery without wake replay, cancellation, a real loopback
 HTTP monitor, and process/cross-profile/closed-owner refusal controls. Stage
 results and remaining watcher work are recorded in the task evidence directory;
 this document alone does not assert final integration acceptance.
+
+## External watcher
+
+The approved exception is the original `POST /api/background-jobs` launch of
+this installation's `scripts/codex_limit_rotate.py` with its Python interpreter.
+The request must have real UserAuth. IPC mode checks the enabled local script
+profile and its fixed Session set or Codex adapter scope; HTTP mode is limited
+to the request's Pan API origin. The original script/rotation modules, argument
+handling after admission, ledger, account effects and deduplication remain
+unchanged. Script credentials are not copied into the Job or argv.
+
+Only this host scope can resolve the old `background_jobs.start` symbol. Its
+original creation body feeds the original independent background Runner.
+The scoped grant binds the immutable command, target, log path and canonical
+owner epoch. An admitted Runner retains that epoch's reservation until it
+finishes; an ungranted or modified record cannot execute under the exception.
+Other old producers, including general argv writes and retry endpoints,
+retain their retirement responses. Non-CC canonical execution is unchanged.
+
+The original terminal broadcast and Session notice blocks run only over
+admitted watcher records. Failed delivery retains the original pending state
+and stable terminal event key. A reopened host may finish an already terminal
+record's original notice without admitting another execution. The monitor and
+watcher maintenance tick is separate from canonical Event inbox dispatch.
+Only approved registry contexts reach the original scheduler WS callbacks;
+the old generic scheduler/Action loop remains retired.
+
+The current stage leaves these dependencies open, with evidence sent to MA:
+
+- `independent_jobs.enabled` forwarding: the separate service's legacy start
+  transport is retired and does not have Pan Session/profile request identity.
+  This mode retains the refusal; there is no local fallback.
+- Old automatic retention: the shared daily marker and source deletion rules
+  conflict with the current shared pin/Attempt protections. No generic old GC
+  loop has been restored.
+- The unified Jobs projection and per-watcher legacy cancellation controls
+  still need a scoped successor review. Ordinary legacy write controls remain
+  retired while that review is open.
+
+These limits prevent an overall CC zero-difference acceptance claim. The
+dedicated production blobs and copied shared source blocks have their own
+checks, separate from these reachable host dependencies.

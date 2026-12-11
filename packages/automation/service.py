@@ -45,6 +45,7 @@ class Service:
         self._runtime_issue_reserved = 0
         self.dispatcher = None
         self.ingester = None
+        self.cc_maintenance = None
         self.job_runtime = None
         self.engine_started = False
         self._runtime_issue_observer = self._observe_runtime_mapping
@@ -283,7 +284,6 @@ class Service:
             self.wake.clear()
             retry = False
             try:
-                await self.quota_policy.tick()
                 if loop.time() >= maintenance_at:
                     await self.maintenance()
                     maintenance_at = loop.time() + 60
@@ -326,11 +326,26 @@ class Service:
             failures = min(failures + 1, 5) if retry else 0
             # Retry only Event-to-Run persistence, never a failed/uncertain Action.
             # A wake or plugin-ready interrupts this bounded failure backoff.
-            delay = min(2**failures, 30) if retry else min(1, max(.1, maintenance_at-loop.time()))
+            delay = min(2**failures, 30) if retry else max(.1, maintenance_at-loop.time())
             try:
                 await asyncio.wait_for(self.wake.wait(), timeout=delay)
             except TimeoutError:
                 pass
+
+    async def maintain_cc_registry(self):
+        # Restore only the two approved old registry consumers. They have their
+        # original one-second host cadence and cannot delay canonical inbox work.
+        from packages.core import background_jobs
+        while not self.stopping:
+            try:
+                await self.quota_policy.tick()
+            except Exception as exc:
+                self.diagnostic('quota-policy', exc)
+            try:
+                await background_jobs.recover_watcher_notifications(self.final_jobs.owner)
+            except Exception as exc:
+                self.diagnostic('cc-watcher-recovery', exc)
+            await asyncio.sleep(1)
 
     async def start(self):
         if self.stopping or self.started:
@@ -351,6 +366,7 @@ class Service:
         self.started = True
         self.dispatcher = asyncio.create_task(self.dispatch(), name='automation-event-dispatch')
         self.ingester = asyncio.create_task(self.ingest_core(), name='automation-core-ingress')
+        self.cc_maintenance = asyncio.create_task(self.maintain_cc_registry(), name='cc-practical-registry')
         self.worker.set_running_observer(self.observe)
         from packages.core.runtime_issues import set_observer
         set_observer(self._runtime_issue_observer)
@@ -364,11 +380,12 @@ class Service:
         await self.quota_policy.close()
         self.wake.set()
         # Settle accepted writes before returning; pending records survive close.
-        tasks = [t for t in (self.ingester, self.dispatcher) if t]
+        tasks = [t for t in (self.ingester, self.dispatcher, self.cc_maintenance) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self.ingester = self.dispatcher = None
+        self.cc_maintenance = None
         async with self.admission:
             self.started = False
         await self.bus.close()

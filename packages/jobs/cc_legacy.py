@@ -9,15 +9,240 @@ from contextvars import ContextVar
 from functools import wraps
 import inspect
 from pathlib import Path
+import argparse
+import hashlib
+import json
+import sys
 import uuid
 
 from packages.jobs.runtime_owner import refused
 
 _scope = ContextVar('cc_legacy_registry_scope', default=None)
+_watcher_scope = ContextVar('cc_practical_watcher_scope', default=None)
 
 
 def scoped_registry():
-    return _scope.get() is not None
+    return _scope.get() is not None or _watcher_scope.get() is not None
+
+
+def watcher_scope():
+    return _watcher_scope.get() is not None
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError('Outside the known watcher command scope')
+
+
+def watcher_arguments(argv, cwd):
+    """Recognize the frozen script, interpreter and its original CLI grammar."""
+    project = Path(__file__).resolve().parents[2]
+    if (not isinstance(argv, list) or len(argv) < 2
+            or not all(isinstance(v, str) for v in argv)
+            or not isinstance(cwd, str) or not Path(cwd).is_dir()):
+        raise ValueError('Outside the known watcher command scope')
+    def path(value):
+        value = Path(value)
+        return (value if value.is_absolute() else Path(cwd) / value).resolve()
+    if (path(argv[0]) != Path(sys.executable).resolve()
+            or path(argv[1]) != project / 'scripts' / 'codex_limit_rotate.py'):
+        raise ValueError('Outside the known watcher command scope')
+    parser = _Parser(add_help=False, exit_on_error=False)
+    for flag in ('--api', '--bridge-data', '--script-profile', '--script-data-dir'):
+        parser.add_argument(flag)
+    parser.add_argument('--ledger', required=True)
+    parser.add_argument('--start-after', type=int)
+    parser.add_argument('--preflight-ledger', action='store_true')
+    parser.add_argument('--execute', action='store_true')
+    try:
+        args = parser.parse_args(argv[2:])
+    except argparse.ArgumentError as exc:
+        raise ValueError('Outside the known watcher command scope') from exc
+    return args, path
+
+
+def validate_watcher_request(root, argv, cwd, target, get_session, *, api_origin):
+    """An authenticated user may launch only this profile's known watcher."""
+    args, path = watcher_arguments(argv, cwd)
+    session = get_session(target)
+    if session is None:
+        raise ValueError('Watcher target Session does not exist')
+    if args.script_profile:
+        if not args.script_data_dir or path(args.script_data_dir) != Path(root).resolve() or args.api:
+            raise ValueError('Watcher IPC profile belongs to another Pan instance')
+        from packages.web import script_auth
+        directory, config, _ = script_auth._paths(root, args.script_profile)
+        for item in (directory.parent, directory, config):
+            script_auth._private(item)
+        profile = script_auth.validate_profile(script_auth._read_json(config)['policy'])
+        if (not profile['enabled'] or (profile['targetMode'] == 'fixed' and target not in profile['sessions'])
+                or (profile['targetMode'] == 'codex' and session.adapter != 'codex')):
+            raise ValueError('Watcher target is outside its configured IPC profile')
+    elif not args.preflight_ledger:
+        from urllib.parse import urlsplit
+        if not args.api or urlsplit(args.api)._replace(path='', query='', fragment='') != urlsplit(api_origin)._replace(path='', query='', fragment=''):
+            raise ValueError('Watcher HTTP API belongs to another Pan instance')
+    return args
+
+
+@contextmanager
+def watcher_pass(owner, root):
+    root = Path(root).resolve()
+    if root.parent != owner.root:
+        refused('Watcher registry belongs to another owner profile')
+    lease = 'cc-watcher-host:' + uuid.uuid4().hex
+    with owner.writer(canonical=True), owner.transaction() as db:
+        db.execute('INSERT INTO legacy_leases VALUES(?)', (lease,))
+    token = _watcher_scope.set({'owner': owner, 'root': root, 'runner': False})
+    try:
+        yield
+    finally:
+        _watcher_scope.reset(token)
+        with owner.transaction() as db:
+            db.execute('DELETE FROM legacy_leases WHERE id=?', (lease,))
+
+
+def require_watcher_start(target, argv, cwd, registry_root):
+    scope = _watcher_scope.get()
+    if scope is None or scope['runner']:
+        raise PermissionError('Generic legacy Job start is retired')
+    from packages.core import background_jobs as jobs
+    if jobs._root(registry_root).resolve() != scope['root']:
+        refused('Watcher start attempted another registry')
+    watcher_arguments(argv, cwd)
+
+
+def _watcher_digest(job):
+    watcher_arguments(job.get('argv'), job.get('cwd'))
+    if job.get('kind') != 'background-process' or job.get('shellCommand') is not None:
+        refused('Watcher grant cannot execute another Job kind')
+    fields = ('jobId', 'kind', 'argv', 'cwd', 'hideWindow', 'targetSessionId',
+              'creatorSessionId', 'sourceStruct', 'targetStruct', 'logPath')
+    return hashlib.sha256(json.dumps({key: job.get(key) for key in fields},
+        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _grants(db):
+    db.execute('CREATE TABLE IF NOT EXISTS cc_watcher_grants('
+               'job_id TEXT PRIMARY KEY, digest TEXT NOT NULL, epoch INTEGER NOT NULL, nonce TEXT NOT NULL)')
+
+
+def _check_watcher(scope, db, job, *, create=False):
+    owner = scope['owner']
+    _grants(db)
+    digest = _watcher_digest(job)
+    if create:
+        if scope['runner']:
+            refused('Watcher Runner cannot create Jobs')
+        owner._check(db, owner.token if owner.lock.file is not None else None)
+        db.execute('INSERT INTO cc_watcher_grants VALUES(?,?,?,?)', (job['jobId'], digest, *owner.token))
+        db.execute('INSERT INTO legacy_leases VALUES(?)', ('cc-watcher:' + job['jobId'],))
+    grant = db.execute('SELECT digest,epoch,nonce FROM cc_watcher_grants WHERE job_id=?', (job['jobId'],)).fetchone()
+    row = db.execute('SELECT epoch,nonce,state FROM owner WHERE singleton=1').fetchone()
+    if (not scope['runner'] and grant is not None and row is not None and grant[0] == digest
+            and tuple(grant[1:]) != tuple(row[:2]) and row[2] == 'active'
+            and job.get('status') in {'completed', 'failed', 'cancelled'}
+            and not db.execute('SELECT 1 FROM legacy_leases WHERE id=?', ('cc-watcher:' + job['jobId'],)).fetchone()):
+        # A confirmed terminal snapshot may finish its original idempotent
+        # notification after a host reopen. This never admits another execution.
+        owner._check(db, owner.token if owner.lock.file is not None else None)
+        db.execute('UPDATE cc_watcher_grants SET epoch=?,nonce=? WHERE job_id=?', (*owner.token, job['jobId']))
+        grant = (digest, *owner.token)
+    if (grant is None or row is None or grant[0] != digest or tuple(grant[1:]) != tuple(row[:2])
+            or row[2] not in ({'active', 'closed'} if scope['runner'] else {'active'})
+            or (scope['runner'] and scope.get('jobId') != job['jobId'])):
+        refused('Watcher Job definition or owner epoch changed')
+    if not scope['runner']:
+        owner._check(db, owner.token if owner.lock.file is not None else None)
+
+
+@contextmanager
+def _watcher_write(scope, job, *, create=False, commit=False):
+    owner = scope['owner']
+    if commit:
+        with owner.transaction() as db:
+            _check_watcher(scope, db, job, create=create)
+            yield
+    else:
+        with owner.transaction() as db:
+            # Creation reserves the grant at the final atomic file commit.
+            if create:
+                owner._check(db, owner.token if owner.lock.file is not None else None)
+            else:
+                _check_watcher(scope, db, job)
+        yield
+
+
+def watcher_writer(name, values, root):
+    scope = _watcher_scope.get()
+    if scope is None:
+        return None
+    if Path(root).resolve() != scope['root']:
+        refused('Watcher writer attempted another registry')
+    if name in {'reconcile_running', 'retry_due'} and not scope['runner']:
+        return watcher_pass(scope['owner'], root)
+    from packages.core import background_jobs as jobs
+    job = values.get('job') or jobs.get(values.get('job_id'), root)
+    if name not in {'_create', '_update', '_write_job', '_spawn_background_runner',
+                    'claim_hidden_runner', 'runner_spawn', 'runner_update'} or not isinstance(job, dict):
+        refused('Watcher scope cannot use a generic legacy operation')
+    if name == '_update' and (values.get('replace') is not None or set(values.get('changes', {})) & {
+            'argv', 'cwd', 'hideWindow', 'kind', 'jobId', 'targetSessionId', 'creatorSessionId',
+            'sourceStruct', 'targetStruct', 'logPath', 'shellCommand'}):
+        refused('Watcher Job definition is immutable')
+    _watcher_digest(job)
+    return _watcher_write(scope, job, create=name == '_create' or values.get('created', False), commit=name == '_write_job')
+
+
+def watcher_records(records, root):
+    """A recovery pass cannot enumerate or mutate unrelated legacy records."""
+    scope = _watcher_scope.get()
+    if scope is None:
+        return records
+    if Path(root).resolve() != scope['root']:
+        refused('Watcher recovery attempted another registry')
+    result = []
+    with scope['owner'].transaction() as db:
+        _grants(db)
+        for job in records:
+            if db.execute('SELECT 1 FROM cc_watcher_grants WHERE job_id=?', (job['jobId'],)).fetchone():
+                _check_watcher(scope, db, job)
+                result.append(job)
+    return result
+
+
+@contextmanager
+def watcher_runner(job_id, root):
+    """Reattach only the original admitted Runner; no alternate command entry."""
+    from packages.jobs.runtime_owner import OwnerFence
+    from packages.core import background_jobs as jobs
+    root = Path(root).resolve()
+    owner = OwnerFence(root.parent)
+    scope = {'owner': owner, 'root': root, 'runner': True, 'jobId': job_id}
+    job = jobs.get(job_id, root)
+    with owner.transaction() as db:
+        _check_watcher(scope, db, job)
+        if not db.execute('SELECT 1 FROM legacy_leases WHERE id=?', ('cc-watcher:' + job_id,)).fetchone():
+            refused('Watcher Runner reservation is absent')
+    token = _watcher_scope.set(scope)
+    try:
+        yield
+    finally:
+        _watcher_scope.reset(token)
+        with owner.transaction() as db:
+            db.execute('DELETE FROM legacy_leases WHERE id=?', ('cc-watcher:' + job_id,))
+
+
+def admitted_watcher(job_id, root):
+    """Read-only discriminator; ungranted historical Jobs stay retired."""
+    import sqlite3
+    path = Path(root).resolve().parent / 'job-runtime-owner.sqlite3'
+    if not path.is_file():
+        return False
+    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cc_watcher_grants'").fetchone():
+            return False
+        return db.execute('SELECT 1 FROM cc_watcher_grants WHERE job_id=?', (job_id,)).fetchone() is not None
 
 
 def _quota_record(job, *, fresh=False):
