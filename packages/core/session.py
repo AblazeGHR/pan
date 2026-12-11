@@ -2785,7 +2785,8 @@ def _save_body(s: Session, force_full: bool = False, *,
                adapter_config_override: dict | None = None,
                adapter_config_publish_keys: frozenset[str] | None = None,
                offline_override: dict | None = None,
-               behavior_state: tuple[dict | None, int] | None = None):
+               behavior_state: tuple[dict | None, int] | None = None,
+               conditional_guard=None):
     """Persist through the migration reader gate.
 
     Direct Worker/self-queue callers and ticketed callers share this wrapper;
@@ -2803,6 +2804,7 @@ def _save_body(s: Session, force_full: bool = False, *,
             adapter_config_publish_keys=adapter_config_publish_keys,
             offline_override=offline_override,
             behavior_state=behavior_state,
+            conditional_guard=conditional_guard,
         )
 
 
