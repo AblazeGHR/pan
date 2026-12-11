@@ -688,9 +688,11 @@ protection switch; child tasks cannot inherit ownership. It holds through saves
 and does not replace the stores' persistence or queue locks. Handoff uses the
 same admission lock but retains the direct-A/B exception above.
 
-The current main store supplies the full Session set, including cold descendants.
-Pinning these checks to a transfer publication generation remains an integration
-dependency of Workspace transfer, recorded in the coverage table.
+Workspace transfer pins these checks to one complete published relationship
+generation, including cold descendants. Workspace deletion reserves all affected
+roots before its first write; an active transfer that owns any root causes an
+explicit conflict. Unrelated published relationships remain readable while an
+import is staging metadata.
 
 Generic canonical Jobs/Actions keep their existing Grant, lifecycle, Attempt,
 receipt and retention contracts. A routing or notification Session does not make

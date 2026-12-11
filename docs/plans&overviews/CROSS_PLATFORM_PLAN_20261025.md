@@ -1,5 +1,27 @@
 # Pan 跨平台支持规划（macOS / Linux）
 
+## Workspace metadata transfer integration (2026-12-11)
+
+Transfer export/preflight use explicit authenticated user authority; confirmed
+commit changes Workspace/Session metadata and pins through the existing save
+tickets, a recoverable operation journal and request-bound receipts. A dedicated
+cooperative profile lock is acquired inside main's canonical OwnerFence lifespan,
+before transfer recovery or Session cache loading. Windows uses lazy msvcrt and
+POSIX uses lazy fcntl directory locking; import does not acquire either lock.
+Unknown dependencies, profile ownership failure and transfer conflicts fail
+explicitly; unsupported native execution is still governed by existing capabilities.
+
+| Contract | Windows | Linux / macOS |
+|---|---|---|
+| Package validation, snapshot/CAS, journal decision recovery, published read generation | Same shared implementation; isolated local acceptance pending for this candidate | Same shared tests; exact-candidate CI remains MA acceptance |
+| Cooperative profile exclusion | msvcrt file lock | fcntl lock on the profile directory inode |
+| Native history, live Worker/account/provider transfer | Excluded from metadata package | Excluded from metadata package |
+
+The profile lock only covers cooperating Pan instances; it does not fence arbitrary
+external filesystem readers/writers or establish power-loss directory durability.
+This integration does not claim real-data migration, production deployment or
+three-platform acceptance from Windows-local tests.
+
 2026-11-06 P6 Group adoption 复用 `job.runtimeOwner`/`processOwner` 的能力与实测边界见
 [P6 平台与兼容矩阵](../reports/ACTION_UNIFICATION_P6_20261106.md#platform-and-delivery-limits)。
 本地 Windows 证据不代表 Linux/macOS 或三平台 CI 验收；未新增 capability。

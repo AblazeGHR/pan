@@ -1,5 +1,24 @@
 # Workspace / Session transfer: transaction boundary review
 
+## Main integration checkpoint (2026-12-11)
+
+The historical reviews and source results below remain provenance. Current
+integration ports f1f1ae04 onto main's canonical owner/metadata/receipt architecture;
+the existing OwnerFence and maintenance behavior stay outermost, and the cooperative
+transfer profile lock/recovery run before Session loading inside that lifespan.
+Source 6934b2fc pins Workspace deletion BAC preflight to the complete published
+relationship generation, including cold protected descendants. The accepted
+0679b446 handoff rule still checks only direct A/existing B, while ordinary
+relationship and Workspace writes retain their whole-affected-set protection.
+
+No source Oneshot path, raw terminal diagnostic projection, legacy writer or
+weakened private Core IPC fixture is restored. main's conditional Queue admission
+guard is forwarded through the new Session mutation wrapper to its original
+durable write boundary. Current candidate verification is recorded separately
+under D:/project/Pan/.workflow/practical-to-main-20261211, not inferred from the
+older numerical results below. Windows/POSIX power-loss durability and arbitrary
+external filesystem readers remain outside this cooperative contract.
+
 This document began as a design review. The online commit candidate is now
 implemented in the transfer module and direct stores, while the broader
 cross-process proof remains bounded by the fencing limits below. Baseline for
