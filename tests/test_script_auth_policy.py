@@ -624,7 +624,11 @@ def test_delegated_event_target_scope_and_source_consistency():
     bad=copy.deepcopy(event); bad['system']['sourceSessionId']='ses_forged'
     rejected_correlation(bad)
     bad=copy.deepcopy(event); bad['system']['sourceSessionId']=bad['payload']['correlation']['sourceSessionId']=42
-    rejected_correlation(bad)
+    numeric=page(bad)
+    assert len(numeric)==1
+    assert 'sourceSessionId' not in json.dumps(numeric)
+    assert valid_issue(numeric[0]['event']) is not None
+    assert numeric[0]['event']['payload']['correlation']['_scriptIdentity'] == script_auth._identity_digest(bad['payload']['correlation'])
     bad=copy.deepcopy(event); bad['system']['sessionId']='ses_other'
     assert page(bad)==[]
     bad=copy.deepcopy(event); bad['payload']['correlation']['sessionId']='ses_other'

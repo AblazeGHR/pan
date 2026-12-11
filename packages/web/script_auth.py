@@ -195,9 +195,6 @@ def _correlation(value, sid, allowed=()):
     keys = set(SYSTEM_FIELD_NAMES) | {'generation', 'accountId', 'taskSeq', 'executionSeq', 'runtimeEpoch'}
     if not isinstance(value, dict) or set(value) - keys or value.get('sessionId') != sid:
         return None
-    source = value.get('sourceSessionId')
-    if source is not None and (not isinstance(source, str) or not 0 < len(source) <= 256):
-        return None
     if any(not ((isinstance(v, str) and 0 < len(v) <= 256) or type(v) is int)
            for v in value.values()):
         return None
