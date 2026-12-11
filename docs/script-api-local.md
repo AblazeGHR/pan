@@ -167,7 +167,7 @@ or prove Worker binding or Wake consumption. Review the retained ledger and
 unknown effects before operating an existing watcher.
 
 
-## Event delivery entry audit (Practical)
+## Scoped event delivery entry audit
 
 | Entry | Default delivery and authority | Evidence |
 | --- | --- | --- |
