@@ -5,6 +5,7 @@ import json
 
 from . import session as sess
 from . import worker
+from .agent_control import actor
 
 
 _attempts: dict[tuple[str, str], asyncio.Task] = {}
@@ -179,7 +180,11 @@ async def report_consume(session_id: str, item_id: str | None = None) -> dict:
         return {"ok": False, "error": "caller_unavailable"}
     task = _report_attempts.get(session_id)
     if task is None:
-        task = asyncio.create_task(_report_consume(session_id))
+        # Self-consumption is an Agent operation even when invoked by a
+        # server-owned task. Keep that authority through the final handoff
+        # recheck after the reservation save yields.
+        with actor('agent'):
+            task = asyncio.create_task(_report_consume(session_id))
         _report_attempts[session_id] = task
         def finished(done):
             if _report_attempts.get(session_id) is done:
@@ -275,7 +280,8 @@ async def consume(session_id: str, item_id: str) -> dict:
     key = (session_id, item_id)
     task = _attempts.get(key)
     if task is None:
-        task = asyncio.create_task(_consume(session_id, item_id))
+        with actor('agent'):
+            task = asyncio.create_task(_consume(session_id, item_id))
         _attempts[key] = task
 
         def finished(done):

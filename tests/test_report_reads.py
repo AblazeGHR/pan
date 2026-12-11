@@ -369,7 +369,8 @@ def test_real_http_mcp_report_handoff_metadata_only(monkeypatch,record_property,
 
 
 @pytest.mark.parametrize("failure", ["reservation-save", "pause-after-save", "readonly-after-save", "lease-after-save", "owner-after-save"])
-def test_native_reservation_failure_or_final_gate_never_writes(monkeypatch, failure):
+@pytest.mark.parametrize('caller_kind', [None, 'user', 'agent'])
+def test_native_reservation_failure_or_final_gate_never_writes(monkeypatch, failure, caller_kind):
     async def run():
         s,a,b,_ = setup()
         _,stdin = runtime(s)
@@ -395,7 +396,9 @@ def test_native_reservation_failure_or_final_gate_never_writes(monkeypatch, fail
         assert all(row in s.queue_pending for row in (a,b))
         assert not a.get("queueSteerPending") and not b.get("queueSteerPending")
         assert [row["id"] for row in s.queue_pending][:2] == ["a","b"]
-    asyncio.run(run())
+    from packages.core.agent_control import actor
+    with actor(caller_kind):
+        asyncio.run(run())
 
 
 def test_cold_consume_preserves_prior_history_and_shared_session(monkeypatch):
