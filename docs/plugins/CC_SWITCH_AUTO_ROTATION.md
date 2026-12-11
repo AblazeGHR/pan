@@ -1,6 +1,174 @@
-# CC Switch Bridge diagnostics
+# CC Switch Bridge Auto Rotation
 
-Current candidate: quota diagnostics only. Rotation ownership, account UI and recovery reminder integration are separate in-progress source packages.
+Auto Rotation is an administrator subpage of CC Switch. It is disabled by
+default. Its runner belongs to the plugin's server lifespan and does not depend
+on a browser tab. Account rules, ledgers, priorities and recovery observation
+live in `packages/cc_switch_bridge`; Pan Core only supplies generic notification
+source registration and its existing delivery outbox.
+
+## Starting and stopping
+
+Accounts and Auto Rotation retain a minimal display snapshot in the same
+browser tab's session storage. Re-entering, reloading, or refreshing shows the
+last successful display while a normal read runs in the background. A failed
+read keeps that display with an explicit stale/error notice. All account and
+settings writes stay disabled until the current view's live read succeeds;
+cached revisions are never used to authorize changes.
+
+The display partition comes from a verified login/session response, remains
+stable during renewal, and changes on a new login. Logout, 401 and a changed
+login reject the old cache and late responses. No credentials, full unresolved
+batches, diagnostic state or notification contact targets enter this cache.
+
+The built-in panel also offers three independent fallback-account filters. New
+and older configurations default to all three off. Enabled rules combine with
+AND: remaining weekly percent (`100 - usedPercent`) must meet its minimum;
+actual time until weekly reset must be at most D days and H hours (24 hours per
+day, without rounding); remaining weekly percent must be at least N times
+`floor(seconds until weekly reset / 86400)`. Less than one day counts as zero.
+Percent thresholds accept 0–100; days and hours are nonnegative integers, with
+hours 0–23. Disabled thresholds do not affect eligibility.
+
+Filters apply only to already usable alternatives, before the existing ordering.
+A usable current account stays selected. Disabled accounts and incomplete or
+stale quota samples retain their existing safeguards. Saving uses the panel's
+normal revision-protected action and persists without enabling rotation,
+switching accounts, or replacing the generation. If usable alternatives are all
+filtered out, pending stays retained, distinguished from quota exhaustion, and
+is re-evaluated after five minutes. Changed filters allow re-evaluation on the
+next normal scan. Unknown in-flight switches are never duplicated.
+
+Every off-to-on transition requires an explicit choice:
+
+- **Resume** retains the last generation's cursor, pending, seen, unresolved
+  effects and waiting batches. It consumes durable events retained while off.
+- **New events** reads the authoritative EventStore sequence at enable time and
+  creates a new generation. Historical events and batches do not enter it. Old
+  generation files remain available for audit.
+
+First use has no resumable ledger and states that explicitly. A settings revision
+rejects stale writes. Panel request IDs retain their original response; an
+unconfirmed write must be reconciled by reading state before another submission.
+Stop serializes behind any admitted scan, commits disabled, then releases owner.
+Shutdown drains scan IO before releasing the owner. Restart resumes the enabled
+generation automatically; it does not reinterpret its original start mode.
+
+The `.rotation-owner.lock` fence covers the plugin and the compatibility CLI,
+independently of their ledger filenames. The CLI also refuses while plugin
+configuration is enabled, including between service lifetimes. The old script
+is a thin entry into the same plugin module; its import alias preserves existing
+Python integrations. There is no second copy of the rotation algorithm.
+
+An active legacy external rotation Job detected in the Job registry blocks
+enable and every scan. The published launcher family is recognized by its argv:
+`.workflow/practical-rotation-event-continuation-YYYYMMDD/run-codex-watcher-{clean,restart}-*.ps1`.
+Its display name and cwd are not ownership proof. Another profile's active
+launcher is also refused because it may target the same installed account domain.
+Known direct rotation scripts remain conflicts. Unrelated scripts are negative
+controls, and terminal registry records do not block enable.
+
+The plugin additionally holds the published legacy launcher's exact fence,
+`<Pan profile root>/.workflow/practical-script-api-20261123/codex-watcher.lock`.
+The host derives this root from its owned `DATA_DIR.parent`; it never follows a
+Job argv to open another profile's files. Lock order is legacy fence, plugin
+owner, then generation ledger, with reverse release. Both owner handles remain
+held between scans and through scan drain; disable commits before release.
+The old Windows launcher's `FileShare.None` handle blocks the plugin, and the
+plugin's open handle blocks that launcher's later exclusive open. Existing fence
+contents are not written, truncated, unlinked or replaced. A script-version/hash
+check causing an old launcher to exit is not part of the exclusion proof.
+
+The plugin does not cancel/restart a Job or alter a ledger. Another profile's
+legacy fence is not opened. Arbitrary unregistered processes using a different
+fence remain outside this compatibility boundary. There is no automatic takeover
+of a production watcher, script profile or ledger.
+
+| Compatibility boundary | Windows | POSIX |
+| --- | --- | --- |
+| Plugin/compatibility CLI owner | Existing nonblocking byte lock | Existing nonblocking flock |
+| Exact legacy fence | Retained handle interoperates with published .NET FileShare.None | Nonblocking flock; Windows launcher is not a POSIX entry point |
+| Legacy registry admission | Same argv family and terminal-state rules | Same argv family and terminal-state rules |
+| Lock conflict | Explicit rotation_owner_busy; no scan or effects | Explicit rotation_owner_busy; no scan or effects |
+
+## Account selection and permissions
+
+Codex official provider profiles use the existing complete, fresh five-hour and
+weekly quota sampler. Current usable selection stays selected. If a change is
+needed, eligible accounts retain the existing ordering, then a stable descending
+priority sort is applied. Unset priority is zero; equal priority preserves the
+existing order. Higher numbers mean higher preference (0–10000).
+
+When all accounts are exhausted, the wait time remains each account's latest
+blocking-window reset, followed by the earliest such account time plus 300s.
+Unknown quota is not availability. Existing error-event admission, terminal
+identity, delayed restart, offline/Illegal Wake and uncertain-effect identity
+remain the shared rotation implementation's responsibility.
+
+`nonManualDisabled` remains independent of priority. Selection omits disabled
+profiles; an actual non-manual switch rechecks its gate immediately before the
+CLI command, and continuation rechecks a selected profile's gate. Manual Panel
+switching remains available. Priority and rotation/recovery configuration are
+Panel-only capabilities, absent from Agent directories. Script/Agent transport
+cannot register a host executor or notification source.
+
+## Recovery reminders
+
+The plugin stores notification authorization in `recovery-routes.json`, including
+a stable grant epoch and revision. Configuration changes replace the epoch;
+old pending attempts cannot acquire a new route. Each authorization epoch starts
+a fresh observation baseline; initial availability is silent.
+
+A fresh known sample must first show an exhausted window. Only a later fresh
+sample proving **both** windows available creates a recovery identity, derived
+from account and observed blocked-window reset cycle. Partial recovery, elapsed
+time, unknown/stale data, repeated samples, and unstable account catalogs do not
+create recovery. Account/cycle identities and admission states survive restart.
+
+The reusable channel editor is the existing MsgBridge System/Browser/QQ contact
+UI. The plugin registers a host-trusted, no-Session source with
+`source_notifications`. It uses that module's existing admission transaction,
+durable per-target claim, system sender, opaque browser handle, QQ sender and
+receipt interpretation. No synthetic Session or QQ-specific sending bypass is
+created. Unregistered sources cannot admit events; already pending plugin
+attempts are parked until re-registration after startup. Authorization is checked
+again before claim and browser content fetch. Unknown/attempted external effects
+are never automatically retried. This is durable deduplication, **not** a claim
+of transport exactly-once delivery.
+
+## Validation and evidence
+
+Run direct tests via `scripts/run_tests_isolated.py` with an explicit interpreter.
+Relevant suites are `test_cc_switch_auto_rotation.py`,
+`test_cc_switch_notification_routes.py`, `test_cc_switch_rotation_http_browser.py`,
+the original `test_codex_limit_rotate_script.py`, `test_cc_switch_bridge_gates.py`,
+`test_source_notifications.py`, and `test_plugin_platform.py`.
+
+The HTTP/browser test starts the production Pan ASGI app with owned automation,
+Panel, plugin and outbox lifespans on an ephemeral port, and real isolated
+Chromium against production assets. It simulates the compatible CLI, quota, QQ
+transport and OS transport. It does not start provider Workers, contact a real
+account/contact, or run unrelated service lifecycles. Evidence is ignored under
+`evidence/cc-switch-auto-rotation-20261203/`; screenshots/logs/JUnit are not source
+artifacts. Full production-service startup, real provider/OS delivery, remote
+three-platform CI, deployment and MA acceptance remain separate claims.
+
+Observed implementation regressions were corrected before candidate delivery:
+the shared editor wrapper now normalizes optional stored settings before passing
+controlled props (TypeScript build gate); the plugin editor no longer remounts on
+each saved revision (real browser verifies save feedback); all control mutations
+acquire the same owner fence (replica-disable regression). Original failing Job
+logs and JUnit remain in ignored evidence. These fixes are enforced by typecheck,
+the browser scenario and direct concurrency contracts rather than a manual rule.
+
+MA then found a missed legacy owner: the original name heuristic did not match
+`Codex 换号 watcher · 续跑` or the published PowerShell argv. Synthetic exact
+clean/restart records reproduced two failures before repair. The durable repair
+adds argv-family admission and the exact legacy fence held across scans, with
+real OS exclusion tests, cross-profile boundaries and non-watcher negatives.
+`legacy-owner-red.xml` and `legacy-owner-green.xml` retain the red/green evidence.
+This corrects the original task's requirement to reject/cooperate with the active
+external watcher; no live watcher was inspected or stopped during verification.
+
 
 ## Quota failure and slow-query diagnostics
 

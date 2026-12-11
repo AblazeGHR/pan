@@ -9,7 +9,8 @@ from types import SimpleNamespace
 from .catalog import Catalog, digest
 from .data import plugin_data_dir
 from .panel_builds import PanelBuildStore
-from .runtime import Runtime, error
+from .runtime import Runtime, error, read_api_document
+import jsonschema
 
 
 class PanelHost:
@@ -22,6 +23,8 @@ class PanelHost:
         self.locks = {}
         self.tasks = set()
         self.closing = False
+        # Set only by trusted host lifecycle code; never interpreted from a manifest.
+        self.local_executors = {}
 
     def panels(self):
         result = []
@@ -126,18 +129,32 @@ class PanelHost:
                 'plugin_bindings': [{'plugin_id': plugin.id, 'enabled': True, 'mode': mode}]})
             try:
                 name = spec['capability']
-                if view == 'native':
-                    descriptors = await self.runtime.directory(sid, view)
-                    name = next(d['native_name'] for d in descriptors if d['name'] == name)
-                # No outer timeout: provider deadlines return uncertainty, and close drains admitted work.
-                result = await self.runtime.handle({'session_id': sid, 'operation': 'call', 'view': view,
-                    'name': name, 'arguments': arguments})
+                executor = self.local_executors.get((plugin.id, panel_id, name))
+                if executor is not None:
+                    document = await asyncio.to_thread(read_api_document, plugin)
+                    cap = next(c for c in document['capabilities'] if c['id'] == name)
+                    jsonschema.validate(arguments, cap['input_schema'])
+                    value = await executor(arguments)
+                    result = {'content': [{'type': 'text', 'text': json.dumps(value, ensure_ascii=False)}],
+                              'structuredContent': value, 'isError': False}
+                else:
+                    result = await self._provider_call(sid, view, name, arguments)
+            except (ValueError, jsonschema.ValidationError) as exc:
+                result = error(getattr(exc, 'code', 'invalid_arguments'), str(exc))
             except Exception:
                 result = error('execution_unconfirmed', 'Operation did not return a confirmed result; refresh state')
             if request_id:
                 ledger[request_id]['result'] = result
                 self._write(journal, ledger)
             return result
+
+    async def _provider_call(self, sid, view, name, arguments):
+        if view == 'native':
+            descriptors = await self.runtime.directory(sid, view)
+            name = next(d['native_name'] for d in descriptors if d['name'] == name)
+        # No outer timeout: provider deadlines return uncertainty, and close drains admitted work.
+        return await self.runtime.handle({'session_id': sid, 'operation': 'call', 'view': view,
+            'name': name, 'arguments': arguments})
 
     @staticmethod
     def _write(path, value):

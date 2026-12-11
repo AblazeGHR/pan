@@ -1,23 +1,189 @@
-/* global process, URL, setTimeout, console, document, innerWidth */
-/* Real production components in real Chromium. Every API is a stateful mock;
- * no cc-switch CLI or user data is touched. */
+/* Real isolated HTTP/auth/Chromium. Read delays and changed synthetic display
+ * values are controlled at the browser transport, never a live CLI account. */
 import assert from 'node:assert/strict';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { mkdir, writeFile } from 'node:fs/promises';
 import { chromium, expect } from '@playwright/test';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
+import { fileURLToPath } from 'node:url';
 import { createServer, transformWithEsbuild } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwind from '@tailwindcss/vite';
 
+async function runAuthenticatedCacheFixture() {
+const base = process.env.PAN_TEST_BASE;
+const evidence = process.env.PAN_TEST_EVIDENCE;
+assert.ok(base && evidence);
+await mkdir(evidence, { recursive: true });
+const browser = await chromium.launch({ headless: true });
+const results = [];
+const errors = [];
+const panelUrl = `${base}/react/plugins/cc-switch-bridge/accounts`;
+const actions = '**/api/plugins/cc-switch-bridge/panels/accounts/actions/';
+const login = async context => {
+  const response = await context.request.post(`${base}/api/automation/login`, {
+    headers: { Origin: base }, data: { key: process.env.PAN_TEST_PASSWORD },
+  });
+  assert.equal(response.status(), 200);
+};
+async function hold(page, action, { fail = false, change = false } = {}) {
+  let release;
+  let started;
+  let completed;
+  const held = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { started = resolve; });
+  const finished = new Promise(resolve => { completed = resolve; });
+  let count = 0;
+  const url = actions + action;
+  await page.route(url, async route => {
+    count++;
+    const response = await route.fetch();
+    const json = await response.json();
+    if (change) {
+      if (action === 'list') json.structuredContent.providers[0].name = 'Synthetic refreshed cache';
+      else json.structuredContent.ledger = { cursor: 1, pendingCount: 9, batchCount: 0, unresolvedBatches: [] };
+    }
+    started();
+    await held;
+    await route.fulfill(fail ? { status: 503, json: { detail: 'synthetic read failure' } } : { response, json });
+    completed();
+  });
+  return { entered, release: async () => { release(); await finished; },
+    count: () => count, close: async () => { await finished; await page.unroute(url); } };
+}
+
+try {
+  const context = await browser.newContext();
+  await login(context);
+  const page = await context.newPage();
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => {
+    const observer = new MutationObserver(() => {
+      const section = document.querySelector('section[aria-label="Auto Rotation"], section[aria-label="CC Switch"]');
+      if (!section || window.__firstPanel) return;
+      const rotation = section.getAttribute('aria-label') === 'Auto Rotation';
+      window.__firstPanel = { rotation, hasData: rotation ? section.textContent.includes('自动轮换：')
+        : !!section.querySelector('h2[aria-label^="Synthetic"]'),
+        stale: section.textContent.includes('正在显示上次成功数据') };
+      observer.disconnect();
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  });
+  for (const rotation of [false, true]) {
+    const url = panelUrl + (rotation ? '?page=auto-rotation' : '');
+    const action = rotation ? 'rotation_status' : 'list';
+    const refresh = () => page.getByRole('button', { name: rotation ? '刷新轮换状态' : '刷新列表', exact: true });
+    const write = () => rotation ? page.getByRole('button', { name: '保存备选筛选', exact: true })
+      : page.getByRole('switch').first();
+    const data = () => rotation ? page.getByText('自动轮换：', { exact: false })
+      : page.getByRole('heading', { name: /^Synthetic/ }).first();
+    await page.goto(url);
+    await expect(write()).toBeEnabled();
+    const reload = await hold(page, action, { change: true });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await reload.entered;
+    await expect(data()).toBeVisible();
+    await expect(write()).toBeDisabled();
+    await expect(page.getByText(/正在显示上次成功数据/)).toBeVisible();
+    assert.deepEqual(await page.evaluate(() => window.__firstPanel), { rotation, hasData: true, stale: true });
+    assert.equal(reload.count(), 1, 'one list/status read across route and mount');
+    await page.screenshot({ path: path.join(evidence, `cache-${action}-reload.png`), fullPage: true });
+    reload.release();
+    await expect(write()).toBeEnabled();
+    if (rotation) await expect(page.getByText('9', { exact: true })).toBeVisible();
+    else await expect(page.getByRole('heading', { name: 'Synthetic refreshed cache', exact: true })).toBeVisible();
+    await reload.close();
+    const manual = await hold(page, action, { fail: true });
+    await refresh().click();
+    await manual.entered;
+    await expect(data()).toBeVisible();
+    await expect(write()).toBeDisabled();
+    manual.release();
+    await expect(page.getByRole('alert').filter({ hasText: 'synthetic read failure' })).toBeVisible();
+    await expect(data()).toBeVisible();
+    await expect(write()).toBeDisabled();
+    await manual.close();
+    await refresh().click();
+    await expect(write()).toBeEnabled();
+    // Navigation away/back uses the same display cache and still revalidates.
+    await page.getByRole('button', { name: rotation ? '账号配置' : 'Auto Rotation', exact: true }).click();
+    const revisit = await hold(page, action);
+    await page.getByRole('button', { name: rotation ? 'Auto Rotation' : '账号配置', exact: true }).click();
+    await revisit.entered;
+    await expect(data()).toBeVisible();
+    await expect(write()).toBeDisabled();
+    revisit.release();
+    await expect(write()).toBeEnabled();
+    await revisit.close();
+    results.push(`${action}: first panel render after reload has same-login cache; single revalidation; changed live success; manual failure retains data and blocks writes; SPA revisit`);
+
+    const cold = await browser.newContext();
+    await login(cold);
+    const coldPage = await cold.newPage();
+    const pending = await hold(coldPage, action);
+    await coldPage.goto(url, { waitUntil: 'domcontentloaded' });
+    await pending.entered;
+    await expect(coldPage.getByText(/正在显示上次成功数据/)).toHaveCount(0);
+    await expect(coldPage.getByText(rotation ? '正在读取…' : '正在读取账号信息…', { exact: true })).toBeVisible();
+    pending.release();
+    await expect(rotation ? coldPage.getByRole('button', { name: '保存备选筛选', exact: true }) : coldPage.getByRole('switch').first()).toBeEnabled();
+    await cold.close();
+    results.push(`${action}: cold authenticated tab has loading, no cached display`);
+  }
+  // Storage contains no bearer/cookie credential, revision, URLs, contacts or
+  // full unresolved batches. Context is a display partition only.
+  const storage = await page.evaluate(() => sessionStorage.getItem('pan.plugin-panel-display.v1'));
+  assert.ok(storage);
+  const envelope = JSON.parse(storage);
+  assert.ok(!storage.includes('revision') && !storage.includes('generation') && !storage.includes('qqTargets'));
+  for (const cookie of await context.cookies()) assert.ok(!storage.includes(cookie.value.split('.')[0]));
+  const oldContext = envelope.context;
+  await page.goto(panelUrl);
+  await expect(page.getByRole('switch').first()).toBeEnabled();
+  const late = await hold(page, 'list', { change: true });
+  await page.getByRole('button', { name: '刷新列表', exact: true }).click();
+  await late.entered;
+  await context.request.post(`${base}/api/automation/logout`, { headers: { Origin: base } });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByRole('heading', { name: '登录 Pan', exact: true })).toBeVisible();
+  late.release();
+  await late.close();
+  await expect(page.getByRole('heading', { name: /^Synthetic/ })).toHaveCount(0);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('pan.plugin-panel-display.v1')), null);
+  // A new verified login in this same tab must not reuse the previous display.
+  const fresh = await hold(page, 'list');
+  await page.getByLabel('管理员密码', { exact: true }).fill(process.env.PAN_TEST_PASSWORD);
+  await page.getByRole('button', { name: '登录', exact: true }).click();
+  await fresh.entered;
+  await expect(page.getByRole('heading', { name: /^Synthetic/ })).toHaveCount(0);
+  fresh.release();
+  await expect(page.getByRole('switch').first()).toBeEnabled();
+  await fresh.close();
+  assert.notEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('pan.plugin-panel-display.v1')).context), oldContext);
+  results.push('logout rejects delayed old response, clears display and new login never shows previous identity cache');
+  await page.route(actions + 'list', route => route.fulfill({ status: 401, json: { detail: 'synthetic session expiry' } }));
+  await page.getByRole('button', { name: '刷新列表', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '登录 Pan', exact: true })).toBeVisible();
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('pan.plugin-panel-display.v1')), null);
+  results.push('401 clears authenticated display and removes business tree');
+  assert.deepEqual(errors, []);
+  await writeFile(path.join(evidence, 'cache-browser-result.json'), JSON.stringify({ results, errors }, null, 2));
+  console.log(JSON.stringify({ results, errors }));
+} finally { await browser.close(); }
+
+}
+
+async function runOriginalCacheFixture() {
 const web = fileURLToPath(new URL('..', import.meta.url));
-const evidence = path.resolve(web, '../../audit/cc-switch-panel-cache-20261019');
+const evidence = process.env.PAN_TEST_EVIDENCE || 'D:/project/Pan/.workflow/cc-switch-advanced-fallback-20261204/mock-cache';
 await mkdir(path.join(evidence, 'tmp'), { recursive: true });
 process.env.TEMP = process.env.TMP = path.join(evidence, 'tmp');
 
 const source = `import React,{StrictMode} from 'react';import {createRoot} from 'react-dom/client';
 import {MemoryRouter,Link,Routes,Route} from 'react-router-dom';
 import PluginPanelView from '@/views/PluginPanelView';import {ViewEntryRail} from '@/components/layout/ViewEntryRail';
+import {useAutomationAuth} from '@/stores/automationStore';
+useAutomationAuth.setState({authenticated:true,cacheContext:'verified-synthetic-fixture'});
 import '@/index.css';document.documentElement.dataset.theme='dark';
 createRoot(document.getElementById('root')).render(<StrictMode><MemoryRouter initialEntries={['/plugins/cc-switch-bridge/accounts']}>
 <div style={{height:'100dvh',display:'grid',gridTemplateColumns:'48px minmax(0,1fr)'}} className="bg-bg-primary text-text-primary">
@@ -83,6 +249,12 @@ try {
       await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ panels: [panel] }) });
       return;
     }
+    // Authenticated navigation also reads the Locker badge; it is not a
+    // panel action and carries no POST arguments in this standalone fixture.
+    if (url.pathname === '/api/locker-unread-summary') {
+      await route.fulfill({ json: { unread: 0, sessions: {} } });
+      return;
+    }
     const action = url.pathname.split('/').at(-1);
     const request = route.request().postDataJSON();
     const app = request.arguments.app;
@@ -125,10 +297,10 @@ try {
   // StrictMode replays the entry effect; the shared in-flight list still runs once.
   assert.equal(listCount, 1);
   // Only the stale and never-queried configs are read automatically.
-  const autoIds = actions.filter((action) => action.action === 'quota').map((action) => action.id).sort();
-  assert.deepEqual(autoIds, ['p-b', 'p-c']);
+  await expect.poll(() => actions.filter((action) => action.action === 'quota').map((action) => action.id).sort())
+    .toEqual(['p-b', 'p-c']);
   await expect(page.getByText('70%')).toBeVisible();
-  await expect(page.getByText('45%')).toBeVisible();
+  await expect(page.getByText('55%')).toBeVisible();
   await expect(page.getByText('30%')).toBeVisible();
   assert.equal(actions.filter((action) => action.action === 'switch').length, 0);
   // No continuous polling: the display clock may tick, request count may not.
@@ -153,7 +325,7 @@ try {
   await page.getByRole('button', { name: 'Claude' }).click();
   await expect(page.getByRole('heading', { name: 'Claude Main' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Main', exact: true })).toHaveCount(0);
-  await expect(page.getByText('45%')).toBeVisible();
+  await expect(page.getByText('55%')).toBeVisible();
   assert.equal(actions.filter((action) => action.action === 'quota' && action.app === 'claude').length, 1);
   await page.screenshot({ path: path.join(evidence, 'app-switch.png'), fullPage: true });
 
@@ -179,7 +351,7 @@ try {
   assert.ok(listsBefore >= 3);
 
   // Manual switch keeps the observed current ID and one request ID.
-  await page.getByRole('button', { name: '启用配置' }).first().click();
+  await page.getByRole('button', { name: /^启用配置/ }).first().click();
   await expect(page.getByText('当前：Secondary')).toBeVisible();
   const switches = actions.filter((action) => action.action === 'switch');
   assert.equal(switches.length, 1);
@@ -206,3 +378,8 @@ try {
   await browser?.close();
   await server.close();
 }
+
+}
+
+if (process.env.PAN_TEST_BASE) await runAuthenticatedCacheFixture();
+else await runOriginalCacheFixture();

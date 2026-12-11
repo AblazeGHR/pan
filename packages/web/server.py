@@ -407,7 +407,9 @@ async def _transfer_owned_lifespan(app: FastAPI, owner):
                                         await asyncio.to_thread(acp_listener.close)
                                     acp_listener = None
                                     _log('[Pan] ACP local transport unavailable; access disabled')
-                            yield
+                            from packages.cc_switch_bridge.runtime import lifespan as cc_switch_lifespan
+                            async with cc_switch_lifespan(sys.modules[__name__]):
+                                yield
                         finally:
                             if acp_listener is not None:
                                 await asyncio.to_thread(acp_listener.close)

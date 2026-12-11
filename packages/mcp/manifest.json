@@ -157,6 +157,22 @@
             "order": {
               "capability": "cc-switch-bridge.panel_order",
               "effect": "write_external"
+            },
+            "rotation_status": {
+              "capability": "cc-switch-bridge.rotation_status",
+              "effect": "read"
+            },
+            "rotation_config": {
+              "capability": "cc-switch-bridge.rotation_config",
+              "effect": "write_external"
+            },
+            "recovery_config": {
+              "capability": "cc-switch-bridge.recovery_config",
+              "effect": "write_external"
+            },
+            "fallback_config": {
+              "capability": "cc-switch-bridge.fallback_config",
+              "effect": "write_external"
             }
           }
         }

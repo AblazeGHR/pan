@@ -1,4 +1,3 @@
-import { settingsText } from '@/components/layout/settingsCatalog';
 import { QqContactName, QqContactSearch } from '@/components/shared/QqContactSearch';
 import { matchesQqContact } from '@/utils/qqContactSearch';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -26,6 +25,15 @@ function sameSettings(a: SourceNotificationSettings, b: SourceNotificationSettin
 export function SourceNotificationPanel({ source }: { source: NotificationSource }) {
   const saved = useAppSettingsStore((s) => s.notifications[source]);
   const save = useAppSettingsStore((s) => s.saveSourceNotification);
+  return <NotificationRouteEditor source={source} saved={sanitizeSourceNotification(saved)} onSave={(value) => save(source, value)}
+    title={source === 'lockerUnread' ? 'Locker new unread' : 'New errors'} />;
+}
+
+/** Controlled editor shared with plugin-owned, administrator-authorized routes. */
+export function NotificationRouteEditor({ source, saved, onSave, title }: {
+  source: string; saved: SourceNotificationSettings;
+  onSave: (value: SourceNotificationSettings) => Promise<unknown>; title: string;
+}) {
   const [draft, setDraft] = useState(() => sanitizeSourceNotification(saved));
   const [query, setQuery] = useState('');
   const [contacts, setContacts] = useState<ContactOption[]>([]);
@@ -106,7 +114,7 @@ export function SourceNotificationPanel({ source }: { source: NotificationSource
       while (pending.current) {
         const value = pending.current;
         pending.current = null;
-        await save(source, value);
+        await onSave(value);
         if (!live.current) return;
         if (!pending.current) edited.current = false;
         setError('');
@@ -141,27 +149,29 @@ export function SourceNotificationPanel({ source }: { source: NotificationSource
 
   return (
     <div data-testid={`notification-source-${source}`} className="mb-5 rounded-md border border-border-muted bg-bg-primary p-3 space-y-3">
-      <h3 data-settings-id={source === 'lockerUnread' ? 'locker-new-unread' : 'new-errors'} className="text-xs font-semibold text-text-primary">{settingsText(source === 'lockerUnread' ? 'locker-new-unread' : 'new-errors')}</h3>
-      <p className="text-[11px] text-text-secondary" data-settings-id="source-notification-panel.1">{settingsText("source-notification-panel.1")}</p>
+      <h3 className="text-xs font-semibold text-text-primary">{title}</h3>
+      <p className="text-[11px] text-text-secondary">{source === 'cc-switch-recovery'
+        ? '恢复提醒由服务端运行，关闭浏览器后仍可投递 System 与 QQ。每个恢复周期和渠道保留独立投递身份，未知结果不自动重发。'
+        : 'Forward new events from the server, including while the browser is closed. Matching Session and global routes are delivered once per event and target.'}</p>
       <div className="flex flex-wrap gap-4 text-xs">
-        {(['enabled', 'system', 'browser', 'qqReport'] as const).map((key) => (
-          <label key={key} className="flex items-center gap-2" data-settings-id={(source === 'lockerUnread' ? 'locker-new-unread' : 'new-errors') + '.' + key}>
-            <input type="checkbox" checked={draft[key]} disabled={busy} onChange={(e) => update({ [key]: e.target.checked })} />{settingsText((source === 'lockerUnread' ? 'locker-new-unread' : 'new-errors') + '.' + key)}
+        {([['enabled', 'Enabled'], ['system', 'System'], ['browser', 'Browser'], ['qqReport', 'QQ Report']] as const).map(([key, label]) => (
+          <label key={key} className="flex items-center gap-2">
+            <input type="checkbox" checked={draft[key]} disabled={busy} onChange={(e) => update({ [key]: e.target.checked })} />{label}
           </label>
         ))}
       </div>
-      <p className="text-[11px] text-text-tertiary" data-settings-id="source-notification-panel.2">{settingsText("source-notification-panel.2")}</p>
+      <p className="text-[11px] text-text-tertiary">Changes are saved as soon as you make them. Browser requires notification permission and an authenticated open page. System and QQ Report run on the server. QQ forwards notifications only.</p>
       {draft.browser && <div className="flex items-center gap-2 text-xs">
         <button type="button" disabled={permission === 'unsupported'} className="rounded border border-border-default px-2 py-1"
-          onClick={async () => setPermission(await requestLockerNotificationPermission())} data-settings-id="source-notification-panel.3">{settingsText("source-notification-panel.3")}</button>
-        <span data-settings-id="source-notification-panel.4">{settingsText("source-notification-panel.4")}{permission}</span>
+          onClick={async () => setPermission(await requestLockerNotificationPermission())}>Request browser permission</button>
+        <span>Browser permission: {permission}</span>
       </div>}
       {needsContacts && <div className="space-y-2">
-        <div className="text-xs text-text-primary" data-settings-id="source-notification-panel.5">{settingsText("source-notification-panel.5")}{draft.qqTargets.length} {settingsText("source-notification-panel.6")}</div>
-        {loading && <p role="status" className="text-xs text-text-secondary" data-settings-id="source-notification-panel.7">{settingsText("source-notification-panel.7")}</p>}
+        <div className="text-xs text-text-primary">QQ Report contacts · {draft.qqTargets.length} selected</div>
+        {loading && <p role="status" className="text-xs text-text-secondary">Loading contacts…</p>}
         {contactError && <p className="text-xs text-danger" role="status">{contactError}</p>}
         <QqContactSearch value={query} onChange={setQuery} disabled={busy} />
-        {selected.length > 0 && <div className="flex flex-wrap gap-1" aria-label={settingsText("source-notification-panel.8")} data-settings-id="source-notification-panel.8">
+        {selected.length > 0 && <div className="flex flex-wrap gap-1" aria-label="Selected QQ contacts">
           {selected.map((row) => <button key={row.target} type="button" disabled={busy}
             aria-label={`Remove ${row.name} (${row.target})`}
             onClick={() => update({ qqTargets: draft.qqTargets.filter((target) => target !== row.target) })}
@@ -178,7 +188,7 @@ export function SourceNotificationPanel({ source }: { source: NotificationSource
             <span className="min-w-0"><QqContactName name={row.name} number={row.target} /><span className="block break-all text-[10px] text-text-tertiary">{row.target}</span></span>
           </label>)}
         </div>
-        {invalid && <p id={`${source}-error`} role="alert" className="text-xs text-danger" data-settings-id="source-notification-panel.9">{settingsText("source-notification-panel.9")}</p>}
+        {invalid && <p id={`${source}-error`} role="alert" className="text-xs text-danger">Select at least one QQ Report contact. That change was not saved.</p>}
       </div>}
       {source === 'newError' && <ErrorNotificationExclusions />}
       {busy && <p role="status" className="text-xs text-text-secondary">Saving…</p>}

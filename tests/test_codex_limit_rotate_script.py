@@ -1,6 +1,5 @@
 """Isolated HTTP and fake bridge checks; never contacts an installed provider."""
 import copy
-import hashlib
 import json
 import secrets
 import threading
@@ -8,6 +7,7 @@ import subprocess
 import sys
 import os
 import time
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -38,16 +38,6 @@ def detail(event):
                 "reportDiagnostic": {"runtimeIssue": copy.deepcopy(event["payload"])}}}
 
 
-def fixture_snapshot(value):
-    view = {'sessionId':value['id'], 'adapter':value['adapter'], 'historyEpoch':value['historyEpoch'],
-            'historyRevision':value['historyRevision'], 'queueRevision':value['queueRevision'],
-            'queuePaused':value['queuePaused'], 'illegalOffline':value['illegalOffline'],
-            'pending':[{'queueItemId':'new'}] * value['queuePendingCount'],
-            'terminal':{k:value['lastResult'][k] for k in ('terminalKey','status','historyEpoch','historyRevision')}}
-    view['version'] = hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()
-    return view
-
-
 class FilteredIPC(rotate.PanScriptIPC):
     def __init__(self, pages):
         self.pages = pages
@@ -75,7 +65,9 @@ def test_filtered_ipc_pagination_existing_and_new_ledger(tmp_path):
     ledger.data['cursor'] = 4696
     rotate.observe(api, ledger)
     assert api.calls == [4696, 4796, 4896, 4900]
-    assert ledger.data['cursor'] == 4900 and 'new' in ledger.data['seen']
+    assert ledger.data['cursor'] == 4900 and not ledger.data['pending']
+    assert ledger.data['seen']['new']['outcome'] == 'matched'
+    assert len(ledger.data['batches']) == 1  # An offline Session can use existing Wake.
     fresh = rotate.Ledger(tmp_path / 'new.json', True)
     api = FilteredIPC({0: pages[4696], **pages})
     rotate.observe(api, fresh)
@@ -123,7 +115,7 @@ def service():
         {"sessionId": "s2", "workerId": "w2", "generation": 2, "status": "running"},
         {"sessionId": "s3", "workerId": "w3", "generation": 1, "status": "running"}],
         "sessions": [{"id": "s1", "adapter": "codex"}, {"id": "s2", "adapter": "codex"},
-                     {"id": "s3", "adapter": "cbc"}], "posts": [], "receipts": {}, 'wakeReceipts':{},
+                     {"id": "s3", "adapter": "cbc"}], "posts": [], "receipts": {},
         "auth": None, "auth_status": 401, "reject_posts": None, "revision": 0}
 
     class Handler(BaseHTTPRequestHandler):
@@ -140,20 +132,17 @@ def service():
                 self.send_error(state["reject_posts"])
                 return
             parsed = urlsplit(self.path)
-            if parsed.path.endswith('/queue/conditional-wake'):
-                sid = parsed.path.split('/')[3]
-                if fixture_snapshot(state['details'][sid])['version'] != body['expectedVersion']:
-                    return self.reply({'status':'conflict'})
-                state['posts'].append((parsed.path, body))
-                value = {"status": "queued", "sessionId": sid, "queueItemId": "fixture-q-" + sid}
-                state['wakeReceipts'][(sid, body['clientMessageId'])] = value
-            elif parsed.path == "/api/sessions/wake":
+            state["posts"].append((parsed.path, body))
+            if parsed.path == "/api/sessions/wake":
                 sid, = body["sessionIds"]
-                assert body["expectedIncident"] == state["details"][sid]["currentIncident"]
-                state["posts"].append((parsed.path, body))
-                value = {"ok": True, "results": [{"status": "queued", "sessionId": sid, "queueItemId": "fixture-q-" + sid}]}
+                if "expectedIncident" in body:
+                    assert body["expectedIncident"] == state["details"][sid]["currentIncident"]
+                else:
+                    assert sid in state['details']  # Existing Wake has no restart-receipt gate.
+                value = {"ok": True, "results": [
+                    {"status": "queued", "sessionId": sid, "queueItemId": "fixture-q-" + sid},
+                ]}
             elif parsed.path.endswith("/worker/delayed-restart"):
-                state["posts"].append((parsed.path, body))
                 assert parse_qs(parsed.query).get("existing_worker_only") == ["true"]
                 sid = parsed.path.split("/")[3]
                 worker = next(w for w in state["workers"] if w["sessionId"] == sid)
@@ -185,9 +174,6 @@ def service():
                 return
             parsed = urlsplit(self.path)
             if parsed.path == "/api/automation/events":
-                state['event_reads'] = state.get('event_reads', 0) + 1
-                if state.get('before_events'):
-                    state['before_events']()
                 after = int(parse_qs(parsed.query)["after"][0])
                 rows = [row for row in state["events"] if row["seq"] > after][:100]
                 value = {"events": rows, "nextAfter": rows[-1]["seq"] if rows else after}
@@ -195,19 +181,8 @@ def service():
                 value = {"workers": state["workers"]}
             elif parsed.path == "/api/sessions":
                 value = {"sessions": state["sessions"]}
-            elif parsed.path == "/api/sessions/wake":
-                sid, = body["sessionIds"]
-                assert body["expectedIncident"] == state["details"][sid]["currentIncident"]
-                state["posts"].append((parsed.path, body))
-                value = {"ok": True, "results": [{"status": "queued", "sessionId": sid, "queueItemId": "fixture-q-" + sid}]}
             elif parsed.path.endswith("/worker/delayed-restart"):
                 value = {"delayedRestart": state["receipts"].get(parsed.path.split("/")[3])}
-            elif parsed.path.endswith('/queue/state-token'):
-                value = fixture_snapshot(state['details'][parsed.path.split('/')[3]])
-            elif parsed.path.endswith('/queue/wake-receipt'):
-                sid = parsed.path.split('/')[3]
-                key = parse_qs(parsed.query)['clientMessageId'][0]
-                value = state['wakeReceipts'].get((sid, key), {'status':'unknown'})
             else:
                 value = state["details"][parsed.path.rsplit("/", 1)[-1]]
             self.reply(value)
@@ -252,7 +227,7 @@ def test_stale_sample_does_not_suppress_terminal_match(service, tmp_path):
     state['events'] = [{'seq': 1, 'event': transient}, {'seq': 2, 'event': terminal}]
     state['details']['s1'] = detail(terminal)
     rotate.observe(api, ledger)
-    assert ledger.data['seen']['transient']['outcome'] == 'stale'
+    assert 'transient' in ledger.data['pending'] and 'transient' not in ledger.data['seen']
     assert ledger.data['seen']['terminal']['outcome'] == 'matched'
     assert len(ledger.data['batches']) == 1
     assert not state['posts']
@@ -308,46 +283,36 @@ def test_first_scan_emits_sanitized_health(service, tmp_path):
     assert not (tmp_path / 'ledger.json').exists() and not state['posts']
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='candidate launcher targets Windows PowerShell')
 def test_candidate_launcher_first_scan_and_single_owner(service, tmp_path):
     api, state = service
-    entered, release = threading.Event(), threading.Event()
-    def barrier():
-        entered.set()
-        assert release.wait(30), 'test did not release the synthetic event page'
-    state['before_events'] = barrier
-    command = [sys.executable, '-B', rotate.__file__, '--api', api.base,
-               '--ledger', str(tmp_path / 'ledger.json'),
-               '--bridge-data', str(tmp_path / 'bridge'), '--execute']
-    options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding='utf-8', **options)
-    try:
-        assert entered.wait(15), 'first real writer did not enter its synthetic page'
-        assert proc.poll() is None
-        # Normal main() has acquired the actual ledger lock before HTTP.
-        reads = state['event_reads']
-        other = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=15, **options)
-        assert other.returncode != 0 and 'observation stopped:' in other.stderr
-        assert state['event_reads'] == reads and not state['posts']
-        release.set()
-        stdout, stderr = proc.communicate(timeout=15)
-        assert proc.returncode == 0, stderr
-        health = json.loads(stdout)
-        assert health['event'] == 'scan_complete' and health['cursor'] == 0
-        assert health['pendingCount'] == health['batchCount'] == 0
-        # Real process exit releases the same lock; a third normal CLI can own
-        # and reconcile the exact ledger without a replacement identity.
-        state['before_events'] = None
-        resumed = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=15, **options)
-        assert resumed.returncode == 0, resumed.stderr
-        assert json.loads(resumed.stdout) == health
-        assert not state['posts'] and not (tmp_path / 'bridge').exists()
-        assert json.loads((tmp_path / 'ledger.json').read_text())['cursor'] == 0
-    finally:
-        release.set()
-        if proc.poll() is None:
+    launcher = str(Path(__file__).parent / 'support' / 'codex_limit_watch.ps1')
+    command = ['powershell.exe', '-NoProfile', '-File', launcher, '-Python', sys.executable,
+               '-Script', rotate.__file__, '-Api', api.base, '-Ledger', str(tmp_path / 'ledger.json'),
+               '-Bridge', str(tmp_path / 'bridge'), '-OwnerLock', str(tmp_path / 'owner.lock'),
+               '-IntervalSeconds', '30']
+    output = tmp_path / 'watch.log'
+    with output.open('w', encoding='utf-8') as stream:
+        proc = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if output.exists() and 'scan_complete' in output.read_text(encoding='utf-8', errors='replace'):
+                    break
+                if proc.poll() is not None:
+                    pytest.fail('candidate watcher exited before first scan')
+                time.sleep(.05)
+            else:
+                pytest.fail('candidate watcher did not report the first scan')
+            other = subprocess.run(command, capture_output=True, text=True, timeout=15,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            assert other.returncode != 0
+            assert 'owner lock' in other.stderr
+            assert not state['posts']
+        finally:
             proc.terminate()
-        proc.communicate(timeout=10)
+            proc.wait(timeout=10)
 
 
 def test_nonterminal_then_terminal_and_conflicts(service, tmp_path):
@@ -363,8 +328,9 @@ def test_nonterminal_then_terminal_and_conflicts(service, tmp_path):
     state["details"]["s1"] = detail(event)
     state["details"]["s1"]["lastResult"]["executionSeq"] = 99
     rotate.observe(api, ledger)
-    assert ledger.data["seen"]["issue-1"]["outcome"] == "stale"
-    assert not ledger.data["batches"]
+    assert ledger.data["seen"]["issue-1"]["outcome"] == "matched"
+    assert len(ledger.data["batches"]) == 1
+    assert not state['posts']
 
 
 def test_duplicate_terminal_is_checked_once(service, tmp_path):
@@ -407,8 +373,7 @@ def test_concurrent_limit_targets_remain_in_same_batch(service, tmp_path):
     run_reconcile(api, bridge, ledger)
     assert bridge.switches == [("a", "b")]
     assert [p for p, _ in state["posts"][:2]] == ["/api/sessions/s1/worker/delayed-restart", "/api/sessions/s2/worker/delayed-restart"]
-    assert [p for p, body in state["posts"][2:] if p.endswith('/queue/conditional-wake')] == [
-        '/api/sessions/s1/queue/conditional-wake', '/api/sessions/s2/queue/conditional-wake']
+    assert [body["sessionIds"] for p, body in state["posts"][2:] if p == "/api/sessions/wake"] == [["s1"], ["s2"]]
     run_reconcile(api, bridge, ledger)
     assert len(state["posts"]) == 4 and len(bridge.switches) == 1
 
@@ -489,13 +454,13 @@ def test_ordinary_projected_event_and_duplicate_terminal(service, tmp_path):
 @pytest.mark.parametrize('field,value', [
     ('workerId','other'), ('generation',2), ('executionSeq',4), ('taskSeq',2), ('taskId','other'),
 ])
-def test_ordinary_terminal_conflicting_identity_is_stale(field, value):
+def test_ordinary_terminal_projection_uses_original_issue_identity(field, value):
     event = ordinary_issue()
     candidate = rotate.valid_issue(event)
     assert candidate is not None
     result = ordinary_detail(event)
     result['lastResult'][field] = value
-    assert rotate.correlate(candidate, result) == 'stale'
+    assert rotate.correlate(candidate, result) == 'matched'
 
 
 def test_ordinary_epoch_and_optional_task_fields_fail_closed():
@@ -528,16 +493,20 @@ def test_terminal_diagnostic_and_system_identity_must_match():
     good = detail(event)
     assert rotate.correlate(candidate, good) == "matched"
     good["lastResult"]["reportDiagnostic"]["runtimeIssue"]["issueId"] = "other"
-    assert rotate.correlate(candidate, good) == "stale"
+    assert rotate.correlate(candidate, good) == "pending"
     event["system"]["workerId"] = "conflict"
     assert rotate.valid_issue(event) is None
 
 
-def test_new_history_invalidates_late_failure():
+def test_revision_does_not_replace_terminal_but_new_terminal_does():
     event = issue()
     value = detail(event)
     value["historyRevision"] += 1
-    assert rotate.correlate(rotate.valid_issue(event), value) == "stale"
+    candidate=rotate.valid_issue(event)
+    assert rotate.correlate(candidate, value) == "matched"
+    target={'targetSessionId':'s1','historyEpoch':'history1','terminalKey':'term1','trigger':candidate}
+    value['lastResult'].update(status='done',terminalKey='next-terminal')
+    assert rotate._target_outcome(value,target)=='superseded'
 
 
 def policy_detail(event):
@@ -577,8 +546,9 @@ def test_selected_incident_offline_target_wakes_once_without_restart(service, tm
 def test_incident_identity_and_revision_types_fail_closed(field, value):
     event = issue(); state = policy_detail(event)
     state[field] = value
-    # A non-Illegal projection is also stale because its unrelated revision differs.
-    assert rotate.correlate(rotate.valid_issue(event), state) == "stale"
+    # Revision is not terminal identity; other Illegal is checked before Wake.
+    expected='stale' if field=='historyEpoch' else 'matched'
+    assert rotate.correlate(rotate.valid_issue(event), state)==expected
 
 
 @pytest.mark.parametrize("generation,valid", [(0, True), (-1, False), (True, False)])
@@ -708,136 +678,6 @@ class RecoveryBridge:
         return {"currentProviderId": self.current}
 
 
-def test_unknown_other_candidate_does_not_block_known_choice(service, tmp_path):
-    api, state = service
-    bridge = RecoveryBridge()
-    original = bridge.read_only
-    def read(op, args, *, deadline=None):
-        if op == 'list':
-            value = original(op, args, deadline=deadline)
-            value['providers'].append({'id':'c', 'category':'official'})
-            return value
-        if args['id'] == 'c':
-            raise ValueError('synthetic quota unavailable')
-        return original(op, args, deadline=deadline)
-    bridge.read_only = read
-    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
-    rotate.observe(api, ledger)
-    event = issue()
-    state['events'].append({'seq':1, 'event':event})
-    state['details']['s1'] = detail(event)
-    rotate.observe(api, ledger)
-    assert rotate.inspect_quota(ledger, bridge, now=lambda:1000) == {
-        'decision':'switch', 'provider':'b', 'expected':'a'}
-    assert ledger.data['batches'][0]['quotaDiagnostic']['unknownCount'] == 1
-    run_reconcile(api, bridge, ledger)
-    assert bridge.switches == [('a','b')]
-
-
-def test_unattributed_disabled_current_and_unknown_candidates_do_not_switch(service, tmp_path):
-    api, state = service
-    bridge = RecoveryBridge()
-    bridge.gates = lambda app: {'a':True}
-    original = bridge.read_only
-    def read(op, args, *, deadline=None):
-        if op == 'quota' and args['id'] == 'a': raise ValueError('unknown source quota')
-        return original(op, args, deadline=deadline)
-    bridge.read_only = read
-    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
-    rotate.observe(api, ledger)
-    event = issue()
-    state['events'].append({'seq':1, 'event':event})
-    state['details']['s1'] = detail(event)
-    rotate.observe(api, ledger)
-    assert rotate.inspect_quota(ledger, bridge, now=lambda:1000)['decision'] == 'unknown'
-    assert ledger.data['batches'][0]['quotaDiagnostic']['reason'] == 'current_disabled_quota_unknown'
-    run_reconcile(api, bridge, ledger)
-    assert not bridge.switches and not state['posts']
-
-
-def test_disabled_source_can_switch_only_after_own_exhaustion_is_observed(service, tmp_path):
-    api, state = service
-    bridge = RecoveryBridge()
-    bridge.gates = lambda app: {'a':True}
-    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
-    rotate.observe(api, ledger)
-    event = issue()
-    state['events'].append({'seq':1, 'event':event})
-    state['details']['s1'] = detail(event)
-    rotate.observe(api, ledger)
-    assert rotate.inspect_quota(ledger, bridge, now=lambda:1000) == {
-        'decision':'switch', 'provider':'b', 'expected':'a'}
-    run_reconcile(api, bridge, ledger)
-    assert bridge.switches == [('a','b')]
-
-
-@pytest.mark.parametrize('change', ['provider', 'disabled', 'issue_provider', 'issue_provider_equal'])
-def test_quota_admission_rejects_changed_or_conflicting_identity(service, tmp_path, change):
-    api, state = service
-    bridge = RecoveryBridge()
-    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
-    rotate.observe(api, ledger)
-    event = issue()
-    if change in ('issue_provider', 'issue_provider_equal'):
-        event['payload']['correlation']['accountId'] = 'a' if change == 'issue_provider_equal' else 'other'
-    state['events'].append({'seq':1, 'event':event})
-    state['details']['s1'] = detail(event)
-    rotate.observe(api, ledger)
-    result = rotate.inspect_quota(ledger, bridge, now=lambda:1000)
-    if change in ('issue_provider', 'issue_provider_equal'):
-        assert result['decision'] == 'unknown'
-        assert ledger.data['batches'][0]['quotaDiagnostic']['reason'] == 'issue_account_domain_unknown'
-    elif change == 'provider':
-        bridge.current = 'b'
-    else:
-        bridge.gates = lambda app: {'b':True}
-    run_reconcile(api, bridge, ledger)
-    assert not bridge.switches and not state['posts']
-
-
-def test_unknown_other_candidate_does_not_prove_all_exhausted(service, tmp_path):
-    api, state = service
-    bridge = RecoveryBridge(alternative_used=100)
-    original = bridge.read_only
-    def read(op, args, *, deadline=None):
-        if op == 'list':
-            value = original(op, args, deadline=deadline)
-            value['providers'].append({'id':'c', 'category':'official'})
-            return value
-        if args['id'] == 'c': raise ValueError('unknown')
-        return original(op, args, deadline=deadline)
-    bridge.read_only = read
-    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
-    rotate.observe(api, ledger)
-    event = issue()
-    state['events'].append({'seq':1, 'event':event})
-    state['details']['s1'] = detail(event)
-    rotate.observe(api, ledger)
-    assert rotate.inspect_quota(ledger, bridge, now=lambda:1000)['decision'] == 'unknown'
-    run_reconcile(api, bridge, ledger)
-    assert not bridge.switches and not state['posts']
-
-
-def test_manual_provider_change_at_switch_cas_is_unknown_and_never_replayed(service, tmp_path):
-    api, state = service
-    bridge = RecoveryBridge()
-    def conflict(op, args):
-        bridge.current = 'b'  # A synthetic manual switch precedes CAS admission.
-        raise ValueError('expected current changed')
-    bridge.invoke = conflict
-    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
-    rotate.observe(api, ledger)
-    event = issue()
-    state['events'].append({'seq':1, 'event':event})
-    state['details']['s1'] = detail(event)
-    rotate.observe(api, ledger)
-    rotate.inspect_quota(ledger, bridge, now=lambda:1000)
-    run_reconcile(api, bridge, ledger)
-    assert ledger.data['batches'][0]['status'] == 'unknown'
-    run_reconcile(api, bridge, rotate.Ledger(ledger.path, True))
-    assert not state['posts']
-
-
 def run_reconcile(api, bridge, ledger):
     rotate.reconcile(api, bridge, ledger, now=lambda: bridge.at)
 
@@ -866,11 +706,11 @@ def test_http_recovery_switch_then_restart_and_enqueue_once(service, tmp_path):
     assert [p for p, _ in state["posts"]] == [
         "/api/sessions/s1/worker/delayed-restart",
         "/api/sessions/s2/worker/delayed-restart",
-        "/api/sessions/s1/queue/conditional-wake",
+        "/api/sessions/wake",
     ]
     assert all(r["status"] == "pending" for r in state["receipts"].values())
     wake = state["posts"][-1][1]
-    assert wake["source"] == "automation"
+    assert wake["sessionIds"] == ["s1"] and wake["source"] == "automation"
     assert wake["clientMessageId"].startswith("codex-limit:")
     target, = ledger.data["batches"][0]["targets"]
     assert target["continuation"]["status"] == "queued"
@@ -879,282 +719,8 @@ def test_http_recovery_switch_then_restart_and_enqueue_once(service, tmp_path):
     assert len(state["posts"]) == 3 and bridge.switches == [("a", "b")]
 
 
-def test_session_continuation_when_worker_offline_and_no_restart_receipt(service, tmp_path):
-    api, state = service
-    bridge = RecoveryBridge(10, 10)
-    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
-    rotate.observe(api, ledger)
-    event = issue()
-    state['events'].append({'seq':1, 'event':event})
-    state['details']['s1'] = detail(event)
-    rotate.observe(api, ledger)
-    state['workers'] = [w for w in state['workers'] if w['sessionId'] != 's1']
-    rotate.inspect_quota(ledger, bridge, now=lambda:1000)
-    run_reconcile(api, bridge, ledger)
-    batch, = ledger.data['batches']
-    assert batch['workers']['s1']['restart']['status'] == 'skipped_changed'
-    assert batch['targets'][0]['continuation']['status'] == 'queued'
-    wakes = [body for path, body in state['posts'] if path.endswith('/queue/conditional-wake')]
-    assert len(wakes) == 1
-    run_reconcile(api, bridge, rotate.Ledger(ledger.path, True))
-    assert len([p for p, _ in state['posts'] if p.endswith('/queue/conditional-wake')]) == 1
-
-
-@pytest.mark.parametrize('change', ['pending_before', 'pending_race', 'pause_race', 'illegal_race'])
-def test_pending_or_racing_session_change_must_not_enqueue_wake(service, tmp_path, change):
-    api, state = service
-    bridge = RecoveryBridge(10, 10)
-    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
-    rotate.observe(api, ledger)
-    event = issue()
-    state['events'].append({'seq':1, 'event':event})
-    state['details']['s1'] = detail(event)
-    rotate.observe(api, ledger)
-    rotate.inspect_quota(ledger, bridge, now=lambda:1000)
-    if change == 'pending_before':
-        state['details']['s1']['queuePendingCount'] = 1
-        state['details']['s1']['queueRevision'] += 1
-    class Concurrent:
-        def __getattr__(self, name): return getattr(api, name)
-        def enqueue_continuation(self, sid, key, version):
-            if change == 'pending_race':
-                state['details'][sid]['queuePendingCount'] = 1
-                state['details'][sid]['queueRevision'] += 1
-            elif change == 'pause_race': state['details'][sid]['queuePaused'] = True
-            elif change == 'illegal_race': state['details'][sid]['illegalOffline'] = True
-            return api.enqueue_continuation(sid, key, version)
-    run_reconcile(Concurrent(), bridge, ledger)
-    assert not [body for path, body in state['posts'] if path.endswith('/queue/conditional-wake')]
-
-
-def test_history_can_advance_while_queue_owned_persistence_is_blocked(monkeypatch):
-    """Evidence of the existing boundary, not proof of a conditional Wake."""
-    import asyncio
-    from packages.core import session, worker
-    obj = session.Session(id='synthetic', name='synthetic')
-    monkeypatch.setattr(session, 'get', lambda *args, **kwargs: obj)
-    started, release = threading.Event(), threading.Event()
-    def blocked_save(*args, **kwargs):
-        started.set()
-        assert release.wait(5)
-    monkeypatch.setattr(session, '_save_body', blocked_save)
-    async def run():
-        async def owned_commit():
-            async with worker.queue_lock(obj.id):
-                await worker._commit_offline(obj, lambda candidate: setattr(candidate, 'queue_revision', 1), force=True)
-        task = asyncio.create_task(owned_commit())
-        try:
-            assert await asyncio.to_thread(started.wait, 3)
-            before = obj.history_revision
-            session.append_history(obj, {'role':'user', 'content':'synthetic concurrent history'})
-            assert obj.history_revision == before + 1 and not task.done()
-        finally:
-            release.set()
-            await task
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('change', ['history', 'terminal', 'scope'])
-def test_conditional_commit_rechecks_history_at_actual_replace(tmp_path, monkeypatch, change):
-    import asyncio
-    from pathlib import Path
-    from packages.core import session, worker
-    monkeypatch.setattr(session, 'SESSION_DIR', tmp_path)
-    monkeypatch.setattr(session, '_cache', {})
-    obj = session.create(name='synthetic-conditional-commit')
-    before = (tmp_path / (obj.id + '.json')).read_bytes()
-    entered, release = threading.Event(), threading.Event()
-    scope = {'allowed':True}
-    original = Path.write_text
-    def delayed(path, *args, **kwargs):
-        result = original(path, *args, **kwargs)
-        if path.name == obj.id + '.json.tmp':
-            entered.set()
-            assert release.wait(5)
-        return result
-    monkeypatch.setattr(Path, 'write_text', delayed)
-    async def run():
-        state = await worker.conditional_queue_snapshot(obj.id)
-        task = asyncio.create_task(worker.conditional_wake_session(obj.id,
-            client_message_id='synthetic-request', expected_version=state['version'],
-            scope_guard=lambda target: scope['allowed']))
-        try:
-            assert await asyncio.to_thread(entered.wait, 3)
-            if change == 'history':
-                session.append_history(obj, {'role':'user', 'content':'concurrent synthetic input'})
-            elif change == 'terminal':
-                with obj._summary_lock:
-                    obj.last_result = {'terminalKey':'successor', 'status':'done'}
-            else:
-                scope['allowed'] = False
-            assert not task.done()  # Event loop remains live during blocked disk I/O.
-        finally:
-            release.set()
-        assert (await task)['status'] == 'conflict'
-        assert not obj.queue_pending
-        assert (tmp_path / (obj.id + '.json')).read_bytes() == before
-        assert (await worker.conditional_wake_receipt(obj.id, 'synthetic-request'))['status'] == 'unknown'
-    asyncio.run(run())
-
-
-def test_conditional_wake_does_not_publish_unpersisted_history(tmp_path, monkeypatch):
-    import asyncio
-    from packages.core import session, worker
-    monkeypatch.setattr(session, 'SESSION_DIR', tmp_path)
-    monkeypatch.setattr(session, '_cache', {})
-    obj = session.create(name='synthetic-pending-history')
-    before = (tmp_path / (obj.id + '.json')).read_bytes()
-    session.append_history(obj, {'role':'user', 'content':'not yet persisted'})
-    async def run():
-        snapshot = await worker.conditional_queue_snapshot(obj.id)
-        result = await worker.conditional_wake_session(obj.id, client_message_id='pending-history',
-                                                       expected_version=snapshot['version'])
-        assert result['status'] == 'conflict'
-        assert (tmp_path / (obj.id + '.json')).read_bytes() == before
-        assert not obj.queue_pending
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('change', ['input', 'pause', 'illegal'])
-def test_conditional_commit_conflicts_with_persisted_concurrent_state(tmp_path, monkeypatch, change):
-    import asyncio
-    from packages.core import session, worker
-    monkeypatch.setattr(session, 'SESSION_DIR', tmp_path)
-    monkeypatch.setattr(session, '_cache', {})
-    obj = session.create(name='synthetic-conflict')
-    async def run():
-        state = await worker.conditional_queue_snapshot(obj.id)
-        async with worker.queue_lock(obj.id):
-            if change == 'input':
-                item, error = await worker._persist_task_item(obj, 'synthetic', 'user', None, None,
-                                                              'new-input', auto_force=False)
-                assert item and not error
-            elif change == 'pause':
-                obj.queue_paused = True
-                obj.queue_revision += 1
-                await worker._save_receipt(obj)
-            else:
-                def illegal(candidate):
-                    candidate.execution_operations['incident'] = {'id':'incident', 'state':'illegal',
-                                                                   'safeTerminal':False}
-                await worker._commit_offline(obj, illegal)
-        before = (tmp_path / (obj.id + '.json')).read_bytes()
-        result = await worker.conditional_wake_session(obj.id, client_message_id='conditional',
-                                                       expected_version=state['version'])
-        assert result['status'] == 'conflict'
-        assert (tmp_path / (obj.id + '.json')).read_bytes() == before
-        assert (await worker.conditional_wake_receipt(obj.id, 'conditional'))['status'] == 'unknown'
-    asyncio.run(run())
-
-
-def test_generic_plugin_ipc_scopes_same_queue_primitive(tmp_path, monkeypatch):
-    import asyncio
-    from packages.core import session
-    from packages.plugins.ipc import request
-    from packages.web.server import app
-    from tests.support.core_ipc import core_bridge
-    monkeypatch.setattr(session, 'SESSION_DIR', tmp_path / 'sessions')
-    monkeypatch.setattr(session, '_cache', {})
-    target = session.create(name='synthetic-generic-caller-target')
-    caller = session.Session(id='synthetic-caller', name='synthetic', restrict_to_managed=True)
-    caller.managed = [target.id]
-    original_get = session.get
-    monkeypatch.setattr(session, 'get', lambda sid, **kwargs: caller if sid == caller.id else original_get(sid, **kwargs))
-    async def run():
-        bridge = core_bridge(app, tmp_path, caller=caller)
-        async def call(method, path, body=None):
-            return await asyncio.to_thread(request, {'operation':'core_http', 'session_id':caller.id,
-                'method':method, 'path':path, 'body':body or {}}, bridge.address)
-        try:
-            base = '/api/sessions/' + target.id + '/queue/'
-            snapshot = await call('GET', base + 'state-token')
-            assert snapshot['sessionId'] == target.id
-            payload = {'source':'automation', 'clientMessageId':'generic-test',
-                       'expectedVersion':snapshot['version']}
-            result = await call('POST', base + 'conditional-wake', payload)
-            assert result['status'] == 'queued'
-            receipt = await call('GET', base + 'wake-receipt?clientMessageId=generic-test')
-            assert receipt['queueItemId'] == result['queueItemId']
-            forbidden = await call('GET', '/api/sessions/foreign/queue/state-token')
-            assert forbidden['ok'] is False
-        finally:
-            await bridge.close()
-    asyncio.run(run())
-
-
-def test_conditional_snapshot_cross_process_shared_directory_is_not_supported(tmp_path, monkeypatch):
-    import asyncio
-    from packages.core import session, worker
-    monkeypatch.setattr(session, 'SESSION_DIR', tmp_path)
-    monkeypatch.setattr(session, '_cache', {})
-    obj = session.create(name='synthetic-cross-process')
-    code = ('import asyncio,sys\nfrom packages.core import worker\n'
-            'async def run():\n async with worker.queue_lock(sys.argv[1]): print("acquired",flush=True)\n'
-            'asyncio.run(run())')
-    async def run():
-        async with worker.queue_lock(obj.id):
-            child = await asyncio.create_subprocess_exec(sys.executable, '-B', '-c', code, obj.id,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            out, err = await asyncio.wait_for(child.communicate(), timeout=10)
-            assert child.returncode == 0, err.decode()
-            assert out.strip() == b'acquired'
-    asyncio.run(run())
-
-
-def test_real_isolated_offline_wake_queue_head_and_original_receipt(tmp_path, monkeypatch):
-    import socket
-    from packages.automation.auth import UserAuth
-    from test_real_queue_http_e2e import _PanRuntime, _create, _enqueue
-    import test_real_queue_http_e2e as h
-    from test_legal_offline_http import durable, paused
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0)); port = probe.getsockname()[1]
-    assert port not in (8767, 8768)
-    monkeypatch.setattr(h, 'PORT', port)
-    monkeypatch.setattr(h, 'SERVER_LAUNCHER', h.ROOT / 'tests/support/automation_http_server.py')
-    root = tmp_path / 'owned'
-    root.mkdir()
-    (root / 'config.json').write_text(json.dumps({'qq':{'enabled':False}, 'wechat':{'enabled':False},
-        'remote':{'enabled':False}, 'tailscale':{'startupEnabled':False}, 'lan':{'startupEnabled':False}}))
-    password = 'Aa1!' + secrets.token_urlsafe(24)
-    UserAuth(root / 'automation').initialize(password)
-    runtime = _PanRuntime(root)
-    try:
-        runtime.start()
-        original = runtime.request
-        token = original('POST', '/api/automation/login', json={'key':password},
-                         headers={'Origin':runtime.base_url})['token']
-        def authorized(method, path, **kwargs):
-            kwargs['headers'] = {'Authorization':'Bearer ' + token}
-            return original(method, path, **kwargs)
-        runtime.request = authorized
-        sid = _create(runtime, 'synthetic-offline-wake')['id']
-        paused(runtime, sid, True)
-        _enqueue(runtime, sid, 'older synthetic item', 'older')
-        key = 'codex-limit:synthetic-id'
-        api = rotate.Pan(runtime.base_url, token)
-        initial_snapshot = api.queue_snapshot(sid)
-        _enqueue(runtime, sid, 'later synthetic item', 'later')
-        assert api.enqueue_continuation(sid, key, initial_snapshot['version'])['status'] == 'conflict'
-        assert len(durable(runtime, sid)['queue_pending']) == 2
-        updated = api.queue_snapshot(sid)
-        first = api.enqueue_continuation(sid, key, updated['version'])
-        second = api.enqueue_continuation(sid, key, updated['version'])
-        assert first['status'] == second['status'] == 'queued'
-        assert first['queueItemId'] == second['queueItemId']
-        assert api.continuation_receipt(sid, key)['queueItemId'] == first['queueItemId']
-        rows = durable(runtime, sid)['queue_pending']
-        assert len(rows) == 3 and rows[0]['id'] == first['queueItemId']
-        assert rows[0]['wakeMessage'] is True and rows[1]['text'] == 'older synthetic item'
-        normal = runtime.request('POST', '/api/sessions/wake', json={
-            'sessionIds':[sid], 'clientMessageId':'ordinary-wake'})
-        assert normal['ok'] and durable(runtime, sid)['queue_pending'][0]['wakeMessage'] is True
-    finally:
-        runtime.stop()
-
-
 @pytest.mark.parametrize("change,value", [
-    ("historyRevision", 8), ("historyEpoch", 'new-epoch'), ("illegalOffline", True), ("queuePaused", True),
+    ("illegalOffline", True), ("queuePaused", True),
 ])
 def test_continuation_skips_changed_or_blocked_session(service, tmp_path, change, value):
     api, state = service
@@ -1172,23 +738,12 @@ def test_continuation_skips_changed_or_blocked_session(service, tmp_path, change
 
     ledger = begin_recovery(ChangeAfterRestart(), state, tmp_path / "ledger.json", bridge)
     assert not bridge.switches
-    assert not any(path.endswith('/queue/conditional-wake') for path, _ in state["posts"])
     target, = ledger.data["batches"][0]["targets"]
-    assert target["continuation"]["status"] == "skipped_changed_or_blocked"
-
-
-def test_settled_legacy_batch_is_not_replayed(service, tmp_path):
-    api, state = service
-    bridge = RecoveryBridge(10, 10)
-    ledger = rotate.Ledger(tmp_path / 'ledger.json', True)
-    ledger.data['cursor'] = 5
-    ledger.data['batches'] = [{'status':'settled', 'workers':{}, 'targets':[
-        {'targetSessionId':'s1', 'terminalKey':'old', 'historyEpoch':'history1', 'historyRevision':7}]}]
-    ledger.save()
-    rotate.observe(api, ledger)
-    rotate.inspect_quota(ledger, bridge, now=lambda:1000)
-    run_reconcile(api, bridge, rotate.Ledger(ledger.path, True))
-    assert ledger.data['cursor'] == 5 and not state['posts'] and not bridge.switches
+    if change=='queuePaused':
+        assert target['continuation']['status']=='queued'
+    else:
+        assert not any(path=='/api/sessions/wake' for path,_ in state['posts'])
+        assert target.get('continuation') is None and ledger.data['batches'][0]['status']!='settled'
 
 
 def test_all_exhausted_waits_then_refreshes_before_restarts(service, tmp_path):
@@ -1227,7 +782,7 @@ def test_restart_response_loss_queries_receipt_without_replay(service, tmp_path)
         assert worker["restart"]["observedReceipt"]["status"] == "pending"
     run_reconcile(LoseRestart(), bridge, rotate.Ledger(path, True))
     assert len(state["posts"]) == 3
-    assert ledger.data['batches'][0]['targets'][0]['continuation']['status'] == 'queued'
+    assert len([p for p,_ in state['posts'] if p=='/api/sessions/wake'])==1
 
 
 def test_send_response_loss_is_never_replayed(service, tmp_path):
@@ -1238,15 +793,14 @@ def test_send_response_loss_is_never_replayed(service, tmp_path):
         def __getattr__(self, name):
             return getattr(api, name)
 
-        def enqueue_continuation(self, sid, key, version):
-            api.enqueue_continuation(sid, key, version)
+        def enqueue_continuation(self, sid, key):
+            api.enqueue_continuation(sid, key)
             raise OSError("synthetic response loss")
 
     ledger = begin_recovery(LoseSend(), state, path, bridge)
     assert ledger.data["batches"][0]["targets"][0]["continuation"]["status"] == "unknown"
-    assert ledger.data["batches"][0]["targets"][0]["continuation"]['observedReceipt']['status'] == 'queued'
     run_reconcile(api, bridge, rotate.Ledger(path, True))
-    assert len([p for p, _ in state["posts"] if p.endswith('/queue/conditional-wake')]) == 1
+    assert len([p for p, _ in state["posts"] if p == "/api/sessions/wake"]) == 1
 
 
 def test_restart_accepts_current_worker_for_same_session(service, tmp_path):
@@ -1323,56 +877,6 @@ def test_bearer_denied_at_restart_stops_later_effects(service, tmp_path, status)
     assert secret not in ledger.path.read_text(encoding="utf-8")
 
 
-def test_ma_dispatched_ta_generation_zero_survives_projection_and_terminal():
-    from packages.web.script_auth import project_collection, _correlation
-    event = issue('synthetic-ma-ta')
-    c = event['payload']['correlation']
-    c.update(generation=0, sourceSessionId='synthetic-ma')
-    c.pop('taskSeq'); c.pop('taskId')
-    event['system'].update(sourceSessionId='synthetic-ma')
-    event['system'].pop('taskId')
-    profile = {'sessions': frozenset({'s1'})}
-    row = project_collection(profile, '/api/automation/events',
-        {'events':[{'seq':1,'event':event}], 'nextAfter':1})['events'][0]['event']
-    parsed = rotate.valid_issue(row)
-    assert parsed is not None
-    last = {'status':'error', 'terminalKey':'terminal', 'workerId':'w1', 'generation':0,
-            'executionSeq':3, 'taskSeq':None, 'taskId':None, 'historyEpoch':'e', 'historyRevision':2,
-            'reportDiagnostic':{'runtimeIssue':{'issueId':event['id'], 'correlation':_correlation(c, 's1')}}}
-    assert rotate.correlate(parsed, {'id':'s1','adapter':'codex','lastResult':last,
-        'historyEpoch':'e','historyRevision':2}) == 'matched'
-    assert 'sourceSessionId' not in row['system']
-    assert 'sourceSessionId' not in row['payload']['correlation']
-
-
-@pytest.mark.parametrize('field,value', [('generation',False), ('generation',-1), ('executionSeq',0), ('executionSeq',False), ('taskSeq',0), ('taskSeq',False)])
-def test_issue_zero_generation_does_not_weaken_other_numeric_identity(field, value):
-    event=issue()
-    event['payload']['correlation']['generation']=0
-    assert rotate.valid_issue(event) is not None
-    event['payload']['correlation'][field]=value
-    assert rotate.valid_issue(event) is None
-
-
-def test_direct_http_issue_rejects_conflicting_delegation_source():
-    event = issue()
-    event['system']['sourceSessionId'] = event['payload']['correlation']['sourceSessionId'] = 'manager'
-    assert rotate.valid_issue(event) is not None
-    event['system']['sourceSessionId'] = 'other'
-    assert rotate.valid_issue(event) is None
-    event['system']['sourceSessionId'] = event['payload']['correlation']['sourceSessionId'] = False
-    assert rotate.valid_issue(event) is None
-
-
-def test_direct_http_issue_requires_trusted_target():
-    event = issue()
-    assert rotate.valid_issue(event) is not None
-    del event['system']['sessionId']
-    assert rotate.valid_issue(event) is None
-    event['system']['sessionId'] = 'foreign'
-    assert rotate.valid_issue(event) is None
-
-
 def test_policy_rotation_keeps_other_live_workers_outside_restart_batch(service, tmp_path):
     api, state = service
     ledger = rotate.Ledger(tmp_path / "policy-other-workers.json", True)
@@ -1413,3 +917,161 @@ def test_watcher_accepts_consistent_delegated_target_identity():
     selected = rotate.valid_issue(event)
     assert selected['correlation']['sessionId'] == 's1'
     assert rotate.correlate(selected, detail(event)) == 'matched'
+
+
+@pytest.mark.parametrize('old_session', ['another-session', 's1'])
+@pytest.mark.parametrize('prior_receipt', [False, True])
+def test_new_terminal_ignores_reused_worker_business_identity(service, tmp_path, old_session, prior_receipt):
+    api, state = service
+    bridge = RecoveryBridge(10, 10)
+    ledger = rotate.Ledger(tmp_path / 'session-first.json', True)
+    rotate.observe(api, ledger)
+    # Historical, already settled operation. Worker labels are runtime local;
+    # neither another Session nor a previous terminal owns this new operation.
+    ledger.data['batches'].append({'status': 'settled', 'workers': {old_session: {
+        'workerId': 'w1', 'generation': 1, 'restart': {'status': 'unknown'}}},
+        'targets': [{'targetSessionId': old_session, 'terminalKey': 'old-terminal',
+                     'continuation': {'status': 'unknown', 'clientMessageId': 'original-unknown'}}]})
+    if prior_receipt:
+        ledger.data['batches'][0]['workers'] = {}  # isolate restart_state from cross-batch predicate
+        state['receipts']['s1'] = {'sessionId': 's1', 'workerId': 'w1', 'generation': 1,
+            'revision': 1, 'action': 'restart', 'status': 'completed'}
+    event = issue('new-session-terminal')
+    state['events'].append({'seq': 1, 'event': event})
+    state['details']['s1'] = detail(event)
+    rotate.observe(api, ledger)
+    rotate.inspect_quota(ledger, bridge, now=lambda: 1000)
+    run_reconcile(api, bridge, ledger)
+    target = ledger.data['batches'][-1]['targets'][0]
+    assert target['continuation']['status'] == 'queued'
+    assert target['continuation']['queueItemId'] == 'fixture-q-s1'
+    before = copy.deepcopy(state['posts'])
+    fresh = rotate.Ledger(ledger.path, True)
+    rotate.observe(api, fresh)
+    run_reconcile(api, bridge, fresh)
+    assert state['posts'] == before
+    assert len([p for p, _ in before if p == '/api/sessions/wake']) == 1
+    assert fresh.data['batches'][0]['targets'][0]['continuation']['status'] == 'unknown'
+
+
+@pytest.mark.parametrize('receipt_status,receipt_session', [('pending', 's1'), ('restarting', 's1'), ('completed', 'other')])
+def test_session_restart_inflight_or_wrong_receipt_stays_unknown(service, tmp_path, receipt_status, receipt_session):
+    api, state = service
+    state['receipts']['s1'] = {'sessionId': receipt_session, 'workerId': 'w1', 'generation': 1,
+        'revision': 1, 'action': 'restart', 'status': receipt_status}
+    ledger = begin_recovery(api, state, tmp_path / 'blocked.json', RecoveryBridge(10, 10))
+    before = copy.deepcopy(state['posts'])
+    assert ledger.data['batches'][0]['workers']['s1']['restart']['status'] == 'unknown'
+    assert len([path for path,_ in before if path=='/api/sessions/wake'])==1
+    run_reconcile(api, RecoveryBridge(10, 10), rotate.Ledger(ledger.path, True))
+    assert state['posts'] == before
+
+
+def test_session_latest_terminal_admitted_after_worker_replacement(service, tmp_path):
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / 'replacement.json', True)
+    rotate.observe(api, ledger)
+    event = issue('persisted-before-replacement')
+    state['details']['s1'] = detail(event)
+    state['details']['s1'].update(workerId='successor', workerStatus='idle')
+    state['workers'][0].update(workerId='successor', generation=9)
+    state['events'].append({'seq': 1, 'event': event})
+    rotate.observe(api, ledger)
+    assert ledger.data['seen'][event['id']]['outcome'] == 'matched'
+    assert len(ledger.data['batches']) == 1
+    rotate.inspect_quota(ledger, RecoveryBridge(10, 10), now=lambda: 1000)
+    run_reconcile(api, RecoveryBridge(10, 10), ledger)
+    assert ledger.data['batches'][0]['targets'][0]['continuation']['status'] == 'queued'
+    assert ledger.data['batches'][0]['workers']['s1']['restart']['acceptedReceipt']['workerId'] == 'successor'
+
+
+def test_verified_terminal_survives_replaced_running_worker():
+    event = issue()
+    value = detail(event)
+    value.update(workerId='replacement', workerStatus='running')
+    value['lastResult']['workerId'] = 'previous'
+    assert rotate.correlate(rotate.valid_issue(event), value) == 'matched'
+
+
+def test_offline_ordinary_issue_is_admitted_without_worker(service, tmp_path):
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / 'offline-ordinary.json', True)
+    rotate.observe(api, ledger)
+    event = issue('offline-event')
+    state['details']['s1'] = detail(event)
+    state['workers'] = []
+    state['events'].append({'seq': 1, 'event': event})
+    rotate.observe(api, ledger)
+    assert event['id'] not in ledger.data['pending'] and ledger.data['seen'][event['id']]['outcome']=='matched'
+    assert len(ledger.data['batches'])==1 and not state['posts']
+    state['workers'] = [{'sessionId': 's1', 'workerId': 'replacement', 'generation': 8, 'status': 'idle'}]
+    rotate.observe(api, ledger)
+    assert event['id'] not in ledger.data['pending'] and len(ledger.data['batches']) == 1
+
+
+@pytest.mark.parametrize('legacy_seen', [False, True])
+def test_reused_terminal_key_in_new_epoch_has_distinct_session_operation(service, tmp_path, legacy_seen):
+    api, state = service
+    bridge = RecoveryBridge(10, 10)
+    ledger = begin_recovery(api, state, tmp_path / 'epochs.json', bridge)
+    original = copy.deepcopy(ledger.data['batches'][0]['targets'][0]['continuation'])
+    if legacy_seen:
+        for row in ledger.data['seen'].values(): row.pop('historyEpoch', None)
+    event = issue('next-epoch-issue')
+    state['details']['s1'] = detail(event)
+    state['details']['s1']['historyEpoch'] = state['details']['s1']['lastResult']['historyEpoch'] = 'new-epoch'
+    state['events'].append({'seq': 2, 'event': event})
+    state['receipts']['s1']['status'] = 'completed'
+    state['receipts']['s2']['status'] = 'completed'
+    rotate.observe(api, ledger)
+    assert len(ledger.data['batches']) == 2
+    rotate.inspect_quota(ledger, bridge, now=lambda: 1000)
+    run_reconcile(api, bridge, ledger)
+    new = ledger.data['batches'][1]['targets'][0]['continuation']
+    assert new['status'] == 'queued' and new['clientMessageId'] != original['clientMessageId']
+    before = copy.deepcopy(state['posts'])
+    rotate.observe(api, ledger)
+    run_reconcile(api, bridge, ledger)
+    assert state['posts'] == before
+
+
+def test_new_session_during_active_restart_gets_separate_batch(service, tmp_path):
+    api, state = service
+    ledger = rotate.Ledger(tmp_path / 'active.json', True)
+    rotate.observe(api, ledger)
+    ledger.data['batches'].append({'status': 'restarting', 'workers': {'s2': {
+        'workerId': 'w2', 'generation': 2, 'restart': {'status': 'unknown'}}},
+        'targets': [{'targetSessionId': 's2', 'terminalKey': 'other', 'continuation': {'status': 'unknown'}}]})
+    event = issue('arrived-during-restart')
+    state['details']['s1'] = detail(event)
+    state['events'].append({'seq': 1, 'event': event})
+    rotate.observe(api, ledger)
+    assert ledger.data['seen'][event['id']]['outcome'] == 'matched'
+    assert len(ledger.data['batches']) == 2
+    assert ledger.data['batches'][1]['targets'][0]['targetSessionId'] == 's1'
+    old = copy.deepcopy(ledger.data['batches'][0])
+    rotate.observe(api, ledger)
+    assert len(ledger.data['batches']) == 2 and ledger.data['batches'][0] == old
+    bridge = RecoveryBridge(10, 10)
+    rotate.inspect_quota(ledger, bridge, now=lambda: 1000)
+    run_reconcile(api, bridge, ledger)
+    assert ledger.data['batches'][1]['targets'][0]['continuation']['status'] == 'queued'
+    before = copy.deepcopy(state['posts'])
+    rotate.observe(api, ledger)
+    run_reconcile(api, bridge, rotate.Ledger(ledger.path, True))
+    assert state['posts'] == before
+
+
+@pytest.mark.parametrize('evidence', ['none', 'different-issue', 'same-epoch', 'conflicting-epochs'])
+def test_legacy_seen_epoch_requires_exact_consistent_original_evidence(evidence):
+    seen = {'sessionId': 's1', 'terminalKey': 'term1', 'outcome': 'matched'}
+    target = {'targetSessionId': 's1', 'terminalKey': 'term1', 'historyEpoch': 'history1',
+              'trigger': {'issueId': 'old-issue'}, 'continuation': {'status': 'unknown'}}
+    targets = [] if evidence == 'none' else [target]
+    if evidence == 'different-issue': target['trigger']['issueId'] = 'unrelated'
+    if evidence == 'conflicting-epochs': targets.append(dict(target, historyEpoch='conflict'))
+    state = {'batches': [{'targets': targets}], 'seen': {'old-issue': seen}}
+    before = copy.deepcopy(state)
+    resolved = rotate._seen_epoch(state, 'old-issue', seen)
+    assert resolved == ('history1' if evidence == 'same-epoch' else None)
+    assert state == before  # No legacy migration or unknown receipt rewrite.

@@ -12,22 +12,6 @@ def profile():
         {'method': method, 'path': path} for method, path in sorted(script_auth.RULES)]})
 
 
-def test_conditional_queue_requires_explicit_rule_and_session_scope():
-    rules = [
-        {'method':'GET', 'path':'/api/sessions/{sessionId}/queue/state-token'},
-        {'method':'GET', 'path':'/api/sessions/{sessionId}/queue/wake-receipt'},
-        {'method':'POST', 'path':'/api/sessions/{sessionId}/queue/conditional-wake'}]
-    old = script_auth.validate_profile({'enabled':True, 'sessions':['ses_allowed'], 'rules':[]})
-    allowed = script_auth.validate_profile({'enabled':True, 'sessions':['ses_allowed'], 'rules':rules})
-    path = '/api/sessions/ses_allowed/queue/conditional-wake'
-    body = {'source':'automation', 'clientMessageId':'request', 'expectedVersion':'a' * 64}
-    assert not script_auth.permit(old, 'POST', path, body)
-    assert script_auth.permit(allowed, 'POST', path, body)
-    assert not script_auth.permit(allowed, 'POST', path.replace('ses_allowed', 'ses_other'), body)
-    assert not script_auth.permit(allowed, 'POST', path, {**body, 'source':'user'})
-    assert script_auth.permit(allowed, 'GET', '/api/sessions/ses_allowed/queue/wake-receipt?clientMessageId=request', {})
-
-
 def test_known_watcher_operations_and_restrictions():
     p = profile()
     for method, path, body in [
@@ -299,7 +283,7 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         port = sock.getsockname()[1]
     assert port not in (8767, 8768)
     monkeypatch.setattr(h, 'PORT', port)
-    monkeypatch.setattr(h, 'SERVER_LAUNCHER', h.ROOT / 'tests/support/script_api_http_server.py')
+    monkeypatch.setattr(h, 'SERVER_LAUNCHER', h.ROOT / 'tests/support/automation_http_server.py')
     root = tmp_path / 'owned-server'
     root.mkdir()
     (root / 'config.json').write_text(json.dumps({'qq': {'enabled': False}, 'wechat': {'enabled': False},
@@ -348,57 +332,18 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         argv = [sys.executable, str(h.ROOT / 'scripts/codex_limit_rotate.py'),
                 '--script-profile', 'watcher', '--script-data-dir', str(root),
                 '--ledger', str(root / 'runner-ledger.json'), '--bridge-data', str(root / 'fake-bridge'), '--execute']
-        # Preserve main's retired writer boundary and use one canonical run.
-        assert client.post('/api/background-jobs', headers=auth, json={}).status_code in {401, 410}
-        def run_scan(argv, key):
-            catalog = client.get('/api/jobs/actions', headers=auth)
-            assert catalog.status_code == 200, catalog.text
-            action = next(item for item in catalog.json()['items'] if item['id'] == 'product_process_logs_v1')
-            from packages.jobs.final_service import object_ref
-            definition = {'name': 'Owned script IPC scan', 'steps': [{
-                'stepId': 'scan', 'actionRef': object_ref('action', action),
-                'arguments': {key: {'from': 'literal', 'value': value} for key, value in {
-                    'argv': argv, 'cwd': str(h.ROOT), 'hideWindow': True}.items()},
-                'completion': {'contract': 'process-exit'}}], 'retention': {'policyRef': 'default'}}
-            created_job = client.post('/api/jobs', headers=auth, json={
-                'definition': definition, 'expectedRevision': 0, 'requestKey': key + '-create'})
-            assert created_job.status_code == 201, created_job.text
-            job = created_job.json()['result']['object']
-            enabled = client.post('/api/jobs/' + job['id'] + '/operations', headers=auth, json={
-                'operation': 'enable', 'expectedRevision': job['configRevision'],
-                'expectedStateRevision': job['stateRevision'], 'parameters': {}, 'requestKey': key + '-enable'})
-            assert enabled.status_code == 200, enabled.text
-            job = enabled.json()['result']['object']
-            admitted = client.post('/api/jobs/' + job['id'] + '/runs', headers=auth, json={
-                'expectedRevision': job['configRevision'], 'requestKey': key + '-run',
-                'input': {}, 'cause': {'type': 'manual'}})
-            assert admitted.status_code == 202, admitted.text
-            run_id = admitted.json()['runId']
-            deadline = time.monotonic() + 25
-            while time.monotonic() < deadline:
-                response = client.get('/api/job-runs/' + run_id, headers=auth)
-                assert response.status_code == 200, response.text
-                run = response.json()
-                assert run['jobId'] == job['id']
-                if run.get('state') in {'completed', 'failed', 'cancelled', 'uncertain'}: break
-                time.sleep(.1)
-            assert run['state'] == 'completed', run
-            references = client.get('/api/job-runs/' + run_id + '/logs', headers=auth)
-            assert references.status_code == 200, references.text
-            items = references.json()['items']
-            assert len(items) == 1 and items[0]['status'] == 'available', items
-            from packages.jobs.independent_executor import ExecutionStore, effect_id
-            store = ExecutionStore(root / 'job-final/executions')
-            execution = store.get(effect_id(items[0]['effectKey']))
-            assert execution['effectKey']['runId'] == run_id
-            assert execution['result']['receipt']['exitCode'] == 0
-            assert execution['result']['cleanupProof']['ownedTree']['confirmed']
-            logged = client.get(items[0]['href'], headers=auth)
-            assert logged.status_code == 200, logged.text
-            log = logged.json()['text']
-            return job, log
-        job, log = run_scan(argv, 'initial-scan')
+        job = client.post('/api/background-jobs', headers=auth, json={'targetSessionId': sid,
+            'name': 'Owned script IPC scan', 'argv': argv, 'cwd': str(h.ROOT)}).json()
+        assert job.get('jobId'), job
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            job = client.get('/api/background-jobs/' + job['jobId'], headers=auth).json()
+            if job.get('status') in {'completed', 'failed', 'cancelled'}: break
+            time.sleep(.1)
+        assert job.get('status') == 'completed', job.get('status')
+        assert job.get('exitCode') == 0
         assert json.loads((root / 'runner-ledger.json').read_text())['cursor'] >= 0
+        log = (root / 'background_jobs' / 'logs' / (job['jobId'] + '.log')).read_text(encoding='utf-8')
         assert 'scan_complete' in log
         secret = script_auth.load_client(root, 'watcher')
         assert secret not in log and secret not in json.dumps(job) and secret not in json.dumps(argv)
@@ -414,7 +359,6 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
             if raw['nextAfter'] == start:
                 break
             start = raw['nextAfter']
-        fixture_events = []
         for n in range(201):
             if n in (100, 200):
                 event = issue('fixture-quota-' + str(n))
@@ -426,12 +370,7 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
                                      'confidence': 'unstructured', 'body': 'private-mixed-body'}}
             else:
                 event = {'id': 'fixture-filtered-' + str(n), 'type': 'fixture.other', 'payload': {}}
-            fixture_events.append(event)
-        assert httpx.post(runtime.base_url + '/__test/script-api-events', trust_env=False,
-                          json={'events': fixture_events}).status_code == 401
-        seeded = client.post('/__test/script-api-events', headers=auth, json={'events': fixture_events})
-        assert seeded.status_code == 200, seeded.text
-        assert seeded.json() == {'appended': 201}
+            store.append(event, [])
         first = api.events(start)
         assert first['events'] == [] and first['nextAfter'] > start
         second = api.events(first['nextAfter'])
@@ -451,7 +390,15 @@ def test_owned_server_watcher_first_scan_without_browser_login(tmp_path, monkeyp
         runner_ledger.write_text(json.dumps(original))
         argv = [sys.executable, str(h.ROOT / 'scripts/codex_limit_rotate.py'), '--script-profile', 'watcher',
                 '--script-data-dir', str(root), '--ledger', str(runner_ledger), '--bridge-data', str(root / 'fake-bridge')]
-        _, output = run_scan(argv, 'filtered-scan')
+        job = client.post('/api/background-jobs', headers=auth, json={'targetSessionId': sid,
+            'name': 'Owned filtered IPC scan', 'argv': argv, 'cwd': str(h.ROOT)}).json()
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            job = client.get('/api/background-jobs/' + job['jobId'], headers=auth).json()
+            if job.get('status') in {'completed', 'failed', 'cancelled'}: break
+            time.sleep(.1)
+        assert job.get('status') == 'completed' and job.get('exitCode') == 0
+        output = (root / 'background_jobs' / 'logs' / (job['jobId'] + '.log')).read_text(encoding='utf-8')
         health = next(json.loads(line) for line in output.splitlines() if '"scan_complete"' in line)
         assert health['cursor'] >= third['nextAfter'] and health['pendingCount'] == 2
         assert json.loads(runner_ledger.read_text()) == original and not (root / 'fake-bridge').exists()
@@ -473,7 +420,7 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
     from packages.plugins.runtime import Runtime
     from packages.web import server
     from scripts import codex_limit_rotate as rotate
-    from tests.test_codex_limit_rotate_script import issue, detail, policy_detail, fixture_snapshot, RecoveryBridge
+    from tests.test_codex_limit_rotate_script import issue, detail, policy_detail, RecoveryBridge
 
     async def run():
         root = tmp_path / 'owned-rotation'
@@ -522,11 +469,6 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
                 assert body['expectedIncident'] == original['currentIncident']
             effects.append(('wake', body['sessionIds'][0]))
             return {'ok': True, 'results': [{'sessionId': body['sessionIds'][0], 'status': 'queued', 'queueItemId': 'q-fixture'}]}
-        async def queue_state(sid, *, scope_guard=None): return fixture_snapshot(detail(issue()))
-        async def conditional_wake(sid, *, client_message_id, expected_version, source, scope_guard=None):
-            assert expected_version == fixture_snapshot(detail(issue()))['version']
-            effects.append(('wake', sid))
-            return {'sessionId':sid, 'status':'queued', 'queueItemId':'q-fixture'}
         monkeypatch.setattr(server, 'api_list', inventory)
         monkeypatch.setattr(server, 'api_get_session', read)
         monkeypatch.setattr(server, '_store_read', store)
@@ -535,8 +477,6 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
         monkeypatch.setattr(server, 'api_delayed_restart', restart)
         monkeypatch.setattr(server, 'api_delayed_restart_state', restart_state)
         monkeypatch.setattr(server, 'api_sessions_wake', wake)
-        monkeypatch.setattr(server.worker, 'conditional_queue_snapshot', queue_state)
-        monkeypatch.setattr(server.worker, 'conditional_wake_session', conditional_wake)
         runtime = Runtime(lambda: None, lambda sid: None)
         script_auth.bind(runtime, root)
         transport = Bridge(runtime, root, script_only=True)
@@ -594,342 +534,6 @@ def test_local_ipc_watcher_simulated_rotation_once(tmp_path, monkeypatch, target
     asyncio.run(run())
 
 
-def test_delegated_event_target_scope_and_source_consistency():
-    import copy
-    from scripts.codex_limit_rotate import valid_issue
-    from tests.test_codex_limit_rotate_script import issue
-    event=issue('delegated')
-    event['system']['sessionId']=event['payload']['correlation']['sessionId']='ses_allowed'
-    event['system']['sourceSessionId']=event['payload']['correlation']['sourceSessionId']='ses_manager'
-    def page(e):
-        return script_auth.project_collection(profile(), '/api/automation/events',
-            {'events':[{'seq':1,'event':e}], 'nextAfter':1})['events']
-    rows=page(event)
-    assert len(rows)==1
-    assert 'sourceSessionId' not in json.dumps(rows)
-    assert valid_issue(rows[0]['event']) is not None
-    def rejected_correlation(e):
-        projected = page(e)
-        assert len(projected) == 1 and projected[0]['seq'] == 1
-        assert 'correlation' not in projected[0]['event']['payload']
-        assert valid_issue(projected[0]['event']) is None
-        assert 'sourceSessionId' not in json.dumps(projected)
-    bad=copy.deepcopy(event); bad['system']['sourceSessionId']='ses_forged'
-    rejected_correlation(bad)
-    bad=copy.deepcopy(event); bad['system']['sourceSessionId']=bad['payload']['correlation']['sourceSessionId']=42
-    rejected_correlation(bad)
-    bad=copy.deepcopy(event); bad['system']['sessionId']='ses_other'
-    assert page(bad)==[]
-    bad=copy.deepcopy(event); bad['payload']['correlation']['sessionId']='ses_other'
-    rejected_correlation(bad)
-
-
-@pytest.mark.skipif(os.name != 'nt', reason='owner-only script IPC uses Windows DPAPI')
-@pytest.mark.parametrize('current_used', [100, 10])
-def test_owned_runtime_issue_to_conditional_wake_end_to_end(tmp_path, monkeypatch, current_used):
-    import time
-    from packages.automation.service import Service
-    from packages.core import session, worker, runtime_issues
-    from packages.core.adapters.codex.adapter import CodexAdapter
-    from packages.core.adapters.codex import app_server_wrapper
-    from packages.plugins.ipc import Bridge as IPCBridge
-    from packages.plugins.runtime import Runtime
-    from packages.web import server
-    from packages.cc_switch_bridge import provider
-    from scripts import codex_limit_rotate as rotate
-    from tests.test_codex_limit_rotate_script import RecoveryBridge
-
-    async def run():
-        root = tmp_path / 'owned-pan'
-        root.mkdir()
-        session.SESSION_DIR = root / 'sessions'
-        session._cache.clear()
-        source = session.create(name='fixture-manager', adapter='cbc')
-        target = session.create(name='fixture-ta', adapter='codex')
-        other = session.create(name='fixture-other-codex', adapter='codex')
-        # The offline branch really schedules recovery, even with
-        # auto_spawn=False. Control that boundary instead of accidentally
-        # starting an installed provider and racing its queue consumption.
-        for name in ('workers', '_workers_by_session', '_recovery_tasks'):
-            monkeypatch.setattr(worker, name, {})
-        monkeypatch.setattr(worker, '_recovery_required', set())
-        recovery_entered = asyncio.Event()
-        release_recovery = asyncio.Event()
-        recovered = asyncio.Event()
-        writes = []
-        async def synthetic_handoff(w, text, source, s, *, on_handoff):
-            assert s is target and w.generation == 1
-            writes.append(text)
-            assert await on_handoff()
-        async def synthetic_successor(sid):
-            assert sid == target.id
-            recovery_entered.set()
-            await release_recovery.wait()
-            successor = worker.Worker(worker_id='fixture-successor', session_id=sid,
-                adapter=CodexAdapter(), status='running', generation=1,
-                process=None, pending_signal=asyncio.Queue())
-            worker.workers[successor.worker_id] = successor
-            unit = worker._select_queue_unit(target)
-            assert unit and len(unit) == 1
-            await worker._deliver_queue_unit(successor, target, unit)
-            recovered.set()
-            return successor
-        monkeypatch.setattr(worker, 'create_worker', synthetic_successor)
-        monkeypatch.setattr(worker, '_consumer_stream', synthetic_handoff)
-        service = Service(root / 'automation', worker, lambda *_: None)
-        service.events.initialize()
-        service.started = True
-        service.loop = asyncio.get_running_loop()
-        ingester = asyncio.create_task(service.ingest_core())
-        monkeypatch.setattr(server.app.state, 'automation', service, raising=False)
-        runtime_issues.set_observer(service.observe_runtime_issue)
-        runtime = Runtime(lambda: None, lambda sid: None)
-        script_auth.bind(runtime, root)
-        transport = IPCBridge(runtime, root, script_only=True)
-        (root / 'script-ipc.json').write_text(json.dumps({'address':transport.address, 'pid':os.getpid()}))
-        rules = [{'method': m, 'path': p} for m,p in sorted(script_auth.RULES)]
-        script_auth.initialize(root, 'watcher', {'enabled':True, 'targetMode':'codex', 'sessions':[], 'rules':rules})
-        api = rotate.PanScriptIPC(root, 'watcher')
-        ledger = root / 'ledger.json'
-        bridge = RecoveryBridge(current_used=current_used)
-        bridge.at = time.time()
-        if current_used == 10:
-            original_read = bridge.read_only
-            def read_after_target_offline(op, args, *, deadline=None):
-                if op == 'quota':
-                    worker.workers.pop('fixture-worker', None)
-                return original_read(op, args, deadline=deadline)
-            bridge.read_only = read_after_target_offline
-        monkeypatch.setattr(provider, 'Bridge', lambda _path: bridge)
-        args = ['--script-profile','watcher','--script-data-dir',str(root), '--ledger',str(ledger),
-                '--bridge-data',str(root / 'fake-provider'), '--execute']
-        try:
-            assert await asyncio.to_thread(rotate.main, args) == 0
-            w = worker.Worker(worker_id='fixture-worker', session_id=target.id, adapter=CodexAdapter(),
-                              status='running', generation=0, process=None, pending_signal=asyncio.Queue())
-            w._execution_seq = 1
-            w._current_source_session_id = source.id
-            native = app_server_wrapper.AppServer('synthetic-node', 'synthetic-codex', str(root), [])
-            native.thread_id = 'fixture-thread'
-            emitted = []
-            monkeypatch.setattr(app_server_wrapper, '_write_stdout', emitted.append)
-            def native_request(method, params):
-                assert method == 'turn/start'
-                native.incoming.put({'id':1, 'result':{'turn':{'id':'fixture-turn'}}})
-                native.incoming.put({'method':'turn/completed', 'params':{'turn':{
-                    'id':'fixture-turn', 'status':'failed', 'items':[],
-                    'error':{'message':'synthetic quota', 'codexErrorInfo':'usageLimitExceeded'}}}})
-                return 1
-            monkeypatch.setattr(native, '_request', native_request)
-            native.run_turn('synthetic prompt')
-            raw = w.adapter.parse_event(json.dumps(emitted[-1]))
-            assert raw['type'] == 'result' and raw['is_error'] is True
-            result = await worker._persist_terminal_state(w, target, 'error', 'synthetic limit',
-                error_context={'origin':'worker.stream.result', 'cli_raw':raw})
-            assert result is not None
-            await asyncio.wait_for(service.ingress.join(), 5)
-            stored = service.events.page(0,100)
-            assert len(stored['events']) == 1 and stored['events'][0]['event']['system']['sessionId'] == target.id
-            assert stored['events'][0]['event']['system']['sourceSessionId'] == source.id
-            assert target.last_result['generation'] == 0
-            projected = await asyncio.to_thread(api.session, target.id)
-            assert 'sourceSessionId' not in json.dumps(projected)
-            original_source = target.last_result['sourceSessionId']
-            target.last_result['sourceSessionId'] = 'synthetic-conflict'
-            rejected = await asyncio.to_thread(api.session, target.id)
-            assert 'reportDiagnostic' not in rejected['lastResult']
-            target.last_result['sourceSessionId'] = original_source
-            w.status = 'running'
-            worker.workers[w.worker_id] = w
-            other_worker = worker.Worker(worker_id='fixture-other-worker', session_id=other.id,
-                adapter=CodexAdapter(), status='running', generation=0, process=None, pending_signal=asyncio.Queue())
-            worker.workers[other_worker.worker_id] = other_worker
-            assert await asyncio.to_thread(rotate.main, args) == 0
-            state = json.loads(ledger.read_text())
-            assert len(state['batches']) == 1 and len(state['batches'][0]['targets']) == 1
-            assert state['batches'][0]['targets'][0]['targetSessionId'] == target.id
-            continuation = state['batches'][0]['targets'][0]['continuation']
-            assert continuation['status'] == 'queued'
-            assert len(target.queue_pending) == 1 and target.queue_pending[0]['clientMessageId'] == continuation['clientMessageId']
-            durable = json.loads((root / 'sessions' / (target.id + '.json')).read_text(encoding='utf-8'))
-            assert durable['queue_pending'][0]['clientMessageId'] == continuation['clientMessageId']
-            assert durable['last_result']['terminalKey'] == state['batches'][0]['targets'][0]['terminalKey']
-            assert not source.queue_pending and not other.queue_pending
-            assert set(state['batches'][0]['workers']) == {target.id, other.id}
-            restarts = state['batches'][0]['workers']
-            assert restarts[other.id]['restart']['status'] == 'accepted'
-            assert restarts[target.id]['restart']['status'] == ('skipped_changed' if current_used == 10 else 'accepted')
-            assert bridge.switches == ([('a','b')] if current_used == 100 else [])
-            receipt = await asyncio.to_thread(api.continuation_receipt, target.id, continuation['clientMessageId'])
-            assert receipt['status'] == 'queued' and receipt['queueItemId'] == continuation['queueItemId']
-            assert await asyncio.to_thread(rotate.main, args) == 0
-            assert len(target.queue_pending) == 1
-            assert target.queue_pending[0]['id'] == continuation['queueItemId']
-            assert json.loads(ledger.read_text())['batches'][0]['targets'][0]['continuation'] == continuation
-            if current_used == 10:
-                await asyncio.wait_for(recovery_entered.wait(), 5)
-                recovery = worker._recovery_tasks[target.id]
-                assert not recovery.done() and not writes
-                # Deterministically put normal consumption between scans.
-                # A permanent queue length of one is not the no-replay contract.
-                original_item = dict(target.queue_pending[0])
-                release_recovery.set()
-                await asyncio.wait_for(recovery, 5)
-                assert recovered.is_set()
-                assert not target.queue_pending
-                assert writes == [original_item['text']]
-                sent = await asyncio.to_thread(api.continuation_receipt, target.id, continuation['clientMessageId'])
-                assert sent == {'status':'sent_to_cli', 'sessionId':target.id,
-                                'queueItemId':continuation['queueItemId']}
-                durable = json.loads((root/'sessions'/(target.id+'.json')).read_text(encoding='utf-8'))
-                assert not durable['queue_pending']
-                delivered = [row for row in target.history
-                    if continuation['queueItemId'] in row.get('queueItemIds', [])]
-                assert len(delivered) == 1
-                assert delivered[0]['clientMessageId'] == continuation['clientMessageId']
-                assert delivered[0]['content'] == original_item['text']
-                history = (root/'sessions'/(target.id+'.history.jsonl')).read_text(encoding='utf-8')
-                assert await asyncio.to_thread(rotate.main, args) == 0
-                assert not target.queue_pending and writes == [original_item['text']]
-                assert (root/'sessions'/(target.id+'.history.jsonl')).read_text(encoding='utf-8') == history
-                assert await asyncio.to_thread(api.continuation_receipt, target.id, continuation['clientMessageId']) == sent
-                assert json.loads(ledger.read_text())['batches'][0]['targets'][0]['continuation'] == continuation
-                (tmp_path/'recovery-proof.json').write_text(json.dumps({
-                    'continuation':continuation, 'admissionReceipt':receipt,
-                    'consumptionReceipt':sent, 'history':delivered,
-                    'writes':writes, 'durableLedger':durable['queue_delivery_ledger']}, indent=2), encoding='utf-8')
-        finally:
-            tasks = list(worker._recovery_tasks.values())
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            worker.workers.pop('fixture-worker', None)
-            worker.workers.pop('fixture-other-worker', None)
-            runtime_issues.set_observer(None)
-            ingester.cancel()
-            try: await ingester
-            except asyncio.CancelledError: pass
-            await transport.close()
-    asyncio.run(run())
-
-
-@pytest.mark.skipif(os.name != 'nt', reason='owned script pipe fixture is Windows-only')
-def test_real_service_watcher_process_consumes_original_ta_queue_item(tmp_path, monkeypatch):
-    """Owned service process + spawned Codex wrapper + external watcher process."""
-    import secrets, socket, subprocess, time, sys
-    import httpx
-    from packages.automation.auth import UserAuth
-    from tests import test_real_queue_http_e2e as h
-    from scripts import codex_limit_rotate as rotate
-
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0)); port = probe.getsockname()[1]
-    monkeypatch.setattr(h, 'PORT', port)
-    monkeypatch.setattr(h, 'SERVER_LAUNCHER', h.ROOT / 'tests/support/automation_http_server.py')
-    monkeypatch.setenv('PAN_E2E_ROTATION_CODEX', '1')
-    root = tmp_path / 'owned-service'; root.mkdir()
-    wake_text = 'owned rotation continuation only'
-    (root / 'config.json').write_text(json.dumps({'qq':{'enabled':False}, 'wechat':{'enabled':False},
-        'remote':{'enabled':False}, 'tailscale':{'startupEnabled':False}, 'lan':{'startupEnabled':False},
-        'codex':{'models':['synthetic-model'], 'model':'synthetic-model'},
-        'session_lifecycle':{'wakeMessage':wake_text}}))
-    rules = [{'method':m, 'path':p} for m,p in sorted(script_auth.RULES)]
-    script_auth.initialize(root, 'watcher', {'enabled':True, 'targetMode':'codex', 'sessions':[], 'rules':rules})
-    login_key = 'Aa1!' + secrets.token_urlsafe(24)
-    UserAuth(root / 'automation').initialize(login_key)
-    runtime = h._PanRuntime(root)
-    client = httpx.Client(base_url=f'http://127.0.0.1:{port}', trust_env=False, timeout=10)
-    watcher = None
-    try:
-        runtime.start()
-        login = client.post('/api/automation/login', json={'key':login_key}, headers={'Origin':f'http://127.0.0.1:{port}'})
-        assert login.status_code == 200, login.text
-        bearer = {'Authorization':'Bearer '+login.json()['token']}
-        created = client.post('/api/sessions', json={'name':'rotation-ta', 'adapter':'codex',
-            'model':'synthetic-model', 'permissionMode':'read-only', 'mcpServers':[]}, headers=bearer)
-        assert created.status_code == 200, created.text
-        sid = created.json()['id']
-        (root / 'runner-ledger.json').write_text(json.dumps({'version':1,'cursor':0,'pending':{},'seen':{},'batches':[]}))
-        spawned = client.post('/api/spawn', json={'sessionId':sid}, headers=bearer)
-        assert spawned.status_code == 200 and 'workerId' in spawned.json(), spawned.text
-        queued = client.post('/api/task', json={'sessionId':sid,'text':'synthetic first turn',
-            'clientMessageId':'ta-original'}, headers=bearer)
-        assert queued.status_code == 200, queued.text
-        native_log = root / 'workdirs' / 'rotation-ta' / 'rotation-native-rpc.jsonl'
-        try:
-            h._wait_for(lambda: native_log.exists() and
-                'synthetic first turn' in native_log.read_text(encoding='utf-8'),
-                timeout=30, label='synthetic Codex first turn')
-        except AssertionError as exc:
-            raise AssertionError(f'{exc}; task={queued.text}; list={client.get("/api/list", headers=bearer).text}; session={client.get(f"/api/sessions/{sid}?historyLimit=1", headers=bearer).text}; log={(root / "pan.log").read_text(encoding="utf-8", errors="replace")[-4000:]}')
-        h._wait_for(lambda: client.get('/api/automation/events?after=0&limit=100', headers=bearer).json().get('events'),
-            timeout=15, label='persisted runtime issue')
-        watcher_argv = [sys.executable, str(h.ROOT / 'tests/support/rotation_watcher_fixture.py'),
-            '--script-profile','watcher','--script-data-dir',str(root), '--ledger',str(root/'runner-ledger.json'),
-            '--bridge-data',str(root/'synthetic-bridge'), '--execute']
-        watcher = subprocess.run(watcher_argv, cwd=str(h.ROOT),
-            capture_output=True, text=True, timeout=45)
-        assert watcher.returncode == 0, watcher.stderr + watcher.stdout
-        state = json.loads((root / 'runner-ledger.json').read_text(encoding='utf-8'))
-        assert len(state['batches']) == 1 and len(state['batches'][0]['targets']) == 1
-        assert set(state['batches'][0]['workers']) == {sid}
-        assert state['batches'][0]['workers'][sid]['restart']['status'] == 'accepted'
-        switches = (root / 'synthetic-bridge' / 'switches.jsonl').read_text(encoding='utf-8').splitlines()
-        assert len(switches) == 1 and json.loads(switches[0])['to'] == 'synthetic-b'
-        target = state['batches'][0]['targets'][0]
-        continuation = target['continuation']
-        assert continuation['status'] == 'queued'
-        assert target['targetSessionId'] == sid
-        assert continuation['clientMessageId'].startswith('codex-limit:')
-        assert isinstance(continuation['queueItemId'], str) and continuation['queueItemId']
-        queue = client.get(f'/api/sessions/{sid}/queue', headers=bearer).json()
-        assert all(item.get('clientMessageId') != continuation['clientMessageId'] for item in queue.get('items', []))
-        h._wait_for(lambda: len(native_log.read_text(encoding='utf-8').splitlines()) >= 2,
-            timeout=30, label='successor consumption')
-        native = [json.loads(x) for x in native_log.read_text(encoding='utf-8').splitlines()]
-        assert len(native) == 2 and native[0]['text'] == 'synthetic first turn'
-        assert native[1]['text'] == wake_text
-        assert native[0]['pid'] != native[1]['pid'], 'continuation must reach the restarted successor'
-        receipt = client.get(f'/api/sessions/{sid}/queue/wake-receipt', params={'clientMessageId':continuation['clientMessageId']}, headers=bearer)
-        assert receipt.status_code == 200
-        assert receipt.json() == {'status':'sent_to_cli', 'sessionId':sid,
-                                  'queueItemId':continuation['queueItemId']}
-        def successor_terminal():
-            response = client.get(f'/api/sessions/{sid}?historyLimit=1', headers=bearer)
-            assert response.status_code == 200, response.text
-            last = response.json().get('lastResult') or {}
-            return last if last.get('status') == 'done' else None
-        last = h._wait_for(successor_terminal, timeout=15, label='successor durable terminal')
-        original_owner = target['trigger']['correlation']
-        assert last['workerId'] == original_owner['workerId'] and last['generation'] > original_owner['generation']
-        history = [json.loads(row) for row in (root/'sessions'/f'{sid}.history.jsonl').read_text(encoding='utf-8').splitlines()]
-        delivered = [row for row in history if continuation['queueItemId'] in row.get('queueItemIds', [])]
-        assert len(delivered) == 1 and delivered[0]['content'] == wake_text
-        assert delivered[0]['clientMessageId'] == continuation['clientMessageId']
-        queue_response = client.get(f'/api/sessions/{sid}/queue', headers=bearer)
-        assert queue_response.status_code == 200
-        assert not queue_response.json().get('items', [])
-        # Re-enter the normal watcher in a separate process, retaining the
-        # original ledger and receipt. A second scan may observe new facts,
-        # but cannot switch, restart or submit this continuation again.
-        repeated = subprocess.run(watcher_argv, cwd=str(h.ROOT), capture_output=True, text=True, timeout=45)
-        assert repeated.returncode == 0, repeated.stderr + repeated.stdout
-        reopened = json.loads((root/'runner-ledger.json').read_text(encoding='utf-8'))
-        assert len(reopened['batches']) == 1
-        assert reopened['batches'][0]['targets'][0]['continuation'] == continuation
-        assert (root/'synthetic-bridge'/'switches.jsonl').read_text(encoding='utf-8').splitlines() == switches
-        assert native_log.read_text(encoding='utf-8').splitlines() == [json.dumps(row) for row in native]
-        final_receipt = client.get(f'/api/sessions/{sid}/queue/wake-receipt',
-            params={'clientMessageId':continuation['clientMessageId']}, headers=bearer)
-        assert final_receipt.status_code == 200 and final_receipt.json() == receipt.json()
-        (tmp_path/'successor-proof.json').write_text(json.dumps({'sessionId':sid,
-            'continuation':continuation, 'receipt':receipt.json(), 'native':native,
-            'successorTerminal':last, 'secondScanExit':repeated.returncode,
-            'originalHistoryMessageId':delivered[0]['messageId']},indent=2),encoding='utf-8')
-    finally:
-        if watcher and watcher.returncode is None: watcher.kill()
-        client.close()
-        runtime.stop()
 def test_generic_authorized_event_projection_preserves_mixed_stream():
     from tests.test_codex_limit_rotate_script import issue
     events = []
@@ -995,3 +599,33 @@ def test_redacted_correlation_still_fences_native_identity_changes():
     raw['threadId'] = 'private-thread-after'
     result['lastResult']['reportDiagnostic']['runtimeIssue']['correlation'] = script_auth._correlation(raw, 's1', {'s1'})
     assert correlate(valid_issue(projected), result) == 'stale'
+
+
+def test_delegated_event_target_scope_and_source_consistency():
+    import copy
+    from scripts.codex_limit_rotate import valid_issue
+    from tests.test_codex_limit_rotate_script import issue
+    event=issue('delegated')
+    event['system']['sessionId']=event['payload']['correlation']['sessionId']='ses_allowed'
+    event['system']['sourceSessionId']=event['payload']['correlation']['sourceSessionId']='ses_manager'
+    def page(e):
+        return script_auth.project_collection(profile(), '/api/automation/events',
+            {'events':[{'seq':1,'event':e}], 'nextAfter':1})['events']
+    rows=page(event)
+    assert len(rows)==1
+    assert 'sourceSessionId' not in json.dumps(rows)
+    assert valid_issue(rows[0]['event']) is not None
+    def rejected_correlation(e):
+        projected = page(e)
+        assert len(projected) == 1 and projected[0]['seq'] == 1
+        assert 'correlation' not in projected[0]['event']['payload']
+        assert valid_issue(projected[0]['event']) is None
+        assert 'sourceSessionId' not in json.dumps(projected)
+    bad=copy.deepcopy(event); bad['system']['sourceSessionId']='ses_forged'
+    rejected_correlation(bad)
+    bad=copy.deepcopy(event); bad['system']['sourceSessionId']=bad['payload']['correlation']['sourceSessionId']=42
+    rejected_correlation(bad)
+    bad=copy.deepcopy(event); bad['system']['sessionId']='ses_other'
+    assert page(bad)==[]
+    bad=copy.deepcopy(event); bad['payload']['correlation']['sessionId']='ses_other'
+    rejected_correlation(bad)

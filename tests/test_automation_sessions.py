@@ -16,6 +16,43 @@ from packages.automation.api import install
 from packages.automation.authorization import require
 
 
+def test_display_cache_context_is_stable_noncredential_and_changes_with_login(tmp_path, monkeypatch):
+    clock = [1000000.0]
+    monkeypatch.setattr('packages.automation.auth.time.time', lambda: clock[0])
+    async def run():
+        auth = UserAuth(tmp_path)
+        auth.change_session_days(7)
+        password = provision(auth)
+        async def io(fn, *args):
+            return fn(*args)
+        app = FastAPI()
+        app.state.automation = SimpleNamespace(auth=auth, engine=SimpleNamespace(io=io))
+        install(SimpleNamespace(app=app))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://example.test') as client:
+            assert (await client.get('/api/automation/session')).json()['cacheContext'] is None
+            logged = (await client.post('/api/automation/login', json={'key': password})).json()
+            context, token = logged['cacheContext'], logged['token']
+            assert len(context) == 64 and context != hashlib.sha256(token.encode()).hexdigest()
+            assert token not in context and password not in context
+            state = (await client.get('/api/automation/session')).json()
+            assert state['cacheContext'] == context
+            assert (await client.get('/api/automation/session', headers={'Authorization': 'Bearer ' + token})).json()['cacheContext'] == context
+            denied = (await client.get('/api/automation/session', headers={'Authorization': 'Bearer ' + context})).json()
+            assert denied['authenticated'] is False and denied['cacheContext'] is None
+            clock[0] += 4 * 86400
+            renewed = (await client.get('/api/automation/session')).json()
+            assert renewed['cacheContext'] == context and renewed['expiresAt'] > state['expiresAt']
+            logout = await client.post('/api/automation/logout', headers={'Origin': 'http://example.test'})
+            assert logout.status_code == 200
+            assert (await client.get('/api/automation/session')).json()['cacheContext'] is None
+            again = (await client.post('/api/automation/login', json={'key': password})).json()
+            assert again['cacheContext'] != context
+            clock[0] += 8 * 86400
+            expired = (await client.get('/api/automation/session')).json()
+            assert expired['authenticated'] is False and expired['cacheContext'] is None
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('credential', ['anonymous', 'invalid-cookie', 'cookie', 'bearer', 'invalid-bearer'])
 @pytest.mark.parametrize('method', ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
 def test_cookie_boundary_preserves_route_auth_and_method_contract(tmp_path, credential, method):
@@ -164,7 +201,7 @@ def test_cookie_api_lifecycle(tmp_path, monkeypatch, days, scheme):
         origin = {'Origin': base}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=base) as client:
             assert (await client.get('/api/automation/session')).json() == {
-                'authenticated': False, 'expiresAt': None, 'sessionDays': days}
+                'authenticated': False, 'expiresAt': None, 'sessionDays': days, 'cacheContext': None}
             assert (await client.get('/api/automation/settings')).status_code == 401
             login = await client.post('/api/automation/login', json={'key': provision(auth)})
             token = login.json()['token']

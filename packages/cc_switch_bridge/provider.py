@@ -11,7 +11,6 @@ import time
 import uuid
 from urllib.parse import urlsplit
 from contextlib import contextmanager
-from packages.core.platform.runtime_lock import RuntimeLock, RuntimeLockBusy
 
 APPS = {'codex', 'claude', 'gemini'}
 SETTINGS_FILE = 'provider-flags.json'
@@ -162,7 +161,7 @@ class ProviderSettings:
             if 'priority' in entry:
                 priority = entry['priority']
                 if type(priority) is not int or not 0 <= priority <= 10000:
-                    raise BridgeError('settings_invalid', 'Invalid account priority')
+                    raise BridgeError('settings_invalid', '无效的账号优先级')
                 clean[provider_id]['priority'] = priority
         return {'revision': revision, 'updatedAt': updated, 'providers': clean}
 
@@ -395,7 +394,7 @@ class Bridge:
             diagnostic(self._diagnostic_id, 'list', 'catalog_validation', time.monotonic(), 'invalid_catalog_shape')
             raise ValueError('不兼容的 provider list JSON')
         gates = self.settings.gates(app)
-        priorities = self.settings.priorities(app)
+        priorities = self.settings.priorities(app) if panel else {}
         cache_file = self.data_dir / f'quota-{app}.json'
         try:
             cache = json.loads(cache_file.read_text(encoding='utf-8')) if cache_file.exists() else {}
@@ -474,23 +473,34 @@ class Bridge:
     def _lock(self):
         # All helpers of this bridge (Panel and Session MCPs) share this fence.
         # The independently installed cc-switch is intentionally not modified.
-        # LockFileEx/flock can lock an empty file. Never write an initialization
-        # byte before acquiring the lock: a concurrent Windows holder already
-        # owns that byte, so even flush() can fail before CAS is reached.
-        lock = RuntimeLock(self.data_dir / '.bridge.lock')
-        until = min(time.monotonic() + 5, self._deadline)
-        while True:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        with (self.data_dir / '.bridge.lock').open('a+b') as stream:
+            if stream.tell() == 0:
+                stream.write(b'\0')
+                stream.flush()
+            until = min(time.monotonic() + 5, self._deadline)
+            while True:
+                stream.seek(0)
+                try:
+                    if os.name == 'nt':
+                        import msvcrt
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= until:
+                        raise ValueError('其他 bridge 请求正在进行，请稍后刷新状态')
+                    time.sleep(.05)
             try:
-                lock.acquire()
-                break
-            except RuntimeLockBusy:
-                if time.monotonic() >= until:
-                    raise ValueError('其他 bridge 请求正在进行，请稍后刷新状态')
-                time.sleep(.05)
-        try:
-            yield
-        finally:
-            lock.release()
+                yield
+            finally:
+                stream.seek(0)
+                if os.name == 'nt':
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
     def _invoke(self, operation, arguments):
         if operation == 'switch' and arguments.get('kind') == 'default_account':
@@ -595,6 +605,8 @@ class Bridge:
         if state['currentProviderId'] != arguments.get('expectedCurrentId'):
             raise ValueError('当前配置已变化，请刷新后再操作')
         if state['currentProviderId'] != provider_id:
+            if not panel:
+                self._require_ungated(self.settings.gated(app, provider_id), '该配置已禁止非手动切换')
             self.runner(['--app', app, 'provider', 'switch', provider_id], False)
         # Verification reads the full view: a Panel switch may legitimately
         # select a gated profile that the agent view hides.

@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 from urllib.parse import urlsplit
+import hashlib
 from packages.core.system_fields import public_schema
 from .store import Conflict
 from packages.jobs import chains
@@ -17,6 +18,11 @@ def install(server):
     server.app.include_router(job_link_router)
     router = APIRouter()
     cookie_name = 'pan_automation_session'
+
+    def cache_context(token):
+        # A domain-separated display partition, never accepted as a credential
+        # or equal to the digest used by the durable authentication registry.
+        return hashlib.sha256(('pan/plugin-panel-display/v1\0' + token).encode()).hexdigest()
 
     def set_cookie(response, request, token, days):
         from packages.web.global_auth import set_cookie as shared_set_cookie
@@ -152,8 +158,10 @@ def install(server):
     async def session_status(request: Request):
         header = request.headers.get('authorization', '')
         scheme, _, token = header.partition(' ')
-        state = await service().engine.io(service().auth.session, token if scheme.lower() == 'bearer' else '')
-        return {k: state[k] for k in ('authenticated', 'expiresAt', 'sessionDays')}
+        token = token if scheme.lower() == 'bearer' else ''
+        state = await service().engine.io(service().auth.session, token)
+        return {**{k: state[k] for k in ('authenticated', 'expiresAt', 'sessionDays')},
+                'cacheContext': cache_context(token) if state['authenticated'] else None}
 
     @router.get('/api/automation/settings')
     async def session_settings(request: Request):
@@ -180,7 +188,8 @@ def install(server):
         try:
             token = await service().engine.io(service().auth.login, data.get('key'))
             set_cookie(response, request, token, service().auth.session_days)
-            return {'token': token, 'expiresIn': service().auth.session_lifetime}
+            return {'token': token, 'expiresIn': service().auth.session_lifetime,
+                    'cacheContext': cache_context(token)}
         except PermissionError as exc:
             raise HTTPException(401, str(exc)) from exc
         except ValueError as exc:
