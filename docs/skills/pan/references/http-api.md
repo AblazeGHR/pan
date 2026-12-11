@@ -666,3 +666,23 @@ concrete `/api/jobs/action-jobs` and `/api/jobs/job-templates` clients keep thei
 existing paths. Cookie/Bearer and trusted IPC grants remain unchanged.
 See [WP06c](../../../design/job-unification/WP06C_PATH_FLIP_20261026.md) for the
 route snapshot, exact overlap boundary and validation limits.
+
+## Block Agent Control: direct Session contract
+
+The legacy readonlySession field blocks Agent control, while authenticated users
+can continue editing queues and settings. All Sessions default to false; explicit
+true values remain durable. Dashboard users can POST /api/readonly with sessionId,
+readonlySession and optional expectedReadonlySession, without managerId. Agent
+tools retain their existing manager-only permission and cannot clear protection.
+The trusted local IPC or validated remote MCP transport establishes Agent origin;
+source labels or body IDs cannot establish human authority.
+
+Handoff checks only direct targets A (archive) and existing B (brief/settings).
+Protected children, managers and relationship references can migrate with their
+protection values unchanged. A protected A/B rejects before any handoff writes.
+The error identifies the blocking Session. The broader Workspace/relationship
+mutation gates are tracked separately in the Practical integration coverage table.
+
+Generic canonical Jobs/Actions keep their existing Grant, lifecycle, Attempt,
+receipt and retention contracts. A routing or notification Session does not make
+a generic command a direct Session control; retired execution paths remain retired.

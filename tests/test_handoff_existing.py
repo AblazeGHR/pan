@@ -122,7 +122,9 @@ def test_preflight_rejects_without_any_partial_modification(conflict):
     if conflict == 'badgraph': a.managed = ['missing-child']
     if conflict == 'readonly': b.readonly_session = True
     before = {s.id: copy.deepcopy(s.to_dict()) for s in sess.list_all()}
-    result = sess.handoff_session(a.id, 'brief', target_session_id=target, **kw)
+    from packages.core.agent_control import actor
+    with actor('agent'):
+        result = sess.handoff_session(a.id, 'brief', target_session_id=target, **kw)
     assert isinstance(result, str), result
     assert {s.id: s.to_dict() for s in sess.list_all()} == before
 
@@ -269,6 +271,17 @@ def test_mcp_real_access_gate_denies_either_missing_permission(monkeypatch, mana
     result = mcp.session_handoff('A', 'brief', target_session_id='B')
     assert result['error']['code'] == 'permission_denied'
     api.assert_not_called()  # No source claim before target access failure.
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_restricted_caller_self_handoff_uses_existing_permissions(monkeypatch, existing):
+    monkeypatch.setattr(mcp, '_caller_identity', lambda: {'id': 'A',
+        'managed': ['B'], 'panAccess': {'restrictToManaged': True}})
+    api = Mock(return_value={'ok': True})
+    monkeypatch.setattr(mcp, '_api', api)
+    assert mcp.session_handoff('A', 'brief', **({'target_session_id': 'B'} if existing else {}))['ok']
+    api.assert_called_once_with('POST', '/api/sessions/A/handoff',
+        {'handoffPrompt': 'brief', **({'targetSessionId': 'B'} if existing else {})})
 
 
 def test_mcp_schema_distinguishes_existing_target_and_omitted_copy():

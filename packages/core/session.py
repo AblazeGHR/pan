@@ -3964,6 +3964,9 @@ def handoff_session(
     a = get(session_id)
     if a is None:
         return f"Session {session_id} not found"
+    from .agent_control import blocked as agent_control_blocked
+    if agent_control_blocked(a):
+        return "Block agent control prevents Agent handoff"
     if target_session_id is not None:
         return _handoff_existing(
             a, target_session_id, handoff_prompt, copy_settings=copy_settings,

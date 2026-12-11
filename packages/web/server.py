@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from packages.core.agent_control import blocked as agent_control_blocked
+from packages.core.agent_control import blocked as agent_control_blocked, is_agent
 
 from packages.core import runtime_diagnostics as _runtime_diag
 from packages.core.markdown_links import MarkdownLinks
@@ -10363,6 +10363,13 @@ async def api_session_handoff(session_id: str, data: dict):
     handoffPrompt is also one ordinary queued input. copySettings true and
     adapter changes are unsupported for existing B. See skill field table.
     """
+    # Only A (archive) and existing B (brief/settings) are direct targets.
+    # Protected relationship nodes migrate without losing their own flag.
+    for sid in (session_id, data.get('targetSessionId')):
+        if isinstance(sid, str):
+            denied = _source_access_error(sess.get(sid), None)
+            if denied:
+                return denied
     if "targetSessionId" not in data:
         return await _api_session_handoff_new(session_id, data)
     target_id = data["targetSessionId"]
@@ -12713,7 +12720,8 @@ def _request_source_metadata(data: dict, default: str = "agent"):
 def _source_access_error(target, source_session_id):
     if agent_control_blocked(target, agent_origin=bool(source_session_id)):
         return {"ok": False, "error": {"code": "readonly_session",
-                "message": worker.READONLY_SESSION_ERROR}}
+                "message": f"{worker.READONLY_SESSION_ERROR} (Session {target.name}: {target.id})",
+                "sessionId": target.id, "sessionName": target.name}}
     return None
 
 
@@ -13719,27 +13727,27 @@ async def api_unclaim(data: dict):
 async def api_readonly(data: dict):
     """Set or clear Block agent control (legacy readonlySession field).
 
-    The existing managed relationship remains required. Authenticated users
-    may toggle online; a blocked Agent cannot clear this flag to regain control.
+    Authenticated users may toggle any Session, including unmanaged roots.
+    Agents retain their existing manager-only access and cannot clear protection.
     """
     manager_id = (data.get("managerId") or "").strip()
     session_id = (data.get("sessionId") or "").strip()
     enabled = data.get("readonlySession")
-    if not manager_id or not session_id or not isinstance(enabled, bool):
+    if not session_id or not isinstance(enabled, bool):
         return {"ok": False, "error": {"code": "missing_params",
-                "message": "managerId, sessionId and readonlySession(boolean) are required"}}
-    if manager_id == session_id:
+                "message": "sessionId and readonlySession(boolean) are required"}}
+    if is_agent() and manager_id == session_id:
         return {"ok": False, "error": {"code": "permission_denied",
                 "message": "A session cannot set readonly on itself"}}
     manager = sess.get(manager_id)
     target = sess.get(session_id)
-    if not manager:
+    if is_agent() and not manager:
         return {"ok": False, "error": {"code": "manager_not_found",
                 "message": f"Manager session {manager_id} not found"}}
     if not target:
         return {"ok": False, "error": {"code": "session_not_found",
                 "message": f"Session {session_id} not found"}}
-    if target.managed_by != manager_id or session_id not in manager.managed:
+    if is_agent() and (target.managed_by != manager_id or session_id not in manager.managed):
         return {"ok": False, "error": {"code": "permission_denied",
                 "message": f"Session {manager_id} does not manage {session_id}"}}
     expected_readonly = data.get("expectedReadonlySession")

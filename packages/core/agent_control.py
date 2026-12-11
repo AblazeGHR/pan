@@ -30,3 +30,8 @@ def worker_task(coroutine):
     """A spawned Worker's own loops are not the spawning tool invocation."""
     with actor(None):
         return asyncio.create_task(coroutine)
+
+
+def is_agent():
+    """Use transport-bound authority, never a caller-supplied manager ID."""
+    return _actor.get() == 'agent'

@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useSessionStore } from '@/stores/sessionStore';
+import { setSessionReadonly } from '@/services/api';
+vi.mock('@/services/api', async (original) => ({ ...await original<typeof import('@/services/api')>(), setSessionReadonly: vi.fn(async () => ({ ok: true })) }));
 import { SessionItem } from './SessionItem';
 import { useUIStore } from '@/stores/uiStore';
 import { useAdapterStore } from '@/stores/adapterStore';
@@ -538,4 +541,14 @@ describe('SessionItem workdir display', () => {
     // Sanity: the workdir is gone while every other field above still renders.
     expect(screen.queryByText(/workdir-20261025/)).toBeNull();
   });
+});
+
+it('lets a user protect an unmanaged Session from its card', async () => {
+  const item = session('', 'idle', { readonlySession: false, managedBy: null });
+  useSessionStore.setState({ sessions: [item], loadSessions: vi.fn(async () => {}) });
+  render(<SessionItem session={item} isActive={false} />);
+  const toggle = screen.getByRole('button', { name: /^Block agent control:/ });
+  expect(toggle.getAttribute('aria-disabled')).toBe('false');
+  fireEvent.click(toggle);
+  await waitFor(() => expect(setSessionReadonly).toHaveBeenCalledWith(null, item.id, true, false));
 });

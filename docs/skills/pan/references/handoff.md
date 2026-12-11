@@ -51,3 +51,11 @@ HTTP 使用 camelCase，MCP 使用 snake_case。省略与 false 的含义取决�
 关系环路、损坏 backlinks、祖先/父子、不同 manager、不同 Workspace、第三方 QQ/WeChat 绑定冲突与不支持参数全部在修改前拒绝。已有 B 原管理树、订阅、bindings 不丢失。HTTP 获取 A/B spawn、插件与队列锁后提交，核心使用 store 锁；持久化失败恢复内存与已写 Session，若回滚落盘本身失败会明确返回失败详情，需要人工对账，不能自动重试。此实现不提供跨文件崩溃事务保证，也不把提交后的 Jobs retarget 当作同一事务。
 
 MCP 对 A/B 都做受管理访问检查，已有模式不在预检时 claim，因此拒绝不会留下预先认领关系。HTTP 沿用 Pan 内部 API 的 MCP 权限分工，不因 body 自报身份授予权限。
+
+## Block Agent Control 与交接关系迁移
+
+新建 B 与已有 B 模式均检查直接操作的来源 A；已有模式同时检查 B。
+Agent 对受保护 A/B 的归档、简报或配置等直接效应在写入前拒绝。
+随交接继承的 manager、managed、相关关系引用和有效 Workspace 继承
+不因关系节点自身的保护开关而阻止；其保护值保留 true，后续直接 Agent 操作仍拒绝。
+Dashboard 用户可以为任意 Session 开关保护，不要求已有 manager。

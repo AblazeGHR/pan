@@ -263,9 +263,9 @@ export function BulkSessionSettingsModal({
           }
         }
 
-        // 2) Manager-scoped flags reuse the single-Session endpoints (and
-        //    their expected-current checks) against the member's new manager.
-        if (!isChosenManager && nextManager && (previous.readonlySession === true) !== draft.readonly) {
+        // 2) Protection is Session-scoped; report subscriptions remain
+        //    manager-scoped. Reuse the endpoints and expected-current checks.
+        if ((previous.readonlySession === true) !== draft.readonly) {
           await setSessionReadonly(nextManager, target.id, draft.readonly, previous.readonlySession);
           registerUndo(async () => {
             await setSessionReadonly(
@@ -486,10 +486,10 @@ export function BulkSessionSettingsModal({
               type="checkbox"
               aria-label="Block agent control"
               checked={draft.readonly}
-              disabled={busy || loading || !draft.managerId}
+              disabled={busy || loading}
               onChange={(event) => setDraft((current) => ({ ...current, readonly: event.target.checked }))}
             />
-            Block agent control (requires a manager)
+            Block agent control
           </label>
           <label className="flex items-center gap-2 text-xs text-text-primary">
             <input

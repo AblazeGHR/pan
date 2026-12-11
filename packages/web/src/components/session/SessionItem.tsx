@@ -53,14 +53,13 @@ function quickActionState(session: Session, key: QuickActionKey): boolean {
 }
 
 function quickActionDisabled(session: Session, key: QuickActionKey): boolean {
-  if (key === 'readonly') return !session.managedBy || typeof session.readonlySession !== 'boolean';
+  if (key === 'readonly') return typeof session.readonlySession !== 'boolean';
   if (key === 'stopReport') return !session.managedBy || typeof session.reportsToManager !== 'boolean';
   if (key === 'notification') return typeof session.msgBridgeEnabled !== 'boolean';
   return false;
 }
 
 function quickActionDescription(session: Session, key: QuickActionKey, isOn: boolean): string {
-  if (key === 'readonly' && !session.managedBy) return 'Block agent control unavailable: this Session has no direct manager';
   if (key === 'stopReport' && !session.managedBy) return 'Stop report unavailable: this Session has no direct manager';
   if (key === 'stopReport' && typeof session.reportsToManager !== 'boolean') return 'Stop report unavailable: manager subscription is loading or unavailable';
   if (key === 'notification' && typeof session.msgBridgeEnabled !== 'boolean') return 'Notification state is loading or unavailable';
@@ -232,7 +231,7 @@ export const SessionItem = memo(function SessionItem({
     try {
       if (key === 'pin') {
         await store.setSessionPinned(current.id, !current.pinned);
-      } else if (key === 'readonly' && managerAtStart) {
+      } else if (key === 'readonly') {
         await setSessionReadonly(managerAtStart, current.id, !current.readonlySession, current.readonlySession);
       } else if (key === 'stopReport' && managerAtStart) {
         await setReportsToManager(current.id, managerAtStart, !current.reportsToManager);
