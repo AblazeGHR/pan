@@ -916,3 +916,18 @@ it('keeps accepted asynchronous cancellation disabled until the live terminal ev
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Cancelling…' })).toBeNull());
   cleanup();
 });
+
+it('shows a verified watcher state without opening compatibility editing', async () => {
+  vi.clearAllMocks(); localStorage.clear(); useJobStore.setState({ jobs: [], loading: false, error: null });
+  const watcher = job({ jobId: 'watcher-only-cancel', kind: 'background-process', name: 'Known watcher',
+    status: 'running', ccSwitchWatcher: { cancel: true }, unified: { action: { api: 'system_action', actionId: 'system_background_process', arguments: {} }, config: { name: 'Known watcher', actionId: 'system_background_process', arguments: {}, schedule: [], enabled: false }, compatibility: { legacyKind: 'background-process', migration: 'projection-only' } } });
+  api.fetchJobs.mockResolvedValue([watcher]); api.fetchJobKinds.mockResolvedValue([]);
+  api.cancelJob.mockResolvedValue(undefined); api.fetchJob.mockResolvedValue({ ...watcher, status: 'cancelled', ccSwitchWatcher: { cancel: false } });
+  renderView(); await screen.findByText('Known watcher');
+  expect(screen.queryByText('Retired')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel job' }));
+  await waitFor(() => expect(api.cancelJob).toHaveBeenCalledWith('watcher-only-cancel'));
+  expect(api.deleteJob).not.toHaveBeenCalled();
+  expect(api.patchJob).not.toHaveBeenCalled();
+  expect(api.updateActionJob).not.toHaveBeenCalled();
+});

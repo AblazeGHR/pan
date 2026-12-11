@@ -360,7 +360,7 @@ export function JobDetailDrawer({
               {job.status === 'failed' && onRetry && <button className="rounded border border-warning/50 px-2 py-1 text-xs text-warning" onClick={onRetry}>Confirm failed Run retry</button>}
               {['unknown','uncertain'].includes(job.status) && onConfirmRecovery && <button className="rounded border border-warning/50 px-2 py-1 text-xs text-warning" onClick={onConfirmRecovery}>Confirm uncertain Run recovery</button>}
               {isActionJob && ['draft', 'disabled', 'enabled', 'paused'].includes(canonicalDetail?.job.state ?? '') && canonicalDetail && onCanonicalChanged && <CanonicalJobEnable item={canonicalDetail.job} onChanged={onCanonicalChanged} />}
-              {!legacyReadOnly && onCancel && (job.kind !== 'scheduled-task' || job.unified && !job.unified.compatibility) && ['pending', 'scheduled', 'starting', 'running', 'restarting'].includes(job.status) && <button type="button" onClick={onCancel} disabled={cancelling} className="rounded border border-warning/50 px-2 py-1 text-xs text-warning disabled:opacity-50">{cancelling ? 'Cancelling…' : 'Cancel job'}</button>}
+              {(!legacyReadOnly || job.kind === 'background-process' && job.ccSwitchWatcher?.cancel === true) && onCancel && (job.kind !== 'scheduled-task' || job.unified && !job.unified.compatibility) && ['pending', 'scheduled', 'starting', 'running', 'restarting'].includes(job.status) && <button type="button" onClick={onCancel} disabled={cancelling} className="rounded border border-warning/50 px-2 py-1 text-xs text-warning disabled:opacity-50">{cancelling ? 'Cancelling…' : 'Cancel job'}</button>}
               {(isScheduledTask || isActionJob) && !legacyReadOnly && (
                 <Button
                   type="button"

@@ -11831,14 +11831,23 @@ async def api_background_job_get(job_id: str, request: Request = None):
 
 @app.post("/api/background-jobs/{job_id}/cancel")
 async def api_background_job_cancel(job_id: str, request: Request = None):
-    # Historical background cancellation used the pre-canonical executor. It
-    # is now a tombstone: authenticate before refusing, and perform no lookup,
-    # store, lease, process or cleanup I/O. Canonical Run cancellation remains
-    # available through /api/job-runs/{run_id}/operations and /api/jobs.
+    # The approved local watcher lifecycle may use its original cancellation.
+    # All other old records retain the authenticated retirement response.
     from packages.automation.authorization import principal
     if request is None:
         raise HTTPException(status_code=401, detail="User Bearer or trusted MCP transport required")
-    await principal(request)
+    who = await principal(request)
+    service = getattr(app.state, 'job_final_service', None)
+    if who == 'user' and service is not None:
+        from packages.jobs.cc_legacy import cancel_watcher
+        root = Path(os.environ.get('PAN_BACKGROUND_JOBS_DIR') or background_jobs.DEFAULT_ROOT)
+        try:
+            return await asyncio.to_thread(cancel_watcher, getattr(service, 'owner', None), root, job_id)
+        except PermissionError:
+            pass  # Ordinary/unverifiable legacy records retain the tombstone.
+        except ValueError as exc:
+            code = 'cancel_unsafe' if 'safely cancel' in str(exc) else 'job_not_found'
+            return {'ok': False, 'error': {'code': code, 'message': str(exc)}}
     raise HTTPException(status_code=410, detail=RETIRED_LEGACY_WRITE)
 
 

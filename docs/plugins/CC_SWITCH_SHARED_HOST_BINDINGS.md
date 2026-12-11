@@ -72,9 +72,32 @@ The current stage leaves these dependencies open, with evidence sent to MA:
 - Old automatic retention: the shared daily marker and source deletion rules
   conflict with the current shared pin/Attempt protections. No generic old GC
   loop has been restored.
-- The unified Jobs projection and per-watcher legacy cancellation controls
-  still need a scoped successor review. Ordinary legacy write controls remain
-  retired while that review is open.
+
+## Unified watcher lifecycle
+
+The original task continuation explicitly authorizes accurate unified Jobs
+visibility and original cancellation for verified local watchers. Read paths
+verify the existing immutable grant and active profile owner without creating
+or adopting a grant. Only those records receive `ccSwitchWatcher.cancel` in the
+list/detail view. The original registry root is used even when scheduler history
+has a separate root. The record keeps its compatibility editing restrictions;
+the UI exposes cancellation only, using the original background cancel address.
+Other legacy history retains its Retired/Invalid presentation and restrictions.
+
+Cancellation requires UserAuth and repeats the server-side record/owner check;
+a client marker cannot authorize it. The existing process birth checks and
+original cancellation state/notice semantics remain authoritative. Duplicate
+requests return the original terminal result. A killed Runner's durable slot
+is released only after its recorded process identities are no longer active or
+unknown. No retry, delete, arbitrary argv, external-service cancel or canonical
+Run semantics are enabled by this exception. Original watcher history reads
+use its actual registry records; they do not manufacture canonical Runs.
+
+Shared code is platform neutral. Original script-profile credentials remain
+Windows-only DPAPI/Named Pipe; POSIX HTTP mode is unchanged. Native Windows
+HTTP/Chromium cancellation and the production build are validated separately
+from portable ownership and UI tests. Three-platform integration CI remains
+MA's acceptance step.
 
 These limits prevent an overall CC zero-difference acceptance claim. The
 dedicated production blobs and copied shared source blocks have their own

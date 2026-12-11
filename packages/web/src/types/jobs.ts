@@ -124,6 +124,8 @@ export type ScheduledTaskAction =
 export type JobTimestamp = number | string;
 
 export interface Job {
+  /** Verified local watcher lifecycle; compatibility editing stays disabled. */
+  ccSwitchWatcher?: { cancel: boolean };
   retirementStatus?: 'Invalid' | 'Retired';
   retirementReason?: string;
   configRevision?: number;

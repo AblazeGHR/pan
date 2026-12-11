@@ -9,6 +9,7 @@ Authentication is mandatory for HTTP/WS on each platform; platform status never 
 | Original machine IPC | Existing Named Pipe | Existing Unix socket | Existing Unix socket |
 | HTTP/WS default deny, CSRF and revocation | Shared ASGI; real HTTP/WS tested | Shared ASGI; target execution pending | Shared ASGI; target execution pending |
 | Production browser / stdio / Job original notice | Owned instance tested | Target execution pending | Target execution pending |
+| Verified local CC watcher list/cancel | Existing owner/command/process checks; DPAPI/Named Pipe real lifecycle test | Shared list/cancel guards; original script-profile DPAPI mode unsupported; HTTP-mode target test pending | Shared list/cancel guards; original script-profile DPAPI mode unsupported; HTTP-mode target test pending |
 
 `tests/test_global_auth_platform.py` runs the same independent-process and profile-boundary contracts on each OS. `tests/test_global_auth.py` is portable and inventories actual app HTTP routes. The dedicated CI workflow imports the server, collects tests and runs these contracts on all three systems. Local Windows results are not evidence of remote CI or POSIX execution. Existing IPC platform implementation remains authoritative; no new scheduler, owner or receipt protocol is introduced.
 

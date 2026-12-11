@@ -114,7 +114,10 @@ def require_watcher_start(target, argv, cwd, registry_root):
 
 def _watcher_digest(job):
     watcher_arguments(job.get('argv'), job.get('cwd'))
-    if job.get('kind') != 'background-process' or job.get('shellCommand') is not None:
+    if (job.get('kind') != 'background-process' or job.get('shellCommand') is not None
+            or job.get('executionOwner') is not None or job.get('scheduledParentJobId') is not None
+            or job.get('action') is not None or job.get('retryIf') or job.get('maxRetries', 0) != 0
+            or job.get('nextRetryAt') is not None or job.get('attempt', 1) != 1):
         refused('Watcher grant cannot execute another Job kind')
     fields = ('jobId', 'kind', 'argv', 'cwd', 'hideWindow', 'targetSessionId',
               'creatorSessionId', 'sourceStruct', 'targetStruct', 'logPath')
@@ -183,7 +186,9 @@ def watcher_writer(name, values, root):
         return watcher_pass(scope['owner'], root)
     from packages.core import background_jobs as jobs
     job = values.get('job') or jobs.get(values.get('job_id'), root)
-    if name not in {'_create', '_update', '_write_job', '_spawn_background_runner',
+    if name == 'cancel' and scope['runner']:
+        refused('Watcher Runner cannot cancel other Jobs')
+    if name not in {'_create', '_update', '_write_job', '_spawn_background_runner', 'cancel',
                     'claim_hidden_runner', 'runner_spawn', 'runner_update'} or not isinstance(job, dict):
         refused('Watcher scope cannot use a generic legacy operation')
     if name == '_update' and (values.get('replace') is not None or set(values.get('changes', {})) & {
@@ -243,6 +248,76 @@ def admitted_watcher(job_id, root):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cc_watcher_grants'").fetchone():
             return False
         return db.execute('SELECT 1 FROM cc_watcher_grants WHERE job_id=?', (job_id,)).fetchone() is not None
+
+
+def verified_watchers(owner, root, job_id=None):
+    """Read only grants belonging to this active host, then verify raw records.
+
+    A frontend flag or a matching filename never grants cancellation. Terminal
+    history may outlive its original epoch; it cannot admit another execution.
+    """
+    import sqlite3
+    root = Path(root).resolve()
+    if owner is None or getattr(owner, 'token', None) is None or getattr(getattr(owner, 'lock', None), 'file', None) is None:
+        return []
+    if root.parent != owner.root:
+        return []
+    path = owner.path
+    if not path.is_file():
+        return []
+    from packages.core import background_jobs as jobs
+    try:
+        with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cc_watcher_grants'").fetchone():
+                return []
+            current = db.execute('SELECT epoch,nonce,state FROM owner WHERE singleton=1').fetchone()
+            if current is None or tuple(current[:2]) != tuple(owner.token) or current[2] != 'active':
+                return []
+            rows = db.execute('SELECT job_id,digest,epoch,nonce FROM cc_watcher_grants' +
+                (' WHERE job_id=?' if job_id is not None else ''),
+                (job_id,) if job_id is not None else ()).fetchall()
+            result = []
+            for identity, digest, epoch, nonce in rows:
+                if not identity.startswith('job_') or Path(identity).name != identity:
+                    continue
+                job = jobs._load_path(root / 'jobs' / (identity + '.json'))
+                try:
+                    if not isinstance(job, dict) or job.get('jobId') != identity or _watcher_digest(job) != digest:
+                        continue
+                except (OSError, ValueError, TypeError):
+                    continue
+                if (epoch, nonce) != tuple(owner.token):
+                    if job.get('status') not in {'completed', 'failed', 'cancelled'}:
+                        continue
+                    if db.execute('SELECT 1 FROM legacy_leases WHERE id=?', ('cc-watcher:' + identity,)).fetchone():
+                        continue
+                result.append(job)
+            return result
+    except (OSError, sqlite3.Error):
+        return []  # Unverifiable ownership retains the ordinary retirement.
+
+
+def release_cancelled_watcher(owner, root, job):
+    """Retire a killed Runner's reservation only after its identities are gone."""
+    from packages.core import background_jobs as jobs
+    if job.get('status') != 'cancelled' or jobs._runner_active_or_unknown(job):
+        return
+    scope = _watcher_scope.get()
+    if scope is None or scope['runner'] or scope['owner'] is not owner or Path(root).resolve() != scope['root']:
+        refused('Watcher cancellation has no owning host scope')
+    with owner.writer(canonical=True), owner.transaction() as db:
+        _check_watcher(scope, db, job)
+        db.execute('DELETE FROM legacy_leases WHERE id=?', ('cc-watcher:' + job['jobId'],))
+
+
+def cancel_watcher(owner, root, job_id):
+    from packages.core import background_jobs as jobs
+    if not verified_watchers(owner, root, job_id):
+        raise PermissionError('Job is not a verified local watcher')
+    with watcher_pass(owner, root):
+        result = jobs.cancel(job_id, registry_root=root)
+        release_cancelled_watcher(owner, root, result)
+        return result
 
 
 def _quota_record(job, *, fresh=False):

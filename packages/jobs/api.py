@@ -61,12 +61,13 @@ def _err(code: str, message: str):
     return {"ok": False, "error": {"code": code, "message": message}}
 
 
-def _view(job: dict) -> dict:
+def _view(job: dict, *, registry_root=None) -> dict:
     from packages.jobs.action_runtime import for_root, is_action_job
-    runtime=for_root(_job_root())
+    root = _job_root() if registry_root is None else registry_root
+    runtime=for_root(root)
     if is_action_job(job) and runtime:
         job=runtime.view(job)
-    value, status = pins.snapshot(_job_root())
+    value, status = pins.snapshot(root)
     from packages.jobs.unified import project
     return {**background_jobs.job_public_view(job),'unified':job.get('unified') or project(job),
             **pins.presentation(job["jobId"], value, status)}

@@ -2109,12 +2109,13 @@ def _mark_terminal_broadcast(job_id: str, root: str | Path) -> None:
 
 async def recover_watcher_notifications(owner) -> int:
     """Only admitted external watcher records use the original notice loop."""
-    from packages.jobs.cc_legacy import watcher_pass
+    from packages.jobs.cc_legacy import watcher_pass, release_cancelled_watcher
     delivered = 0
     with watcher_pass(owner, _root()):
         reconcile_running(_root())
         for root in {_root()}:
             for job in list_jobs(root):
+                release_cancelled_watcher(owner, root, job)
                 if job.get("kind") in {SERVICE_LIFECYCLE_KIND, SESSION_MESSAGE_KIND,
                                         SESSION_BROADCAST_KIND, SCHEDULED_TASK_KIND}:
                     continue

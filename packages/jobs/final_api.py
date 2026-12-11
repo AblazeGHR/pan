@@ -12,6 +12,7 @@ import copy
 import inspect
 import re
 import sqlite3
+from pathlib import Path
 from typing import Any, Mapping, Protocol
 from urllib.parse import urlsplit
 
@@ -745,6 +746,16 @@ async def legacy_job_list(request: Request):
                  for row in legacy_page.get("jobs") or []]
     except Exception:
         items = []
+    # The one approved local watcher lifecycle keeps its real state. Other
+    # compatibility records retain every retirement/editing restriction.
+    from packages.jobs.cc_legacy import verified_watchers
+    from packages.core import background_jobs
+    import os
+    root = Path(os.environ.get('PAN_BACKGROUND_JOBS_DIR') or background_jobs.DEFAULT_ROOT)
+    watchers = await io(verified_watchers, getattr(service, 'owner', None), root)
+    watcher_ids = {record['jobId'] for record in watchers}
+    items = [row for row in items if row.get('jobId') not in watcher_ids]
+    items.extend(_watcher_view(record, root) for record in watchers)
     seen = {row.get("jobId") for row in items}
     for item in legacy_job_compat.canonical_jobs(service, who):
         if item["id"] in seen:
@@ -771,12 +782,28 @@ async def legacy_job_list(request: Request):
     return {"ok": True, "jobs": items, "pinMetadataStatus": "available"}
 
 
+def _watcher_view(record, root):
+    from packages.jobs import api as legacy_api
+    view = legacy_api._view(record, registry_root=root)
+    view.pop('retirementStatus', None)
+    view.pop('retirementReason', None)
+    return {**view, 'unified': {**(view.get('unified') or {}), 'compatibility': True},
+            'ccSwitchWatcher': {'cancel': record['status'] in {'starting', 'running'}}}
+
+
 @router.get("/jobs/legacy/{job_id}")
 async def legacy_job_detail(job_id: str, request: Request):
     who = await actor(request, "job", "read")
     from packages.jobs import legacy_job_compat
     from packages.jobs import api as legacy_api
     service = _service(request)
+    from packages.jobs.cc_legacy import verified_watchers
+    from packages.core import background_jobs
+    import os
+    root = Path(os.environ.get('PAN_BACKGROUND_JOBS_DIR') or background_jobs.DEFAULT_ROOT)
+    watchers = await io(verified_watchers, getattr(service, 'owner', None), root, job_id)
+    if watchers:
+        return {'ok': True, 'job': _watcher_view(watchers[0], root)}
     legacy_row = legacy_api._find_job(job_id)
     if legacy_row is not None:
         return {"ok": True, "job": legacy_api._view(legacy_row)}
@@ -945,6 +972,16 @@ for _path, _kind in KINDS.items():
 @router.get("/jobs/{job_id}/runs")
 async def runs(job_id: str, request: Request):
     who = await actor(request, "job", "read")
+    from packages.jobs.cc_legacy import verified_watchers
+    from packages.core import background_jobs
+    import os
+    root = Path(os.environ.get('PAN_BACKGROUND_JOBS_DIR') or background_jobs.DEFAULT_ROOT)
+    watchers = await io(verified_watchers, getattr(_service(request), 'owner', None), root, job_id)
+    if watchers:
+        query = page(request)
+        rows = await io(background_jobs.list_run_records,
+            task_id=watchers[0].get('taskId') or job_id, limit=query['limit'], registry_root=root)
+        return {'items': rows, 'nextCursor': None}
     return page_result("run", await invoke(request, "runs", job_id, actor=who, **page(request)), runtime=True)
 
 

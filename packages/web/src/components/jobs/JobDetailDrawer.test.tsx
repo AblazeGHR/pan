@@ -159,4 +159,21 @@ describe('JobDetailDrawer width', () => {
     expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
   });
 
+  it('allows only cancellation for a verified local watcher compatibility record', () => {
+    const cancel = vi.fn();
+    const process: Job = { ...job, kind: 'background-process', status: 'running',
+      ccSwitchWatcher: { cancel: true }, unified: { action: { api: 'system_action', actionId: 'system_background_process', arguments: {} }, config: { name: 'Known watcher', actionId: 'system_background_process', arguments: {}, schedule: [], enabled: false }, compatibility: { legacyKind: 'background-process', migration: 'projection-only' } } };
+    const view = render(<JobDetailDrawer inline job={process} kindLabel="Background process" runs={[]} runsLoading={false}
+      onLoadMoreRuns={vi.fn()} onClose={vi.fn()} onRunNow={vi.fn()} onTogglePaused={vi.fn()}
+      onCancel={cancel} onDelete={vi.fn()} onChangeTarget={vi.fn()} onEdit={vi.fn()} onToggleEntryEnabled={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel job' }));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    for (const name of ['Edit', 'Delete', 'Run now', 'Change target']) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+    view.rerender(<JobDetailDrawer inline job={{ ...process, status: 'cancelled', ccSwitchWatcher: { cancel: false } }}
+      kindLabel="Background process" runs={[]} runsLoading={false} onLoadMoreRuns={vi.fn()} onClose={vi.fn()} onCancel={cancel} onRunNow={vi.fn()} onTogglePaused={vi.fn()} onDelete={vi.fn()} onChangeTarget={vi.fn()} onEdit={vi.fn()} onToggleEntryEnabled={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: 'Cancel job' })).toBeNull();
+  });
+
 });

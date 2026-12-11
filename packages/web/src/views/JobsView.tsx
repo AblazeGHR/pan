@@ -34,6 +34,7 @@ import { useJobStore } from '@/stores/jobStore';
 import { wsClient } from '@/services/ws';
 import { scheduleEntries } from '@/types/jobs';
 import {
+  cancelJob as cancelBackgroundWatcher,
   updateActionJob,
   fetchActionRegistry,
   mutateActionJob,
@@ -100,7 +101,9 @@ function applyScheduledProjection(job: Job, task: ScheduledJobProjection): Job {
 
 function isReadOnlyJob(job: Job): boolean { return Boolean(job.retirementStatus || job.unified?.compatibility); }
 function canCancelJob(job: Job): boolean {
-  return !isReadOnlyJob(job) && (isUnifiedJob(job) || job.kind !== 'scheduled-task') && ['pending', 'scheduled', 'starting', 'running', 'restarting'].includes(job.status);
+  return ((job.kind === 'background-process' && job.ccSwitchWatcher?.cancel === true)
+    || !isReadOnlyJob(job) && (isUnifiedJob(job) || job.kind !== 'scheduled-task'))
+    && ['pending', 'scheduled', 'starting', 'running', 'restarting'].includes(job.status);
 }
 function isUnifiedJob(job: Job): boolean { return Boolean(job.unified && !job.unified.compatibility); }
 function timestampMs(value: unknown): number | null {
@@ -439,7 +442,7 @@ function JobRow({
           {job.status}
         </span>
         <span className="shrink-0 rounded border border-border-default bg-bg-tertiary px-1.5 py-px text-[10px] text-text-secondary">
-          {job.retirementStatus ?? (job.unified?.compatibility ? 'Retired' : job.kind === 'background-process' && !job.argv ? 'Action' : kindLabel)}
+          {job.ccSwitchWatcher ? kindLabel : job.retirementStatus ?? (job.unified?.compatibility ? 'Retired' : job.kind === 'background-process' && !job.argv ? 'Action' : kindLabel)}
         </span>
 
         {next && <span>next {formatDateTime(next)}</span>}
@@ -1122,7 +1125,8 @@ export default function JobsView() {
     setCancellingIds(new Set(cancelRequests.current));
     let accepted = false;
     try {
-      if (isUnifiedJob(job)) await mutateActionJob(job, 'cancel');
+      if (job.ccSwitchWatcher) await cancelBackgroundWatcher(job.jobId);
+      else if (isUnifiedJob(job)) await mutateActionJob(job, 'cancel');
       else await cancelJob(job.jobId);
       accepted = true;
       showToast('Cancellation requested');
