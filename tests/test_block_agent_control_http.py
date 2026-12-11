@@ -111,6 +111,33 @@ def test_block_agent_control_owned_http(tmp_path, monkeypatch):
                 'directTargetsRejectedWithoutEffects': True, 'protectionRetained': True}
         ui_root = create('owned-ui-unmanaged-root')
         assert client.get(f'/api/sessions/{ui_root}').json()['readonlySession'] is False
+        # A Workspace is an indirect write to every descendant's effective
+        # membership. Exercise the real IPC actor and HTTP user boundary.
+        graph_root = create('owned-workspace-root')
+        graph_child = create('owned-workspace-protected-child')
+        assert post('/api/claim', {'managerId': graph_root, 'sessionId': graph_child})['ok']
+        wid = post('/api/workspaces', {'name': 'owned-protected-workspace'})['workspace']['id']
+        assert client.put(f'/api/sessions/{graph_root}/workspaces', json={'workspaceIds': [wid]}).json()['ok']
+        assert post('/api/readonly', {'sessionId': graph_child, 'readonlySession': True})['ok']
+        before_workspace = client.get(f'/api/workspaces/{wid}').json()
+        def graph_snapshot():
+            return {sid: {key: client.get(f'/api/sessions/{sid}').json().get(key)
+                          for key in ('managedBy', 'managed', 'workspaceIds', 'readonlySession')}
+                    for sid in (graph_root, graph_child)}
+        before_graph = graph_snapshot()
+        for route, body, method in [
+            (f'/api/workspaces/{wid}', {}, 'DELETE'),
+            (f'/api/sessions/{graph_root}/workspaces', {'workspaceIds': []}, 'PUT'),
+            ('/api/claim', {'managerId': other, 'sessionId': graph_root}, 'POST'),
+        ]:
+            rejected = ipc(other, route, body, method)
+            assert rejected.get('error', {}).get('code') == 'readonly_session', rejected
+            assert client.get(f'/api/workspaces/{wid}').json() == before_workspace
+            assert graph_snapshot() == before_graph
+        assert client.delete(f'/api/workspaces/{wid}').json()['ok']
+        assert client.get(f'/api/sessions/{graph_child}').json()['readonlySession'] is True
+        evidence['indirectWorkspaceActorBoundary'] = {
+            'agentDeniedBeforeEffects': True, 'userDeleteAllowed': True, 'protectionRetained': True}
         probes = []
         for sid in [manager, other, target]:
             for source in ['user', 'agent', 'automation', 'qq']:

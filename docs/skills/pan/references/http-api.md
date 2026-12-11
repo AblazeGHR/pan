@@ -680,8 +680,17 @@ source labels or body IDs cannot establish human authority.
 Handoff checks only direct targets A (archive) and existing B (brief/settings).
 Protected children, managers and relationship references can migrate with their
 protection values unchanged. A protected A/B rejects before any handoff writes.
-The error identifies the blocking Session. The broader Workspace/relationship
-mutation gates are tracked separately in the Practical integration coverage table.
+The error identifies the blocking Session. Workspace deletion/replacement/root
+membership changes, claim/unclaim, report-subscribe and Session deletion check
+the complete affected descendant set before their first write. A task-bound,
+reentrant relationship admission lock serializes these operations with the user
+protection switch; child tasks cannot inherit ownership. It holds through saves
+and does not replace the stores' persistence or queue locks. Handoff uses the
+same admission lock but retains the direct-A/B exception above.
+
+The current main store supplies the full Session set, including cold descendants.
+Pinning these checks to a transfer publication generation remains an integration
+dependency of Workspace transfer, recorded in the coverage table.
 
 Generic canonical Jobs/Actions keep their existing Grant, lifecycle, Attempt,
 receipt and retention contracts. A routing or notification Session does not make
