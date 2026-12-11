@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { RefreshCw, Check, Play, Plug, Search, UserRound, Layers3, ExternalLink } from 'lucide-react';
+import { RefreshCw, Check, Play, Plug, Search, UserRound, Layers3, ExternalLink, GripVertical, Clock } from 'lucide-react';
 import { usePluginPanelStore } from '@/stores/pluginPanelStore';
 import { invokePluginPanel } from '@/services/api';
 import type { AccountQuota, AccountSnapshot, PluginPanel } from '@/types/pluginPanels';
@@ -12,6 +12,10 @@ import {
 } from './pluginPanelRuntime';
 
 const button = 'inline-flex items-center justify-center gap-2 rounded-lg border border-border-default px-3 py-2 text-sm disabled:opacity-40 hover:bg-bg-hover';
+/** Compact icon-only row action: a 32px target with a visible keyboard focus
+ *  ring; the accessible name always comes from aria-label, never the glyph. */
+const iconButton = 'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-transparent text-text-secondary hover:bg-bg-hover hover:text-text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40';
+const smallButton = 'inline-flex items-center justify-center rounded-lg border border-border-default px-2 py-1 text-xs hover:bg-bg-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40';
 
 /** Local clock driving the relative quota times. Ticking only recomputes the
  *  displayed durations from Date.now(); it never triggers quota reads or any
@@ -65,6 +69,7 @@ function WebAppPanel({ panel }: { panel: PluginPanel }) {
 
 type SnapshotMap = Record<string, AccountSnapshot | null>;
 type PanelFailure = { message: string; code?: string };
+const EMPTY_PROVIDERS: AccountSnapshot['providers'] = [];
 
 const CLI_REPO_URL = 'https://github.com/AblazeGHR/cc-switch-pan';
 /** Only these host-provided codes mean the CLI itself is missing, unusable,
@@ -106,6 +111,16 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
   const [gateErrors, setGateErrors] = useState<Record<string, PanelFailure | null>>({});
   const [gateSaving, setGateSaving] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState('');
+  /** Pending full order while the user drags or moves rows with the keyboard.
+   *  Nothing is written until the explicit save, so cancelling leaves the
+   *  persisted priority untouched. */
+  const [orderDraft, setOrderDraft] = useState<string[] | null>(null);
+  const [orderSaving, setOrderSaving] = useState(false);
+  const [orderError, setOrderError] = useState<PanelFailure | null>(null);
+  const [orderNotice, setOrderNotice] = useState<string | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [grabbedId, setGrabbedId] = useState<string | null>(null);
+  const [announcement, setAnnouncement] = useState('');
 
   const admitted = useRef(false);
   const mounted = useRef(true);
@@ -118,6 +133,15 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
   /** Providers already auto-queried during this app visit, so a failed read is
    *  reported once and retried explicitly instead of looping. */
   const autoAttempted = useRef<Set<string>>(new Set());
+  /** Current draft mirrored for pointer handlers, which can fire before React
+   *  re-renders between two moves. */
+  const orderDraftRef = useRef<string[] | null>(null);
+  const orderSavingRef = useRef(false);
+  const providerSetRef = useRef('');
+  const rowRefs = useRef(new Map<string, HTMLLIElement>());
+  const layoutVersionRef = useRef(0);
+  const dragRef = useRef<{ id: string; pointerId: number; startY: number; active: boolean;
+    centers: Map<string, number>; before: string[] | null; layoutVersion: number } | null>(null);
 
   const snapshot = snapshots[app] ?? null;
   const now = useNow();
@@ -259,10 +283,257 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
     }
   }, [scope, panel.pluginId, panel.id, mergeInto, autoRefresh, clearCliGuidance]);
 
+  const sourceProviders = snapshot?.providers ?? EMPTY_PROVIDERS;
+  const displayProviders = useMemo(() => {
+    if (!orderDraft) return sourceProviders;
+    const byId = new Map(sourceProviders.map((provider) => [provider.id, provider]));
+    const ordered = orderDraft.map((id) => byId.get(id)).filter((provider) => provider !== undefined);
+    // Never hide a row just because a stale draft did not know it yet.
+    return ordered.length === sourceProviders.length ? ordered : sourceProviders;
+  }, [orderDraft, sourceProviders]);
+  const sourceOrder = sourceProviders.map((provider) => provider.id);
+  const orderDirty = orderDraft !== null
+    && orderDraft.join('\u0000') !== sourceOrder.join('\u0000');
+  // Rotation priority is a Codex concept; other apps keep their plain list and
+  // the gate/switch actions they already had.
+  const canReorder = app === 'codex' && panel.actions.order !== undefined;
+  // A save disables new moves through the ref guard instead of the disabled
+  // attribute, so the keyboard handle keeps focus while the request is in flight.
+  const reorderDisabled = !canReorder || query.trim() !== '';
+
+  /** A provider added or removed elsewhere invalidates a drafted full order:
+   *  drop it explicitly instead of saving a sequence with a missing row. */
+  const providerSetKey = [...sourceOrder].sort().join('\u0000');
+  useEffect(() => { layoutVersionRef.current += 1; }, [sourceProviders]);
+  useEffect(() => {
+    if (providerSetRef.current === providerSetKey) return;
+    const initial = providerSetRef.current === '';
+    providerSetRef.current = providerSetKey;
+    if (!initial && orderDraftRef.current) {
+      orderDraftRef.current = null;
+      setOrderDraft(null);
+      setOrderError(null);
+      setGrabbedId(null);
+      setOrderNotice('账号列表已变化，未保存的顺序已丢弃；请核对后重新调整。');
+    }
+  }, [providerSetKey]);
+
+  const currentOrder = () => orderDraftRef.current ?? sourceProviders.map((provider) => provider.id);
+
+  const moveInDraft = (id: string, target: number) => {
+    const ids = currentOrder();
+    const from = ids.indexOf(id);
+    if (from < 0) return;
+    const to = Math.max(0, Math.min(ids.length - 1, target));
+    if (to === from) return;
+    const next = [...ids];
+    next.splice(from, 1);
+    next.splice(to, 0, id);
+    orderDraftRef.current = next;
+    setOrderDraft(next);
+    setOrderError(null);
+    setOrderNotice(null);
+    const name = sourceProviders.find((provider) => provider.id === id)?.name ?? id;
+    setAnnouncement(`${name} 已移动到第 ${to + 1} 位，共 ${ids.length} 位。`);
+  };
+
+  const cancelOrder = () => {
+    orderDraftRef.current = null;
+    setOrderDraft(null);
+    setGrabbedId(null);
+    setDraggingId(null);
+    setOrderError(null);
+    setOrderNotice('已取消，顺序未保存。');
+    setAnnouncement('已取消顺序调整，顺序未保存。');
+  };
+
+  const saveOrder = async () => {
+    const ids = orderDraftRef.current;
+    if (!ids || orderSaving || orderSavingRef.current) return;
+    const targetApp = app;
+    if (ids.join('\u0000') === sourceProviders.map((provider) => provider.id).join('\u0000')) {
+      cancelOrder();
+      return;
+    }
+    const current = readCachedSnapshot(scope, targetApp) ?? snapshotsRef.current[targetApp] ?? null;
+    if (!current || typeof current.revision !== 'number') {
+      setOrderError({ message: '当前列表缺少设置版本，请刷新列表后重试' });
+      return;
+    }
+    setOrderSaving(true);
+    orderSavingRef.current = true;
+    setOrderError(null);
+    setOrderNotice(null);
+    setGrabbedId(null);
+    const startVersion = currentSnapshotVersion(scope, targetApp);
+    try {
+      // One request carries the whole order and the observed revision, so an
+      // interruption cannot persist half a sequence.
+      const value = await invokePluginPanel<AccountSnapshot>(panel.pluginId, panel.id, 'order',
+        { app: targetApp, ids, expectedRevision: current.revision }, crypto.randomUUID());
+      if (!mounted.current) return;
+      if (currentSnapshotVersion(scope, targetApp) !== startVersion) return;
+      bumpSnapshotVersion(scope, targetApp);
+      mergeInto(value);
+      orderDraftRef.current = null;
+      setOrderDraft(null);
+      setOrderNotice('顺序已保存。');
+      setAnnouncement('顺序已保存。');
+    } catch (reason) {
+      if (!mounted.current) return;
+      const failure = failureOf(reason, '保存顺序失败');
+      if (failure.code === 'settings_conflict') {
+        // Another window changed the settings: this draft cannot be applied
+        // without overwriting that decision, so drop it and re-read.
+        orderDraftRef.current = null;
+        setOrderDraft(null);
+        setOrderError(failure);
+        setOrderNotice('设置已被其他窗口修改，已重新读取列表；未保存的顺序已丢弃。');
+        void loadSnapshot(targetApp, false);
+      } else {
+        setOrderError(failure);
+      }
+    } finally {
+      orderSavingRef.current = false;
+      if (mounted.current) setOrderSaving(false);
+    }
+  };
+
+  const measureRows = () => {
+    const centers = new Map<string, number>();
+    for (const [id, element] of rowRefs.current) {
+      const rect = element.getBoundingClientRect();
+      centers.set(id, rect.top + rect.height / 2);
+    }
+    return centers;
+  };
+
+  const beginDrag = (event: React.PointerEvent<HTMLButtonElement>, id: string) => {
+    if (reorderDisabled || orderSavingRef.current) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    // Measure once: reordering during pointermove must not chase its own
+    // moving rows. A quota result can still reflow the rows mid-drag, so the
+    // measurement is refreshed when provider data changes (see dragMove).
+    dragRef.current = { id, pointerId: event.pointerId, startY: event.clientY, active: false,
+      centers: measureRows(), before: orderDraftRef.current, layoutVersion: layoutVersionRef.current };
+    setGrabbedId(null);
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  };
+
+  const dragMove = (event: React.PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.active) {
+      if (Math.abs(event.clientY - drag.startY) < 4) return;
+      drag.active = true;
+      setDraggingId(drag.id);
+      setOrderNotice(null);
+    }
+    event.preventDefault();
+    if (drag.layoutVersion !== layoutVersionRef.current) {
+      drag.centers = measureRows();
+      drag.layoutVersion = layoutVersionRef.current;
+    }
+    const ids = currentOrder();
+    if (!orderDraftRef.current) {
+      orderDraftRef.current = ids;
+      setOrderDraft(ids);
+    }
+    const others = ids.filter((other) => other !== drag.id);
+    let target = 0;
+    for (const other of others) {
+      const center = drag.centers.get(other);
+      if (center !== undefined && event.clientY > center) target += 1;
+    }
+    const next = [...others];
+    next.splice(target, 0, drag.id);
+    if (next.join('\u0000') !== ids.join('\u0000')) {
+      orderDraftRef.current = next;
+      setOrderDraft(next);
+      setOrderError(null);
+    }
+  };
+
+  const endDrag = (event: React.PointerEvent<HTMLButtonElement>, cancelled: boolean) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    setDraggingId(null);
+    try { event.currentTarget.releasePointerCapture?.(drag.pointerId); } catch { /* already released */ }
+    if (!drag.active) return;
+    if (cancelled) {
+      orderDraftRef.current = drag.before;
+      setOrderDraft(drag.before);
+      setAnnouncement('已取消本次拖动，顺序未保存。');
+      return;
+    }
+    const ids = orderDraftRef.current;
+    if (!ids || ids.join('\u0000') === sourceProviders.map((provider) => provider.id).join('\u0000')) {
+      orderDraftRef.current = null;
+      setOrderDraft(null);
+      setAnnouncement('顺序未改变。');
+      return;
+    }
+    setAnnouncement('顺序已调整，尚未保存；请选择保存顺序或取消。');
+  };
+
+  const handleOrderKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, id: string) => {
+    if (!canReorder || orderSavingRef.current) return;
+    if (event.key === 'Escape') {
+      if (dragRef.current) {
+        const drag = dragRef.current;
+        dragRef.current = null;
+        setDraggingId(null);
+        try { event.currentTarget.releasePointerCapture?.(drag.pointerId); } catch { /* already released */ }
+        orderDraftRef.current = drag.before;
+        setOrderDraft(drag.before);
+        setAnnouncement('已取消本次拖动，顺序未保存。');
+        event.preventDefault();
+        return;
+      }
+      if (orderDraftRef.current) { cancelOrder(); event.preventDefault(); }
+      return;
+    }
+    if (event.key === ' ' || event.key === 'Enter') {
+      if (grabbedId === id) {
+        event.preventDefault();
+        if (orderDirty) void saveOrder();
+        else { setGrabbedId(null); setAnnouncement('顺序未改变。'); }
+        return;
+      }
+      if (reorderDisabled) return;
+      event.preventDefault();
+      setGrabbedId(id);
+      const ids = currentOrder();
+      const name = sourceProviders.find((provider) => provider.id === id)?.name ?? id;
+      setAnnouncement(`已拿起 ${name}，第 ${ids.indexOf(id) + 1} 位，共 ${ids.length} 位。`
+        + ' 方向键移动，空格或回车保存，Esc 取消。');
+      return;
+    }
+    if (grabbedId !== id) return;
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown' || event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      const ids = currentOrder();
+      const from = ids.indexOf(id);
+      const to = event.key === 'Home' ? 0
+        : event.key === 'End' ? ids.length - 1
+        : from + (event.key === 'ArrowUp' ? -1 : 1);
+      moveInDraft(id, to);
+    }
+  };
+
   // Entry and app switch are the only automatic trigger. The cached snapshot is
   // already on screen; stale quotas start immediately while the list refreshes.
   useEffect(() => {
     autoAttempted.current = new Set();
+    // A different app owns a different order; never carry a draft across.
+    orderDraftRef.current = null;
+    setOrderDraft(null);
+    setOrderError(null);
+    setOrderNotice(null);
+    setGrabbedId(null);
+    setDraggingId(null);
+    setAnnouncement('');
     const cached = readCachedSnapshot(scope, app);
     if (cached) autoRefresh(cached);
     void loadSnapshot(app, true);
@@ -383,44 +654,99 @@ export function AccountSwitcher({ panel }: { panel: PluginPanel }) {
           {app === 'codex' && <span className="inline-flex items-center gap-2"><UserRound size={16} />{snapshot.accounts.length} 个账号</span>}
           <span>当前：{snapshot.providers.find((provider) => provider.isCurrent)?.name || '未启用配置'}</span>
         </div>
-        <div className="space-y-3" aria-label="配置列表">
+        <div className="space-y-2" aria-label="配置列表">
           {snapshot.providers.length === 0 && <p className="p-5 text-text-tertiary">此应用还没有配置，请在 cc-switch 中添加。</p>}
-          {snapshot.providers.filter((provider) => `${provider.name} ${provider.id} ${provider.origin || ''} ${provider.notes || ''} ${provider.category || ''}`.toLowerCase().includes(query.toLowerCase())).map((provider) => <article key={provider.id} className={'rounded-xl border p-4 sm:p-5 bg-bg-secondary ' + (provider.isCurrent ? 'border-accent shadow-sm' : 'border-border-default')}>
-            <div className="flex flex-wrap items-center gap-3">
-              <div aria-hidden="true" className="hidden sm:flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-lg font-semibold text-accent">{provider.name.slice(0, 1).toUpperCase()}</div>
-              <div className="min-w-0 basis-full sm:basis-0 sm:flex-1"><h2 className="font-semibold break-words">{provider.name}</h2>
-                <p className="mt-1 text-xs text-text-tertiary break-all">{provider.origin || provider.id}</p>
-                {provider.notes && <p className="mt-1 text-sm text-text-secondary break-words">{provider.notes}</p>}
-                {provider.category && <span className="mt-2 inline-block rounded bg-bg-primary px-2 py-0.5 text-xs text-text-tertiary">{provider.category}</span>}</div>
-              {provider.isCurrent ? <span className="flex items-center gap-1 text-accent text-sm"><Check size={16} />当前配置</span> :
-                <button className={button + ' text-accent'} disabled={busy || uncertain} onClick={() => void act('switch', provider.id)}><Play size={14} />启用配置</button>}
-              <button className={button} aria-label={`刷新 ${provider.name} 额度`} disabled={busy || refreshing.includes(`${app}:${provider.id}`)} onClick={() => void act('quota', provider.id)}><RefreshCw size={14} />额度</button>
-            </div>
-            {panel.actions.config && <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-border-default pt-3">
-              <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
-                <p className="text-sm">禁止非手动切换</p>
-                <p className="text-xs text-text-tertiary">开启后 Agent 列表、额度与自动切换都不再包含此配置；在上方面板中手动启用仍然允许。</p>
-              </div>
-              <div className="ml-auto flex items-center gap-3">
-                {provider.nonManualDisabled === true && <span className="rounded bg-amber-500/10 px-2 py-0.5 text-xs text-amber-500">已对 Agent 隐藏</span>}
-                <button role="switch" aria-checked={provider.nonManualDisabled === true}
-                  aria-label={`${provider.name}：禁止非手动切换`}
-                  disabled={busy || gateSaving[`${app}:${provider.id}`] === true}
-                  onClick={() => void saveGate(provider.id, provider.nonManualDisabled !== true)}
-                  className={'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-40 '
-                    + (provider.nonManualDisabled === true ? 'bg-accent' : 'border border-border-default bg-bg-primary')}>
-                  <span aria-hidden="true" className={'inline-block h-5 w-5 rounded-full bg-white shadow transition-transform '
-                    + (provider.nonManualDisabled === true ? 'translate-x-5' : 'translate-x-0.5')} />
-                </button>
-              </div>
+          {snapshot.providers.length > 0 && <>
+            {canReorder && <p id="cc-switch-order-hint" className="text-xs text-text-tertiary">
+              顺序即轮换优先级，越靠上越优先；同优先级沿用自动轮换原有的额度裁决。拖动把手或按空格拿起，方向键移动，回车保存，Esc 取消。</p>}
+            {canReorder && query.trim() !== '' && <p role="status" className="text-xs text-amber-500">
+              搜索会隐藏部分账号，无法调整完整顺序；清空搜索后可拖动排序。</p>}
+            {panel.actions.config && <p className="text-xs text-text-tertiary">
+              「禁止非手动切换」只影响 Agent 与自动轮换；在面板中手动启用始终允许。</p>}
+            {orderError && <p role="alert" className="text-xs text-amber-500">保存顺序失败：{orderError.message}
+              {orderError.code === 'settings_conflict' ? '（已重新读取列表，请核对后再试）' : '（可重试）'}</p>}
+            {(orderDirty || orderSaving) && <div role="group" aria-label="顺序调整"
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/40 bg-accent/5 px-2 py-1.5 text-xs">
+              <span className="text-text-secondary">{orderSaving ? '正在保存顺序…' : '顺序未保存'}</span>
+              <button type="button" className={smallButton} disabled={orderSaving} onClick={() => void saveOrder()}>保存顺序</button>
+              <button type="button" className={smallButton} disabled={orderSaving} onClick={cancelOrder}>取消</button>
             </div>}
-            {gateErrors[`${app}:${provider.id}`] && <p role="alert" className="mt-2 text-sm text-amber-500">
-              保存设置失败：{gateErrors[`${app}:${provider.id}`]?.message}
-              {gateErrors[`${app}:${provider.id}`]?.code === 'settings_conflict' ? '（已重新读取列表，请核对后再试）' : '（可重试）'}
-            </p>}
-            <QuotaError failure={quotaErrors[`${app}:${provider.id}`]} />
-            <Quota quota={provider.quota} now={now} />
-          </article>)}
+            <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
+            {orderNotice && <p role="status" className="text-xs text-text-tertiary">{orderNotice}</p>}
+          </>}
+          <ul className="space-y-2">
+            {displayProviders.filter((provider) => `${provider.name} ${provider.id} ${provider.origin || ''} ${provider.notes || ''} ${provider.category || ''}`.toLowerCase().includes(query.toLowerCase())).map((provider) => {
+              const index = displayProviders.findIndex((item) => item.id === provider.id);
+              const gateKey = `${app}:${provider.id}`;
+              const gated = provider.nonManualDisabled === true;
+              const refreshingQuota = refreshing.includes(gateKey);
+              return <li key={provider.id}
+                ref={(element) => { if (element) rowRefs.current.set(provider.id, element); else rowRefs.current.delete(provider.id); }}
+                className={'flex items-center gap-2 rounded-xl border bg-bg-secondary px-2 py-1.5 '
+                  + (provider.isCurrent ? 'border-accent' : 'border-border-default')
+                  + (draggingId === provider.id ? ' opacity-70 ring-2 ring-accent/40' : '')}>
+                {canReorder && <button type="button"
+                  aria-label={`调整 ${provider.name} 顺序：第 ${index + 1} 位，共 ${displayProviders.length} 位`}
+                  title={query.trim() !== '' ? '清空搜索后可调整顺序'
+                    : '拖动或用键盘调整顺序（空格拿起、方向键移动、回车保存、Esc 取消）'}
+                  aria-pressed={grabbedId === provider.id}
+                  aria-describedby="cc-switch-order-hint"
+                  disabled={reorderDisabled}
+                  onPointerDown={(event) => beginDrag(event, provider.id)}
+                  onPointerMove={dragMove}
+                  onPointerUp={(event) => endDrag(event, false)}
+                  onPointerCancel={(event) => endDrag(event, true)}
+                  onKeyDown={(event) => handleOrderKeyDown(event, provider.id)}
+                  className={'inline-flex h-9 w-7 shrink-0 touch-none select-none items-center justify-center rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-30 '
+                    + (grabbedId === provider.id ? 'cursor-grabbing bg-accent/10 text-accent' : 'cursor-grab text-text-tertiary hover:text-text-primary')}>
+                  <GripVertical size={16} aria-hidden="true" />
+                </button>}
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <h2 className="min-w-0 break-words text-sm font-semibold"
+                      title={[provider.name, provider.notes, provider.origin].filter(Boolean).join(' · ')}>{provider.name}</h2>
+                    {provider.isCurrent && <span className="inline-flex items-center gap-1 text-xs text-accent">
+                      <Check size={13} aria-hidden="true" />当前</span>}
+                    {provider.category && <span className="rounded bg-bg-primary px-1.5 text-[11px] text-text-tertiary">{provider.category}</span>}
+                    {gated && <span className="rounded bg-amber-500/10 px-1.5 text-[11px] text-amber-500">Agent 已隐藏</span>}
+                  </div>
+                  <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-text-secondary">
+                    <QuotaSummary quota={provider.quota} now={now} />
+                  </div>
+                  {gateErrors[gateKey] && <p role="alert" className="mt-0.5 text-xs text-amber-500">
+                    保存设置失败：{gateErrors[gateKey]?.message}
+                    {gateErrors[gateKey]?.code === 'settings_conflict' ? '（已重新读取列表，请核对后再试）' : '（可重试）'}
+                  </p>}
+                  <QuotaError failure={quotaErrors[gateKey]} />
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {provider.isCurrent
+                    ? <span role="img" aria-label={`${provider.name}：当前配置`} title="当前配置"
+                      className="inline-flex h-8 w-8 items-center justify-center text-accent"><Check size={16} aria-hidden="true" /></span>
+                    : <button type="button" className={iconButton} aria-label={`启用配置：${provider.name}`}
+                      title={`启用 ${provider.name}`} disabled={busy || uncertain}
+                      onClick={() => void act('switch', provider.id)}><Play size={15} aria-hidden="true" /></button>}
+                  <button type="button" className={iconButton} aria-label={`刷新 ${provider.name} 额度`}
+                    title={`刷新 ${provider.name} 额度`} aria-busy={refreshingQuota}
+                    disabled={busy || refreshingQuota} onClick={() => void act('quota', provider.id)}>
+                    <RefreshCw size={15} aria-hidden="true" className={refreshingQuota ? 'animate-spin' : undefined} />
+                  </button>
+                  {panel.actions.config && <button type="button" role="switch" aria-checked={gated}
+                    aria-label={`${provider.name}：禁止非手动切换`}
+                    title={`${provider.name}：禁止非手动切换（开启后 Agent 与自动轮换不再包含此配置）`}
+                    disabled={busy || gateSaving[gateKey] === true}
+                    onClick={() => void saveGate(provider.id, provider.nonManualDisabled !== true)}
+                    className="inline-flex h-8 w-10 shrink-0 items-center justify-center rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40">
+                    <span aria-hidden="true" className={'relative inline-flex h-5 w-9 items-center rounded-full transition-colors '
+                      + (gated ? 'bg-accent' : 'border border-border-default bg-bg-primary')}>
+                      <span aria-hidden="true" className={'inline-block h-4 w-4 rounded-full bg-white shadow transition-transform '
+                        + (gated ? 'translate-x-4' : 'translate-x-0.5')} />
+                    </span>
+                  </button>}
+                </div>
+              </li>;
+            })}
+          </ul>
         </div>
         {app === 'codex' && <section className="rounded-xl border border-border-default p-4 space-y-3" aria-label="ChatGPT 账号">
           <h2 className="font-semibold">ChatGPT 默认账号</h2>
@@ -458,22 +784,51 @@ function CliGuidance({ failure, retained }: { failure: PanelFailure; retained: b
 
 function QuotaError({ failure }: { failure?: PanelFailure }) {
   return failure
-    ? <p role="status" className="mt-2 text-sm text-amber-500">额度刷新失败：{failure.message}（可重试）</p>
+    ? <p role="status" className="mt-0.5 text-xs text-amber-500">额度刷新失败：{failure.message}（可重试）</p>
     : null;
 }
 
-function Quota({ quota, now }: { quota: AccountQuota | null; now: number }) {
-  if (!quota) return <p className="mt-4 text-sm text-text-tertiary">额度未查询</p>;
-  return <div className="mt-4 space-y-2 text-sm">
-    {quota.tiers.map((tier, index) => <div key={index}>
-      <div className="flex flex-wrap justify-between gap-2"><span>{tier.name} · 已用 <strong className={tier.usedPercent >= 90 ? 'text-red-400' : 'text-accent'}>{tier.usedPercent}%</strong></span>
-        <span className="text-xs text-text-tertiary">{resetLabel(tier.resetsAt, now)}</span></div>
-      <div className="mt-1 h-1.5 rounded-full bg-bg-primary overflow-hidden"><div className="h-full bg-accent" style={{ width: `${tier.usedPercent}%` }} /></div>
-    </div>)}
-    {quota.balances.map((balance, index) => <p key={index}>{balance.planName || '余额'}：剩余 {balance.remaining ?? '未知'} / 总量 {balance.total ?? '未知'} {balance.unit || ''}</p>)}
-    {quota.tiers.length === 0 && quota.balances.length === 0 && <p className="text-text-tertiary">{quota.message || (quota.available ? '未返回额度明细' : '此配置暂无可用额度数据')}</p>}
-    <p className="text-xs text-text-tertiary">{queriedLabel(quota, now)}</p>
-  </div>;
+/** Short tier label: the two quota windows drive rotation, so they read as
+ *  "5 小时" / "每周"; any other tier keeps the provider's own name. */
+function tierLabel(name: string): string {
+  if (/5\s*(小时|h)|five.?hour/i.test(name)) return '5 小时';
+  if (/7\s*天|周|week|seven.?day/i.test(name)) return '每周';
+  return name;
+}
+
+/** Compact reset text; the full absolute time and countdown stay in the title. */
+function resetShort(resetsAt: string | null, now: number): string {
+  const time = resetsAt == null ? NaN : new Date(resetsAt).getTime();
+  if (Number.isNaN(time)) return '重置时间未知';
+  const remaining = formatClockDuration(time - now);
+  return remaining ? `重置 ${remaining}` : '已到期';
+}
+
+/** Compact query age; the absolute query time stays in the title. */
+function queriedShort(quota: AccountQuota, now: number): string {
+  if (quota.queriedAt == null || !Number.isFinite(quota.queriedAt)) return `查询时间未知 · ${quota.status}`;
+  const elapsed = formatClockDuration(now - quota.queriedAt);
+  return `${elapsed ? `查询于 ${elapsed} 前` : '刚刚查询'} · ${quota.status}`;
+}
+
+/** One dense line per account: window values, reset countdown and query age.
+ *  No progress bars and no repeated paragraphs. */
+function QuotaSummary({ quota, now }: { quota: AccountQuota | null; now: number }) {
+  if (!quota) return <span className="text-text-tertiary">额度未查询</span>;
+  if (quota.tiers.length === 0 && quota.balances.length === 0) return <span className="text-text-tertiary">
+    {quota.message || (quota.available ? '未返回额度明细' : '此配置暂无可用额度数据')}</span>;
+  return <>
+    {quota.tiers.map((tier, index) => <span key={index} className="inline-flex items-center gap-1 whitespace-nowrap"
+      title={resetLabel(tier.resetsAt, now)}>
+      <span className="text-text-tertiary">{tierLabel(tier.name)}</span>
+      <strong className={tier.usedPercent >= 90 ? 'text-red-400' : 'text-accent'}>{tier.usedPercent}%</strong>
+      <Clock size={11} className="text-text-tertiary" aria-hidden="true" />
+      <span className="text-text-tertiary">{resetShort(tier.resetsAt, now)}</span>
+    </span>)}
+    {quota.balances.map((balance, index) => <span key={index} className="whitespace-nowrap">
+      {balance.planName || '余额'} 剩余 {balance.remaining ?? '未知'} / {balance.total ?? '未知'} {balance.unit || ''}</span>)}
+    <span className="text-[11px] text-text-tertiary" title={queriedLabel(quota, now)}>{queriedShort(quota, now)}</span>
+  </>;
 }
 
 /** One reset window: the raw absolute time stays viewable in the existing locale

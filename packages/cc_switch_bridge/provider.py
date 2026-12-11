@@ -159,6 +159,11 @@ class ProviderSettings:
             if not isinstance(disabled, bool):
                 raise BridgeError('settings_invalid', '插件设置文件格式无效；请检查 provider-flags.json')
             clean[provider_id] = {'nonManualDisabled': disabled}
+            if 'priority' in entry:
+                priority = entry['priority']
+                if type(priority) is not int or not 0 <= priority <= 10000:
+                    raise BridgeError('settings_invalid', 'Invalid account priority')
+                clean[provider_id]['priority'] = priority
         return {'revision': revision, 'updatedAt': updated, 'providers': clean}
 
     def gates(self, app):
@@ -169,9 +174,14 @@ class ProviderSettings:
     def gated(self, app, provider_id):
         return self.gates(app).get(provider_id, False)
 
+    def priorities(self, app):
+        return {pid: entry.get('priority', 0) for pid, entry in self.app(app)['providers'].items()}
+
     def update(self, app, provider_id, disabled, expected_revision):
         """Replace one gate and return the new per-app revision.
 
+        Rotation order is written only by ``set_order`` so a single revision
+        always carries the complete sequence; this method never touches it.
         Callers hold the bridge lock, so two helpers cannot interleave the
         read-modify-write even though each one is a separate process.
         """
@@ -184,7 +194,40 @@ class ProviderSettings:
         providers = dict(state['apps'].get(app, {}).get('providers') or {})
         if len(providers) >= 512 and provider_id not in providers:
             raise ValueError('配置数量超出设置容量')
-        providers[provider_id] = {'nonManualDisabled': bool(disabled)}
+        entry = dict(providers.get(provider_id) or {})
+        entry['nonManualDisabled'] = bool(disabled)
+        providers[provider_id] = entry
+        state['apps'][app] = {'revision': current['revision'] + 1,
+                              'updatedAt': int(time.time() * 1000), 'providers': providers}
+        self._write(state)
+        return self.app(app)['revision']
+
+    def set_order(self, app, provider_ids, expected_revision):
+        """Replace one app's whole rotation order in a single write.
+
+        Priorities are dense ranks derived from the order, so saving the order
+        is one atomic revision instead of N per-profile writes that could leave
+        half a sequence behind. Providers missing from ``provider_ids`` keep
+        their existing entry; the caller appends ones it has not observed yet.
+        """
+        if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 0:
+            raise ValueError('无效的设置版本号')
+        if (not isinstance(provider_ids, list) or not 1 <= len(provider_ids) <= 512
+                or any(not isinstance(provider_id, str) or not provider_id or len(provider_id) > 256
+                       for provider_id in provider_ids)
+                or len(set(provider_ids)) != len(provider_ids)):
+            raise ValueError('无效的账号顺序')
+        state = self.read()
+        current = self.app(app)
+        if current['revision'] != expected_revision:
+            raise BridgeError('settings_conflict', '设置已被其他窗口修改；请刷新后再操作')
+        providers = dict(state['apps'].get(app, {}).get('providers') or {})
+        total = len(provider_ids)
+        for index, provider_id in enumerate(provider_ids):
+            entry = dict(providers.get(provider_id) or {})
+            entry.setdefault('nonManualDisabled', False)
+            entry['priority'] = total - index
+            providers[provider_id] = entry
         state['apps'][app] = {'revision': current['revision'] + 1,
                               'updatedAt': int(time.time() * 1000), 'providers': providers}
         self._write(state)
@@ -352,6 +395,7 @@ class Bridge:
             diagnostic(self._diagnostic_id, 'list', 'catalog_validation', time.monotonic(), 'invalid_catalog_shape')
             raise ValueError('不兼容的 provider list JSON')
         gates = self.settings.gates(app)
+        priorities = self.settings.priorities(app)
         cache_file = self.data_dir / f'quota-{app}.json'
         try:
             cache = json.loads(cache_file.read_text(encoding='utf-8')) if cache_file.exists() else {}
@@ -377,7 +421,13 @@ class Bridge:
                 'quota': cache.get(provider_id)}
             if panel:
                 entry['nonManualDisabled'] = disabled
+                entry['priority'] = priorities.get(provider_id, 0)
             providers.append(entry)
+        if panel:
+            # The Panel renders top-is-highest priority; Python's sort is stable,
+            # so profiles with equal priorities keep the CLI order that the
+            # rotation's tie-break has always used.
+            providers.sort(key=lambda row: -row['priority'])
         accounts, account_error = [], None
         if app == 'codex':
             try:
@@ -452,6 +502,8 @@ class Bridge:
             return self.listing(app)
         if operation == 'panel_list':
             return self.listing(app, panel=True)
+        if operation == 'panel_order':
+            return self._reorder(app, arguments)
         provider_id = arguments.get('id')
         if operation == 'quota' and provider_id is None:
             return self.listing(app)
@@ -510,6 +562,33 @@ class Bridge:
     def _require_ungated(disabled, message):
         if disabled:
             raise BridgeError('non_manual_disabled', message)
+
+    def _reorder(self, app, arguments):
+        """Panel-only: persist the complete order as one revision.
+
+        Unknown ids are refused rather than dropped so a stale window cannot
+        write a partial order; profiles this window never saw are appended in
+        their current order instead of losing their settings.
+        """
+        if set(arguments) != {'app', 'expectedRevision', 'ids'}:
+            raise ValueError('未知排序参数')
+        ids = arguments.get('ids')
+        revision = arguments.get('expectedRevision')
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 512
+                or any(not isinstance(provider_id, str) or not provider_id
+                       or provider_id.startswith('-') or len(provider_id) > 256
+                       for provider_id in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError('无效的账号顺序')
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+            raise ValueError('无效的设置版本号')
+        state = self.listing(app, panel=True)
+        known = [row['id'] for row in state['providers']]
+        if set(ids) - set(known):
+            raise ValueError('配置已变化，请刷新列表后再调整顺序')
+        order = list(ids) + [provider_id for provider_id in known if provider_id not in set(ids)]
+        self.settings.set_order(app, order, revision)
+        return self.listing(app, panel=True)
 
     def _switch(self, app, provider_id, arguments, panel):
         state = self.listing(app, panel=True)

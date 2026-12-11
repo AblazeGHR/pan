@@ -253,6 +253,66 @@ def test_manual_panel_switch_may_target_a_gated_profile(tmp_path):
     assert agent['currentProviderId'] is None
 
 
+def test_rotation_order_is_one_atomic_revision_and_survives_restart(tmp_path):
+    bridge = bridge_at(tmp_path, FakeCli())
+    config(bridge, 'p-b', True, 0)
+    ordered = bridge.invoke('panel_order', {'app': 'codex', 'expectedRevision': 1,
+        'ids': ['p-c', 'p-a', 'p-b']})
+    assert ordered['revision'] == 2
+    assert [p['id'] for p in ordered['providers']] == ['p-c', 'p-a', 'p-b']
+    # The gate survives the reorder, and the top row is the highest priority.
+    assert {p['id']: p['nonManualDisabled'] for p in ordered['providers']} == {
+        'p-a': False, 'p-b': True, 'p-c': False}
+    stored = json.loads((tmp_path / 'provider-flags.json').read_text(encoding='utf-8'))
+    assert stored['apps']['codex']['revision'] == 2
+    assert stored['apps']['codex']['providers']['p-c']['priority'] > \
+        stored['apps']['codex']['providers']['p-a']['priority'] > \
+        stored['apps']['codex']['providers']['p-b']['priority']
+
+    # A new process reads the same complete order back from disk.
+    restarted = Bridge(tmp_path, FakeCli())
+    panel = restarted.invoke('panel_list', {'app': 'codex'})
+    assert [p['id'] for p in panel['providers']] == ['p-c', 'p-a', 'p-b']
+    assert panel['revision'] == 2
+
+
+def test_rotation_order_rejects_stale_revision_and_unknown_ids_without_writing(tmp_path):
+    bridge = bridge_at(tmp_path, FakeCli())
+    first = bridge.invoke('panel_order', {'app': 'codex', 'expectedRevision': 0,
+        'ids': ['p-b', 'p-a', 'p-c']})
+    assert first['revision'] == 1
+    before = (tmp_path / 'provider-flags.json').read_text(encoding='utf-8')
+
+    with pytest.raises(BridgeError) as conflict:
+        bridge.invoke('panel_order', {'app': 'codex', 'expectedRevision': 0,
+            'ids': ['p-a', 'p-b', 'p-c']})
+    assert conflict.value.code == 'settings_conflict'
+    with pytest.raises(ValueError, match='配置已变化'):
+        bridge.invoke('panel_order', {'app': 'codex', 'expectedRevision': 1,
+            'ids': ['p-a', 'p-missing']})
+    with pytest.raises(ValueError, match='无效的账号顺序'):
+        bridge.invoke('panel_order', {'app': 'codex', 'expectedRevision': 1,
+            'ids': ['p-a', 'p-a']})
+    assert (tmp_path / 'provider-flags.json').read_text(encoding='utf-8') == before
+
+
+def test_rotation_order_appends_unseen_profiles_and_keeps_cli_tie_order(tmp_path):
+    ids = ['p-a', 'p-b', 'p-c', 'p-d']
+    bridge = bridge_at(tmp_path, FakeCli(ids))
+    # A Panel that saw only three profiles sends their order; the fourth is
+    # appended in the current order instead of being dropped from settings.
+    ordered = bridge.invoke('panel_order', {'app': 'codex', 'expectedRevision': 0,
+        'ids': ['p-b', 'p-c', 'p-a']})
+    assert [p['id'] for p in ordered['providers']] == ['p-b', 'p-c', 'p-a', 'p-d']
+    assert ordered['providers'][-1]['priority'] < ordered['providers'][0]['priority']
+
+    # Equal priorities keep the CLI order: no invented ranking before the user
+    # explicitly reorders anything.
+    plain = bridge_at(tmp_path / 'plain', FakeCli())
+    assert [p['id'] for p in plain.invoke('panel_list', {'app': 'codex'})['providers']] == \
+        ['p-a', 'p-b', 'p-c']
+
+
 @pytest.fixture
 def manifest():
     value = load_manifests(['manifest.json', 'packages/mcp/manifest.json'])
@@ -280,6 +340,12 @@ def test_panel_config_gates_the_agent_projection_end_to_end(manifest, tmp_path):
                 {'plugin_id': 'cc-switch-bridge', 'enabled': True, 'mode': 'gateway'}]})
             runtime = Runtime(lambda: manifest, lambda _: session, data_root=tmp_path)
             try:
+                directory = await runtime.directory(session.id, 'gateway')
+                assert not any(d['name'].endswith(('.rotation_status', '.rotation_config', '.recovery_config', '.panel_config', '.panel_order')) for d in directory)
+                for name in ('rotation_status', 'rotation_config', 'recovery_config', 'panel_config', 'panel_order'):
+                    refused = await runtime.invoke(session.id, 'gateway', 'cc-switch-bridge.' + name,
+                                                   {}, plugin_id='cc-switch-bridge')
+                    assert refused['isError']
                 visible = await runtime.invoke(session.id, 'gateway', 'cc-switch-bridge.list',
                                                {'app': 'codex'}, plugin_id='cc-switch-bridge')
                 assert [p['id'] for p in visible['structuredContent']['providers']] == ['p-a']

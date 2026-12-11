@@ -296,7 +296,7 @@
     {
       "id": "cc-switch-bridge.panel_config",
       "export_key": "panel_config",
-      "description": "Panel-only settings write: set the single nonManualDisabled gate of one profile. Requires the app revision observed by the Panel; a stale revision is rejected instead of overwriting another window.",
+      "description": "Panel-only settings write: set the single nonManualDisabled gate of one profile. Requires the app revision observed by the Panel; a stale revision is rejected instead of overwriting another window. Rotation order is written only by the full-order panel_order operation.",
       "contract_version": "1.0.0",
       "input_schema": {
         "type": "object",
@@ -332,6 +332,50 @@
       },
       "execution": {
         "operation": "panel_config",
+        "result_format": "mcp"
+      }
+    },
+    {
+      "id": "cc-switch-bridge.panel_order",
+      "export_key": "panel_order",
+      "description": "Panel-only full rotation order write. The ordered ids become dense priorities in one revision, so an interrupted write can never leave half a sequence. Requires the app revision observed by the Panel; unknown ids and stale revisions are rejected. Not exported to agents.",
+      "contract_version": "1.0.0",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "enum": [
+              "codex",
+              "claude",
+              "gemini"
+            ]
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "minItems": 1,
+            "maxItems": 512,
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "app",
+          "expectedRevision",
+          "ids"
+        ],
+        "additionalProperties": false
+      },
+      "execution": {
+        "operation": "panel_order",
         "result_format": "mcp"
       }
     }
