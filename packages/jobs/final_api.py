@@ -740,7 +740,9 @@ async def legacy_job_list(request: Request):
         # The designed page must keep showing Jobs that still live in the old
         # registry; canonical rows are merged by explicit jobId only.
         legacy_page = await legacy_api.list_jobs(request=request)
-        items = [{**row, "enabled": False, "retirementStatus": "Retired",
+        items = [{**{key: value for key, value in row.items()
+                     if key not in {'ccSwitchWatcher', 'ccQuotaMonitor'}},
+                  "enabled": False, "retirementStatus": "Retired",
                   "retirementReason": "Legacy execution retired; create a new Job",
                   "unified": {**(row.get("unified") or {}), "compatibility": True}}
                  for row in legacy_page.get("jobs") or []]
@@ -748,7 +750,7 @@ async def legacy_job_list(request: Request):
         items = []
     # The one approved local watcher lifecycle keeps its real state. Other
     # compatibility records retain every retirement/editing restriction.
-    from packages.jobs.cc_legacy import verified_watchers
+    from packages.jobs.cc_legacy import verified_watchers, verified_quota_monitors
     from packages.core import background_jobs
     import os
     root = Path(os.environ.get('PAN_BACKGROUND_JOBS_DIR') or background_jobs.DEFAULT_ROOT)
@@ -756,6 +758,12 @@ async def legacy_job_list(request: Request):
     watcher_ids = {record['jobId'] for record in watchers}
     items = [row for row in items if row.get('jobId') not in watcher_ids]
     items.extend(_watcher_view(record, root) for record in watchers)
+    monitors = await io(verified_quota_monitors,
+        getattr(getattr(request.app.state, 'automation', None), 'quota_policy', None),
+        getattr(service, 'owner', None), root)
+    monitor_ids = {record['jobId'] for record in monitors}
+    items = [row for row in items if row.get('jobId') not in monitor_ids]
+    items.extend(_quota_monitor_view(record, root) for record in monitors)
     seen = {row.get("jobId") for row in items}
     for item in legacy_job_compat.canonical_jobs(service, who):
         if item["id"] in seen:
@@ -782,9 +790,20 @@ async def legacy_job_list(request: Request):
     return {"ok": True, "jobs": items, "pinMetadataStatus": "available"}
 
 
+def _quota_monitor_view(record, root):
+    from packages.jobs import api as legacy_api
+    view = legacy_api._view(record, registry_root=root)
+    view.pop('ccSwitchWatcher', None)
+    view.pop('retirementStatus', None)
+    view.pop('retirementReason', None)
+    return {**view, 'unified': {**(view.get('unified') or {}), 'compatibility': True},
+            'ccQuotaMonitor': {'readOnly': True}}
+
+
 def _watcher_view(record, root):
     from packages.jobs import api as legacy_api
     view = legacy_api._view(record, registry_root=root)
+    view.pop('ccQuotaMonitor', None)
     view.pop('retirementStatus', None)
     view.pop('retirementReason', None)
     return {**view, 'unified': {**(view.get('unified') or {}), 'compatibility': True},
@@ -797,16 +816,24 @@ async def legacy_job_detail(job_id: str, request: Request):
     from packages.jobs import legacy_job_compat
     from packages.jobs import api as legacy_api
     service = _service(request)
-    from packages.jobs.cc_legacy import verified_watchers
+    from packages.jobs.cc_legacy import verified_watchers, verified_quota_monitors
     from packages.core import background_jobs
     import os
     root = Path(os.environ.get('PAN_BACKGROUND_JOBS_DIR') or background_jobs.DEFAULT_ROOT)
     watchers = await io(verified_watchers, getattr(service, 'owner', None), root, job_id)
     if watchers:
         return {'ok': True, 'job': _watcher_view(watchers[0], root)}
+    monitors = await io(verified_quota_monitors,
+        getattr(getattr(request.app.state, 'automation', None), 'quota_policy', None),
+        getattr(service, 'owner', None), root, job_id)
+    if monitors:
+        return {'ok': True, 'job': _quota_monitor_view(monitors[0], root)}
     legacy_row = legacy_api._find_job(job_id)
     if legacy_row is not None:
-        return {"ok": True, "job": legacy_api._view(legacy_row)}
+        view = legacy_api._view(legacy_row)
+        view.pop('ccSwitchWatcher', None)
+        view.pop('ccQuotaMonitor', None)
+        return {"ok": True, "job": view}
     job = legacy_job_compat.get_canonical(service, job_id, who)
     if job is None:
         raise KeyError(job_id)
@@ -972,15 +999,19 @@ for _path, _kind in KINDS.items():
 @router.get("/jobs/{job_id}/runs")
 async def runs(job_id: str, request: Request):
     who = await actor(request, "job", "read")
-    from packages.jobs.cc_legacy import verified_watchers
+    from packages.jobs.cc_legacy import verified_watchers, verified_quota_monitors
     from packages.core import background_jobs
     import os
     root = Path(os.environ.get('PAN_BACKGROUND_JOBS_DIR') or background_jobs.DEFAULT_ROOT)
     watchers = await io(verified_watchers, getattr(_service(request), 'owner', None), root, job_id)
-    if watchers:
+    monitors = await io(verified_quota_monitors,
+        getattr(getattr(request.app.state, 'automation', None), 'quota_policy', None),
+        getattr(_service(request), 'owner', None), root, job_id)
+    if watchers or monitors:
         query = page(request)
         rows = await io(background_jobs.list_run_records,
-            task_id=watchers[0].get('taskId') or job_id, limit=query['limit'], registry_root=root)
+            task_id=(watchers or monitors)[0].get('taskId') or job_id,
+            limit=query['limit'], registry_root=root)
         return {'items': rows, 'nextCursor': None}
     return page_result("run", await invoke(request, "runs", job_id, actor=who, **page(request)), runtime=True)
 

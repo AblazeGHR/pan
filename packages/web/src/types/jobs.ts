@@ -126,6 +126,7 @@ export type JobTimestamp = number | string;
 export interface Job {
   /** Verified local watcher lifecycle; compatibility editing stays disabled. */
   ccSwitchWatcher?: { cancel: boolean };
+  ccQuotaMonitor?: { readOnly: true };
   retirementStatus?: 'Invalid' | 'Retired';
   retirementReason?: string;
   configRevision?: number;

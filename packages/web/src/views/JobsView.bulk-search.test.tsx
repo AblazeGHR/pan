@@ -931,3 +931,23 @@ it('shows a verified watcher state without opening compatibility editing', async
   expect(api.patchJob).not.toHaveBeenCalled();
   expect(api.updateActionJob).not.toHaveBeenCalled();
 });
+
+it('shows source quota state while keeping every mutation hidden', async () => {
+  cleanup();
+  vi.clearAllMocks(); localStorage.clear(); useJobStore.setState({ jobs: [], loading: false, error: null });
+  const monitor = job({ jobId: 'quota-monitor', kind: 'scheduled-task', name: 'Quota monitor95',
+    status: 'scheduled', enabled: true, ccQuotaMonitor: { readOnly: true },
+    unified: { action: { api: 'system_action', actionId: 'system_scheduled_task', arguments: {} }, config: { name: 'Quota monitor95', actionId: '', arguments: {}, schedule: [], enabled: true }, compatibility: { legacyKind: 'scheduled-task', migration: 'projection-only' } } });
+  const once = { ...monitor, jobId: 'quota-once', name: 'Quota once', status: 'completed' as const, enabled: false };
+  api.fetchJobs.mockResolvedValue([monitor, once]); api.fetchJobKinds.mockResolvedValue([]);
+  renderView(); await screen.findByText('Quota monitor95');
+  expect(screen.getByText('Quota once')).toBeTruthy();
+  expect(screen.queryByText('Retired')).toBeNull();
+  for (const name of ['Cancel job', 'Run now', 'Edit', 'Delete']) {
+    expect(screen.queryByRole('button', { name })).toBeNull();
+  }
+  expect(api.cancelJob).not.toHaveBeenCalled();
+  expect(api.deleteJob).not.toHaveBeenCalled();
+  expect(api.patchJob).not.toHaveBeenCalled();
+  cleanup();
+});

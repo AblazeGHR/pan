@@ -102,3 +102,33 @@ MA's acceptance step.
 These limits prevent an overall CC zero-difference acceptance claim. The
 dedicated production blobs and copied shared source blocks have their own
 checks, separate from these reachable host dependencies.
+
+## Read-only quota monitor presentation
+
+Unified Jobs shows the original quota record's status and enabled bit only
+after checking the local active owner, quota policy profile/root, durable
+purpose-to-Job mapping, source contract/epoch, exact protected query type and
+source deterministic record identity. Once queries can be completed with an
+unknown result; a monitor95 remains scheduled until the source scheduler's
+conditions finish it. These records keep compatibility restrictions and expose
+no cancel, edit, retry or delete control. Quota configuration/epoch changes
+still cancel obsolete monitors through the original policy implementation.
+Reads neither acquire a writer scope nor create a grant, Job or wake command.
+
+Mapped obsolete records can show their original cancelled/disabled state.
+After a purpose mapping is replaced, an exact completed source reset/monitor
+command can still prove its old Job identity: command key, epoch, operation,
+arguments, returned Job ID and full quota policy must match. Older records
+without that original admission proof retain Retired presentation. In
+particular, direct once/monitor API admissions do not create a completed
+policy command receipt. A protected query name, raw client marker or matching
+hashed filename alone cannot prove ownership of such historical records.
+This residual difference from Practical's unrestricted raw-record list is
+recorded separately for MA; it is not a claim of overall zero difference.
+
+The old NativeQuota test names remain as declaration provenance. Their CC
+assertions now exercise the frozen source JSON scheduler, source CAS/relink
+rules, original unknown polling and no duplicate business effect across cold
+reopen. Independent canonical grants, retired generic writes and owned process
+cleanup remain tested. There is no NativeQuota composition or alternative CC
+execution chain in production.

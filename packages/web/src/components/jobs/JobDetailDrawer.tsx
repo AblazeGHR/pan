@@ -448,6 +448,7 @@ export function JobDetailDrawer({
                   </span>
                 </KV>
                 <KV label={legacyReadOnly ? 'Legacy execution count' : 'Run count'}>{job.runCount ?? 0}</KV>
+                {job.ccQuotaMonitor && <KV label="Enabled">{job.enabled ? 'Yes' : 'No'}</KV>}
                 <KV label="Created">{formatDateTime(job.createdAt)}</KV>
                 <KV label="Updated">{formatDateTime(job.updatedAt)}</KV>
                 {job.paused && <KV label="Paused">Yes</KV>}

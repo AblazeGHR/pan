@@ -159,6 +159,21 @@ describe('JobDetailDrawer width', () => {
     expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
   });
 
+  it('shows quota monitor details as read-only without retired copy or controls', () => {
+    const monitor: Job = { ...job, kind: 'scheduled-task', status: 'scheduled', enabled: true,
+      ccQuotaMonitor: { readOnly: true }, unified: { action: { api: 'system_action', actionId: 'system_scheduled_task', arguments: {} },
+        config: { name: 'Quota monitor95', actionId: '', arguments: {}, schedule: [], enabled: true },
+        compatibility: { legacyKind: 'scheduled-task', migration: 'projection-only' } } };
+    render(<JobDetailDrawer inline job={monitor} kindLabel="Scheduled task" runs={[]} runsLoading={false}
+      onLoadMoreRuns={vi.fn()} onClose={vi.fn()} onRunNow={vi.fn()} onTogglePaused={vi.fn()}
+      onCancel={vi.fn()} onDelete={vi.fn()} onChangeTarget={vi.fn()} onEdit={vi.fn()} onToggleEntryEnabled={vi.fn()} />);
+    expect(screen.getByText('Quota monitor record')).toBeTruthy();
+    expect(screen.queryByText('Retired execution record')).toBeNull();
+    for (const name of ['Cancel job', 'Edit', 'Delete', 'Run now', 'Change target']) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+  });
+
   it('allows only cancellation for a verified local watcher compatibility record', () => {
     const cancel = vi.fn();
     const process: Job = { ...job, kind: 'background-process', status: 'running',

@@ -442,7 +442,7 @@ function JobRow({
           {job.status}
         </span>
         <span className="shrink-0 rounded border border-border-default bg-bg-tertiary px-1.5 py-px text-[10px] text-text-secondary">
-          {job.ccSwitchWatcher ? kindLabel : job.retirementStatus ?? (job.unified?.compatibility ? 'Retired' : job.kind === 'background-process' && !job.argv ? 'Action' : kindLabel)}
+          {job.ccSwitchWatcher || job.ccQuotaMonitor ? kindLabel : job.retirementStatus ?? (job.unified?.compatibility ? 'Retired' : job.kind === 'background-process' && !job.argv ? 'Action' : kindLabel)}
         </span>
 
         {next && <span>next {formatDateTime(next)}</span>}

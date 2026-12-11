@@ -297,6 +297,104 @@ def verified_watchers(owner, root, job_id=None):
         return []  # Unverifiable ownership retains the ordinary retirement.
 
 
+def _quota_command_policy(key, command):
+    """Recover only identity actually retained by a completed source command."""
+    from packages.automation.quota_policy import fingerprint
+    if (not isinstance(command, dict) or command.get('contractVersion') != 2
+            or command.get('status') != 'completed' or command.get('id') != key
+            or type(command.get('epoch')) is not int or not isinstance(command.get('arguments'), dict)
+            or key != fingerprint([2, command['epoch'], command.get('caseId'),
+                                   command.get('operation'), command['arguments']])):
+        return None
+    args = command['arguments']
+    if command.get('operation') == 'monitor95_job':
+        target = args.get('wakeTarget')
+        purpose, account = 'monitor95', args.get('expectedAccountId')
+    elif command.get('operation') == 'reset_wake_job':
+        workers = args.get('blockedWorkers')
+        if not isinstance(workers, list):
+            return None
+        target = next((w for w in workers if isinstance(w, dict)
+            and w.get('sessionId') == args.get('sessionId') and w.get('role') == 'ma'), None)
+        purpose, account = 'reset', None
+    else:
+        return None
+    if not isinstance(target, dict) or not isinstance(target.get('sessionId'), str) or not target['sessionId']:
+        return None
+    return {'contractVersion': 2, 'epoch': command['epoch'], 'purpose': purpose,
+            'maSessionId': target['sessionId'], 'expectedAccountId': account, 'wakeTarget': target}
+
+
+def verified_quota_monitors(policy, owner, root, job_id=None):
+    """Project mapped source records without admitting any legacy operation.
+
+    The policy's durable purpose mapping and source ID formula bind each row
+    to this profile/epoch. An API name or a client-supplied marker is insufficient.
+    Old mapped rows remain inspectable after the source has cancelled them.
+    Unmapped rows require an exact completed source command's retained identity;
+    direct API history without that proof stays retired.
+    """
+    import sqlite3
+    from packages.automation.quota_policy import fingerprint
+    from packages.core import background_jobs as jobs
+    root = Path(root).resolve()
+    if (policy is None or owner is None or getattr(owner, 'token', None) is None
+            or getattr(getattr(owner, 'lock', None), 'file', None) is None
+            or root.parent != owner.root or Path(policy.root).resolve() != root
+            or policy.store.path.resolve().parent.parent != owner.root):
+        return []
+    try:
+        with sqlite3.connect(owner.path.as_uri() + '?mode=ro', uri=True) as db:
+            current = db.execute('SELECT epoch,nonce,state FROM owner WHERE singleton=1').fetchone()
+            if current is None or tuple(current[:2]) != tuple(owner.token) or current[2] != 'active':
+                return []
+            state = policy.store.read()
+            candidates = [(purpose, identity, None) for purpose, identity in state['jobs'].items()]
+            for key, command in state['commands'].items():
+                proof = _quota_command_policy(key, command)
+                if proof is not None:
+                    candidates.append((proof['purpose'], command.get('jobId'), proof))
+            result = []
+            seen = set()
+            for purpose, identity, proof in candidates:
+                if (purpose not in {'once', 'monitor95', 'reset'} or not isinstance(identity, str)
+                        or not identity.startswith('job_') or Path(identity).name != identity
+                        or identity in seen or job_id is not None and identity != job_id):
+                    continue
+                job = jobs._load_path(root / 'jobs' / (identity + '.json'))
+                if not isinstance(job, dict) or not _quota_record(job, fresh=True):
+                    continue
+                p = job['quotaPolicy']
+                if proof is not None and p != proof:
+                    continue
+                if (p['contractVersion'] != 2 or p['purpose'] != purpose or job.get('jobId') != identity
+                        or job.get('executionOwner') is not None or job.get('scheduledParentJobId') is not None
+                        or p['epoch'] < 0 or p['epoch'] > state['epoch']
+                        or identity != 'job_' + fingerprint([str(policy.root), p['epoch'], purpose,
+                                                           p['expectedAccountId']])[:24]):
+                    continue
+                if p['epoch'] == state['epoch']:
+                    if p['maSessionId'] != state['maSessionId']:
+                        continue
+                elif job.get('status') != 'cancelled' or job.get('enabled') is not False:
+                    continue
+                if purpose == 'once' and (p['expectedAccountId'] is not None or p['wakeTarget'] is not None):
+                    continue
+                if purpose == 'reset' and p['expectedAccountId'] is not None:
+                    continue
+                if purpose == 'monitor95' and (not isinstance(p['expectedAccountId'], str)
+                        or not p['expectedAccountId']):
+                    continue
+                if p['wakeTarget'] is not None and (not isinstance(p['wakeTarget'], dict)
+                        or p['wakeTarget'].get('sessionId') != p['maSessionId']):
+                    continue
+                result.append(job)
+                seen.add(identity)
+            return result
+    except (OSError, sqlite3.Error, KeyError, ValueError, TypeError):
+        return []
+
+
 def release_cancelled_watcher(owner, root, job):
     """Retire a killed Runner's reservation only after its identities are gone."""
     from packages.core import background_jobs as jobs

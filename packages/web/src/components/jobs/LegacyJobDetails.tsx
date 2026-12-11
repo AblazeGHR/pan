@@ -15,9 +15,14 @@ export function LegacyJobDetails({ job }: { job: Job }) {
     return () => { active = false; };
   }, [job.jobId, job.updatedAt, refresh]);
   return <section className="flex flex-col gap-2 text-xs" aria-label="Legacy execution details">
-    <h3>Retired execution record</h3>
-    <p>This record came from the legacy runner or scheduler. It is preserved for history and does not expose a legacy writer or recovery path.</p>
-    <p className="text-warning">Read-only · Invalid/Retired records cannot be restored into a new Job.</p>
+    {job.ccQuotaMonitor ? <>
+      <h3>Quota monitor record</h3>
+      <p>Read-only · Quota policy manages this monitor and its enabled state.</p>
+    </> : <>
+      <h3>Retired execution record</h3>
+      <p>This record came from the legacy runner or scheduler. It is preserved for history and does not expose a legacy writer or recovery path.</p>
+      <p className="text-warning">Read-only · Invalid/Retired records cannot be restored into a new Job.</p>
+    </>}
     <div className="flex gap-2">
       <button type="button" onClick={() => setRefresh((value) => value + 1)}>Refresh record</button>
     </div>
