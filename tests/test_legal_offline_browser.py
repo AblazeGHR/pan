@@ -17,6 +17,8 @@ def test_browser_illegal_dot_recovers_on_successor_idle_without_reload(runtime, 
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 960})
+            page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            page.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             frames = []
             page.on("websocket", lambda socket: socket.on("framereceived", lambda frame: frames.append(frame)))
             page.goto(runtime.base_url + "/react/", wait_until="networkidle")
@@ -58,6 +60,8 @@ def test_browser_illegal_lock_icon_and_manual_unlock(runtime, tmp_path):
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 960})
+            page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+            page.route("https://fonts.gstatic.com/**", lambda route: route.abort())
             page.goto(runtime.base_url + "/react/", wait_until="networkidle")
             from tests.support.auth_credentials import login_page
             login_page(page, runtime.test_password)
