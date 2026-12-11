@@ -12,7 +12,7 @@ import pytest
 from packages.automation.auth import UserAuth
 from packages.jobs.window import command_window_options
 from packages.web import script_auth
-from scripts.codex_limit_rotate import PanScriptIPC
+from packages.cc_switch_bridge.rotation import PanScriptIPC
 from tests import test_real_queue_http_e2e as h
 
 

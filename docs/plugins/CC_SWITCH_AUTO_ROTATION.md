@@ -53,11 +53,12 @@ Stop serializes behind any admitted scan, commits disabled, then releases owner.
 Shutdown drains scan IO before releasing the owner. Restart resumes the enabled
 generation automatically; it does not reinterpret its original start mode.
 
-The `.rotation-owner.lock` fence covers the plugin and the compatibility CLI,
-independently of their ledger filenames. The CLI also refuses while plugin
-configuration is enabled, including between service lifetimes. The old script
-is a thin entry into the same plugin module; its import alias preserves existing
-Python integrations. There is no second copy of the rotation algorithm.
+The `.rotation-owner.lock` fence remains shared with already-held external
+owners, independently of ledger filenames. New account rotation is owned by the
+plugin. The repository's two old external script entries and their dedicated
+watch launcher are retired and deleted; there is no supported external launch
+command or import alias. The shared plugin rotation implementation is preserved,
+including historical ownership detection and mutual exclusion.
 
 An active legacy external rotation Job detected in the Job registry blocks
 enable and every scan. The published launcher family is recognized by its argv:

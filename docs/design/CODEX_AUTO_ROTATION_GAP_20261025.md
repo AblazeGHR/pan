@@ -1,3 +1,5 @@
+> Historical design and command examples only. External rotation scripts were retired and deleted by Revision5 on2026-12-12. Production rotation uses CC Switch Bridge; none of the old launch commands below is active guidance.
+
 # Codex 自动换号全自动化差距（2026-10-25）
 
 - 基线：`6a89fa5f`（与当前 practical HEAD 一致）

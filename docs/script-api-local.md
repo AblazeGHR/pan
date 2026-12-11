@@ -125,14 +125,12 @@ next request. Invalid settings fail closed. To revoke without finding a token:
 python -m packages.web.script_auth revoke --data-dir <pan-data-dir> --profile codex-watcher
 ```
 
-The standalone watcher explicitly selects IPC instead of HTTP:
+The repository's standalone rotation watcher has been retired and deleted.
+Configure CC Switch Bridge auto rotation in its panel. The following scoped
+event transport remains available to authorized local integrations and plugin
+module tests; it does not restore a standalone rotation startup entry.
 
-```powershell
-python scripts/codex_limit_rotate.py --script-profile codex-watcher --script-data-dir <pan-data-dir> --ledger <private-ledger.json> --bridge-data <cc-switch-bridge-data>
-```
-
-It defaults to observation; `--execute` enables effects. An IPC denial never
-falls back to the existing Bearer HTTP mode. Event reads are bounded and authorize exclusively by trusted `event.system.sessionId`.
+Event reads are bounded and authorize exclusively by trusted `event.system.sessionId`.
 Every authorized event is delivered, regardless of type, adapter, classification,
 confidence or a different legitimate source Session. Payload Session IDs cannot
 confer permission. Events without a trusted target Session are global: ordinary
@@ -179,7 +177,7 @@ unknown effects before operating an existing watcher.
 | `packages/plugins/event_adapter.py:EventConnection.deliver` | Explicit plugin manifest subscriptions and eligibility; bounded acknowledged delivery; no quota policy | Existing plugin event tests |
 | `packages/web/server.py:broadcast` and `/ws/agent` | Dashboard stream; Agent defaults to `worker.result`, explicit `eventTypes`/`sessionIds` and replay cursors retained | Existing subscription contract; no default automation-event business filter found |
 | `packages/mcp/monitor_workers.py` and MCP tools/gateway | Monitor explicitly subscribes result/zombie; API transport retains its auth gates; no independent quota-filtered automation page | Read-only entry audit; existing event/IPC tests |
-| `scripts/codex_limit_rotate.py:observe/valid_issue` | Watcher selects structured quota for the trusted failed target; nonmatching events advance cursor, stable receipts prevent replay | Watcher tests plus actual local pipe with synthetic switching and Illegal/ordinary cases |
+| `packages/cc_switch_bridge/rotation.py:observe/valid_issue` | Watcher selects structured quota for the trusted failed target; nonmatching events advance cursor, stable receipts prevent replay | Watcher tests plus actual local pipe with synthetic switching and Illegal/ordinary cases |
 
 This audit changes only the scoped read projection and its direct client contract.
 Explicit subscriptions, Trigger conditions, dynamic Codex target authorization,

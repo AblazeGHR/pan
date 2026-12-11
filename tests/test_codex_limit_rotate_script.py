@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from scripts import codex_limit_rotate as rotate
+from packages.cc_switch_bridge import rotation as rotate
 
 
 def issue(i="issue-1", **changes):
@@ -283,36 +283,6 @@ def test_first_scan_emits_sanitized_health(service, tmp_path):
     assert not (tmp_path / 'ledger.json').exists() and not state['posts']
 
 
-@pytest.mark.skipif(os.name != 'nt', reason='candidate launcher targets Windows PowerShell')
-def test_candidate_launcher_first_scan_and_single_owner(service, tmp_path):
-    api, state = service
-    launcher = str(Path(__file__).parent / 'support' / 'codex_limit_watch.ps1')
-    command = ['powershell.exe', '-NoProfile', '-File', launcher, '-Python', sys.executable,
-               '-Script', rotate.__file__, '-Api', api.base, '-Ledger', str(tmp_path / 'ledger.json'),
-               '-Bridge', str(tmp_path / 'bridge'), '-OwnerLock', str(tmp_path / 'owner.lock'),
-               '-IntervalSeconds', '30']
-    output = tmp_path / 'watch.log'
-    with output.open('w', encoding='utf-8') as stream:
-        proc = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT,
-                                creationflags=subprocess.CREATE_NO_WINDOW)
-        try:
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                if output.exists() and 'scan_complete' in output.read_text(encoding='utf-8', errors='replace'):
-                    break
-                if proc.poll() is not None:
-                    pytest.fail('candidate watcher exited before first scan')
-                time.sleep(.05)
-            else:
-                pytest.fail('candidate watcher did not report the first scan')
-            other = subprocess.run(command, capture_output=True, text=True, timeout=15,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
-            assert other.returncode != 0
-            assert 'owner lock' in other.stderr
-            assert not state['posts']
-        finally:
-            proc.terminate()
-            proc.wait(timeout=10)
 
 
 def test_nonterminal_then_terminal_and_conflicts(service, tmp_path):

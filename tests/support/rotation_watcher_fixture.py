@@ -4,7 +4,7 @@ import sys
 import time
 from pathlib import Path
 from packages.cc_switch_bridge import provider
-from scripts import codex_limit_rotate
+from packages.cc_switch_bridge import rotation as codex_limit_rotate
 
 class FakeBridge:
     def __init__(self, root):

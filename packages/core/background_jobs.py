@@ -712,6 +712,8 @@ def _validate_command(argv: Any, cwd: Any) -> tuple[list[str], Path]:
             or not all(isinstance(x, str) and x for x in argv)
             or not argv[0].strip()):
         raise ValueError("argv must be a non-empty string array")
+    from packages.jobs.retired_rotation import reject
+    reject(argv)
     return list(argv), _validate_cwd(cwd)
 
 

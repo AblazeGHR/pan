@@ -130,6 +130,11 @@ class JobStore:
         idem = request.get("idempotencyKey")
         if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
             raise ServiceError(400, "argv must be a non-empty array of strings")
+        from packages.jobs.retired_rotation import reject
+        try:
+            reject(argv)
+        except ValueError as exc:
+            raise ServiceError(410, str(exc)) from exc
         if not isinstance(cwd, str) or not cwd or not Path(cwd).is_dir():
             raise ServiceError(400, "cwd must be an existing directory")
         if not isinstance(target, str) or not target:
