@@ -1,4 +1,4 @@
-"""Host lease admission/release must settle off-loop, including cancellation."""
+"""Host handle reservations settle off-loop; detached durable leases stay fenced."""
 import asyncio
 from contextlib import contextmanager
 import threading
@@ -41,12 +41,14 @@ def test_host_admission_is_off_loop_and_cancellation_retires_only_its_committed_
             async def operation():
                 async with boundary():
                     assert cc_legacy.watcher_scope()
+                    assert owner._host_scopes
                     executed.append('body')
         else:
             policy = SimpleNamespace(root=tmp_path / 'background_jobs', ensure_job=lambda: None,
                                      cancel_obsolete_jobs=lambda: None)
             async def tick():
                 assert cc_legacy.scoped_registry()
+                assert owner._host_scopes
                 executed.append('body')
             policy.tick_jobs = tick
             cc_legacy.bind_quota(policy, owner)
@@ -78,6 +80,7 @@ def test_host_admission_is_off_loop_and_cancellation_retires_only_its_committed_
     try:
         asyncio.run(run())
         assert calls and all(thread != loop_thread for thread in calls)
+        assert owner._host_scopes == {}
         with actual() as db:
             assert db.execute('SELECT COUNT(*) FROM legacy_leases').fetchone()[0] == 0
         assert owner.status()['state'] == 'active'
@@ -113,8 +116,8 @@ def test_repeated_cancellation_waits_for_release_commit_and_restores_task_scope(
         nonlocal held_once, release_waited
         with actual() as db:
             yield db
-            count = db.execute('SELECT COUNT(*) FROM legacy_leases').fetchone()[0]
-            if count:
+            assert db.execute('SELECT COUNT(*) FROM legacy_leases').fetchone()[0] == 0
+            if owner._host_scopes:
                 held_once = True
             elif held_once and not release_waited:
                 release_waited = True
@@ -150,7 +153,81 @@ def test_repeated_cancellation_waits_for_release_commit_and_restores_task_scope(
     try:
         asyncio.run(run())
         assert restored == [True]
+        assert owner._host_scopes == {}
         with actual() as db:
             assert db.execute('SELECT COUNT(*) FROM legacy_leases').fetchone()[0] == 0
     finally:
         owner.release()
+
+
+@pytest.mark.parametrize('scope', ['watcher', 'quota'])
+def test_host_scope_keeps_live_owner_and_unknown_durable_lease_protection(tmp_path, scope):
+    from types import SimpleNamespace
+    owner = OwnerFence(tmp_path)
+    owner.claim(0)
+    owner.set_state('active')
+    with owner.transaction() as db:
+        db.execute('INSERT INTO legacy_leases VALUES(?)', ('cc-watcher:owned-detached',))
+    try:
+        boundary = (cc_legacy.watcher_pass(owner, tmp_path / 'background_jobs') if scope == 'watcher'
+                    else cc_legacy._quota_pass(SimpleNamespace(root=tmp_path / 'background_jobs'), owner))
+        with boundary:
+            assert owner._host_scopes
+            with pytest.raises(ContractError, match='Another canonical'):
+                OwnerFence(tmp_path).claim(1)
+            with pytest.raises(ContractError, match='Host scope'):
+                owner.release()
+            with pytest.raises(ContractError, match='Host scope'):
+                owner.set_state('closed')
+            assert owner.lock.file is not None and owner.status()['state'] == 'active'
+        assert owner._host_scopes == {}
+        with owner.transaction() as db:
+            assert db.execute('SELECT id FROM legacy_leases').fetchall() == [('cc-watcher:owned-detached',)]
+    finally:
+        owner.release()
+    with pytest.raises(ContractError, match='Legacy pass'):
+        OwnerFence(tmp_path).claim(1)
+
+
+@pytest.mark.parametrize('scope', ['watcher', 'quota'])
+@pytest.mark.parametrize('asynchronous', [False, True])
+def test_hard_exit_inside_admitted_host_scope_has_no_abandoned_legacy_lease(tmp_path, scope, asynchronous):
+    import json
+    import subprocess
+    import sys
+    code = '''import asyncio,json,os,sqlite3,sys
+from pathlib import Path
+from types import SimpleNamespace
+from packages.jobs.runtime_owner import OwnerFence
+from packages.jobs import cc_legacy
+root=Path(sys.argv[1]); owner=OwnerFence(root); owner.claim(0); owner.set_state('active')
+policy=SimpleNamespace(root=root/'background_jobs',ensure_job=lambda:None,cancel_obsolete_jobs=lambda:None)
+def crash():
+ assert len(owner._host_scopes)==1
+ with sqlite3.connect((root/'job-runtime-owner.sqlite3').as_uri()+'?mode=ro',uri=True) as db:
+  assert db.execute('SELECT epoch,state FROM owner').fetchone()==(1,'active')
+  assert db.execute('SELECT COUNT(*) FROM legacy_leases').fetchone()[0]==0
+ (root/'admitted.json').write_text(json.dumps({'hostScopes':1,'epoch':1,'legacyLeases':0}))
+ os._exit(77)
+async def run():
+ if sys.argv[2]=='watcher':
+  async with cc_legacy.async_watcher_pass(owner,policy.root):crash()
+ else:
+  async def tick():crash()
+  policy.tick_jobs=tick;cc_legacy.bind_quota(policy,owner);await policy.tick_jobs()
+if sys.argv[3]=='True':asyncio.run(run())
+else:
+ with cc_legacy.watcher_pass(owner,policy.root) if sys.argv[2]=='watcher' else cc_legacy._quota_pass(policy,owner):crash()
+'''
+    child = subprocess.run([sys.executable, '-c', code, str(tmp_path), scope, str(asynchronous)],
+                           capture_output=True, text=True, timeout=20)
+    assert child.returncode == 77, child.stderr
+    assert json.loads((tmp_path / 'admitted.json').read_text()) == {'hostScopes': 1, 'epoch': 1, 'legacyLeases': 0}
+    replacement = OwnerFence(tmp_path)
+    assert replacement.status()['state'] == 'active'
+    replacement.claim(1)
+    try:
+        assert replacement.token[0] == 2
+        assert replacement._host_scopes == {}
+    finally:
+        replacement.release()

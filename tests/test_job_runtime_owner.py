@@ -85,6 +85,84 @@ def test_pass_in_flight_and_abandoned_reservation_fail_closed(tmp_path):
     owner.release()
 
 
+@pytest.mark.parametrize('lease', ['unknown', 'cc-watcher-host:old-unproved', 'cc-quota:old-unproved',
+                                  'cc-watcher:detached-owned-task'])
+def test_host_scope_fix_does_not_reclaim_any_existing_legacy_row(tmp_path, lease):
+    owner = OwnerFence(tmp_path)
+    owner.claim(0)
+    owner.set_state('active')
+    with owner.transaction() as db:
+        db.execute('INSERT INTO legacy_leases VALUES(?)', (lease,))
+    owner.release()
+    other = OwnerFence(tmp_path)
+    with pytest.raises(fc.ContractError, match='Legacy pass'):
+        other.claim(1)
+    assert other.lock.file is None
+    with other.transaction() as db:
+        assert db.execute('SELECT id FROM legacy_leases').fetchall() == [(lease,)]
+        assert db.execute('SELECT epoch,state FROM owner').fetchone() == (1, 'closed')
+
+
+def test_host_reservations_are_exact_identity_not_an_epoch_bypass(tmp_path):
+    owner = OwnerFence(tmp_path)
+    owner.claim(0)
+    owner.set_state('active')
+    first, second = owner.reserve_host_scope(), owner.reserve_host_scope()
+    try:
+        with pytest.raises(fc.ContractError, match='identity'):
+            owner.settle_host_scope(object())
+        owner.settle_host_scope(first)
+        assert set(owner._host_scopes) == {second}
+        with pytest.raises(fc.ContractError, match='identity'):
+            owner.settle_host_scope(first)
+        with pytest.raises(fc.ContractError, match='Host scope'):
+            owner.release()
+        with pytest.raises(fc.ContractError, match='Another canonical'):
+            OwnerFence(tmp_path).claim(1)
+        owner.settle_host_scope(second)
+    finally:
+        owner.release()
+    with pytest.raises(fc.ContractError, match='fence'):
+        owner.reserve_host_scope()
+
+
+def test_unclaimed_host_scope_and_live_blocked_process_are_not_admission_proof(tmp_path):
+    with pytest.raises(fc.ContractError, match='canonical owner handle'):
+        OwnerFence(tmp_path / 'unclaimed').reserve_host_scope()
+    root = tmp_path / 'live'
+    script = '''import sys
+from pathlib import Path
+from packages.jobs.runtime_owner import OwnerFence
+root=Path(sys.argv[1]); owner=OwnerFence(root); owner.claim(0); owner.set_state('active')
+with owner.host_scope():
+ (root/'live-scope').touch()
+ sys.stdin.read(1)
+owner.release()
+'''
+    child = subprocess.Popen([sys.executable, '-c', script, str(root)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        import time
+        deadline = time.monotonic() + 5
+        while not (root / 'live-scope').exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert (root / 'live-scope').exists() and child.poll() is None
+        blocked = OwnerFence(root)
+        with pytest.raises(fc.ContractError, match='Another canonical'):
+            blocked.claim(1)
+        assert blocked.lock.file is None
+        with blocked.transaction() as db:
+            assert db.execute('SELECT COUNT(*) FROM legacy_leases').fetchone()[0] == 0
+        _, error = child.communicate(input=b'q', timeout=5)
+        assert child.returncode == 0, error
+        blocked.claim(1)
+        blocked.release()
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=5)
+
+
 def test_old_stores_are_readable_and_all_new_writes_refused(h, tmp_path):
     record = {"jobId": "job_fixture", "kind": "session-message", "status": "pending", "text": "old"}
     legacy._create(record)

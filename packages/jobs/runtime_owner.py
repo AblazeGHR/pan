@@ -69,6 +69,9 @@ class OwnerFence:
         self.path = self.root / "job-runtime-owner.sqlite3"
         self.lock = RuntimeLock(self.root / "job-runtime-owner.lock")
         self.token = None
+        # Same-process host scopes cannot outlive this OS lock. They reserve
+        # its release, not a durable legacy slot owned by another process.
+        self._host_scopes = {}
 
     @contextmanager
     def transaction(self):
@@ -155,6 +158,8 @@ class OwnerFence:
         if state not in {"active", "failed", "closed"}:
             raise ValueError("Invalid owner state")
         with self.transaction() as db:
+            if state != 'active' and self._host_scopes:
+                refused('Host scope must settle before closing its owner')
             self._check(db, self.token)
             db.execute("UPDATE owner SET state=? WHERE singleton=1", (state,))
 
@@ -169,13 +174,54 @@ class OwnerFence:
             return row[0] if row else None
 
     def release(self, *, failed=False):
-        try:
-            if self.token is not None and self.lock.file is not None:
+        # Do not drop the process lock while a host IO/task still uses it.
+        # Transaction serialization is the same as admission; once closed,
+        # any subsequent admission fails the ordinary epoch/state fence.
+        if self.token is None or self.lock.file is None:
+            self.lock.release()
+            return
+        with self.transaction():
+            if self._host_scopes:
+                refused('Host scope must settle before releasing its owner')
+            try:
                 current = self.status()
                 if current and current["state"] in {"activating", "active"}:
                     self.set_state("failed" if failed else "closed")
+            finally:
+                self.lock.release()
+
+    def reserve_host_scope(self):
+        """Bind a short, non-detached host pass to the actual canonical handle.
+
+        No durable legacy row is necessary: a paused/live process keeps its
+        OS lock, and a dead process cannot keep executing this scope. Unknown
+        or detached legacy leases retain their existing fail-closed rules.
+        """
+        reservation = object()
+        try:
+            with self.writer(canonical=True):
+                if self.token is None or self.lock.file is None:
+                    refused('Host scope requires a canonical owner handle')
+                self._host_scopes[reservation] = (self.token, self.lock.file)
+        except BaseException:
+            self._host_scopes.pop(reservation, None)
+            raise
+        return reservation
+
+    def settle_host_scope(self, reservation):
+        with self.writer(canonical=True):
+            proof = self._host_scopes.get(reservation)
+            if proof is None or proof != (self.token, self.lock.file):
+                refused('Host scope owner identity changed')
+            del self._host_scopes[reservation]
+
+    @contextmanager
+    def host_scope(self):
+        reservation = self.reserve_host_scope()
+        try:
+            yield
         finally:
-            self.lock.release()
+            self.settle_host_scope(reservation)
 
     @contextmanager
     def legacy_pass(self):

@@ -68,39 +68,30 @@ def watcher_pass(owner, root):
     root = Path(root).resolve()
     if root.parent != owner.root:
         refused('Watcher registry belongs to another owner profile')
-    lease = 'cc-watcher-host:' + uuid.uuid4().hex
-    with owner.writer(canonical=True), owner.transaction() as db:
-        db.execute('INSERT INTO legacy_leases VALUES(?)', (lease,))
-    token = _watcher_scope.set({'owner': owner, 'root': root, 'runner': False})
-    try:
-        yield
-    finally:
-        _watcher_scope.reset(token)
-        with owner.transaction() as db:
-            db.execute('DELETE FROM legacy_leases WHERE id=?', (lease,))
+    with owner.host_scope():
+        token = _watcher_scope.set({'owner': owner, 'root': root, 'runner': False})
+        try:
+            yield
+        finally:
+            _watcher_scope.reset(token)
 
 
 @asynccontextmanager
-async def _async_host_pass(owner, prefix, variable, value):
-    """Keep the same durable host lease without blocking its event loop.
+async def _async_host_pass(owner, variable, value):
+    """Reserve the canonical owner handle without blocking its event loop.
 
     Only the synchronous SQLite work moves threads. The authority ContextVar
     remains on the calling task and follows its existing IO calls. Cancellation
-    waits for an admission writer before checking its actual committed outcome;
-    a committed own lease is retired before cancellation leaves the boundary.
+    waits for admission before checking its actual outcome; its exact in-memory
+    reservation is settled before cancellation leaves the boundary. A process
+    crash releases the OS lock without abandoning a durable legacy lease.
     """
     from packages.plugins.lifecycle import io
-    lease = prefix + uuid.uuid4().hex
-    committed = False
+    reservation = None
     token = None
     def acquire():
-        nonlocal committed
-        with owner.writer(canonical=True), owner.transaction() as db:
-            db.execute('INSERT INTO legacy_leases VALUES(?)', (lease,))
-        committed = True
-    def release():
-        with owner.transaction() as db:
-            db.execute('DELETE FROM legacy_leases WHERE id=?', (lease,))
+        nonlocal reservation
+        reservation = owner.reserve_host_scope()
     try:
         await io(acquire)
         token = variable.set(value)
@@ -108,8 +99,8 @@ async def _async_host_pass(owner, prefix, variable, value):
     finally:
         if token is not None:
             variable.reset(token)
-        if committed:
-            await io(release)
+        if reservation is not None:
+            await io(owner.settle_host_scope, reservation)
 
 
 @asynccontextmanager
@@ -117,7 +108,7 @@ async def async_watcher_pass(owner, root):
     root = Path(root).resolve()
     if root.parent != owner.root:
         refused('Watcher registry belongs to another owner profile')
-    async with _async_host_pass(owner, 'cc-watcher-host:', _watcher_scope,
+    async with _async_host_pass(owner, _watcher_scope,
                                {'owner': owner, 'root': root, 'runner': False}):
         yield
 
@@ -445,16 +436,12 @@ def _quota_record(job, *, fresh=False):
 def _quota_pass(policy, owner):
     if Path(policy.root).resolve().parent != owner.root:
         refused('Quota registry belongs to another owner profile')
-    lease = 'cc-quota:' + uuid.uuid4().hex
-    with owner.writer(canonical=True), owner.transaction() as db:
-        db.execute('INSERT INTO legacy_leases VALUES(?)', (lease,))
-    token = _scope.set((policy, owner))
-    try:
-        yield
-    finally:
-        _scope.reset(token)
-        with owner.transaction() as db:
-            db.execute('DELETE FROM legacy_leases WHERE id=?', (lease,))
+    with owner.host_scope():
+        token = _scope.set((policy, owner))
+        try:
+            yield
+        finally:
+            _scope.reset(token)
 
 
 def bind_quota(policy, owner):
@@ -466,7 +453,7 @@ def bind_quota(policy, owner):
             async def asynchronous(*args, _original=original, **kwargs):
                 if Path(policy.root).resolve().parent != owner.root:
                     refused('Quota registry belongs to another owner profile')
-                async with _async_host_pass(owner, 'cc-quota:', _scope, (policy, owner)):
+                async with _async_host_pass(owner, _scope, (policy, owner)):
                     return await _original(*args, **kwargs)
             setattr(policy, name, asynchronous)
         else:
