@@ -194,13 +194,28 @@ def test_owned_full_http_chromium_quota_projection(tmp_path, monkeypatch):
                 assert created.status_code == 200, created.text
                 admitted[kind] = created.json()['job']['jobId']
             identities = [admitted['once'], admitted['monitor95']]
+            last_observation = {}
             def ready():
-                rows = {r['jobId']: r for r in client.get('/api/jobs/legacy-list').json()['jobs']}
+                response = client.get('/api/jobs/legacy-list')
+                last_observation['httpStatus'] = response.status_code
+                response.raise_for_status()
+                rows = {r['jobId']: r for r in response.json()['jobs']}
+                last_observation['jobs'] = [{
+                    'purpose': purpose, 'present': identity in rows,
+                    **{key: rows.get(identity, {}).get(key) for key in
+                       ('status', 'enabled', 'quotaResult', 'retirementStatus')}}
+                    for purpose, identity in admitted.items()]
                 return (all(identity in rows for identity in identities)
                     and rows[identities[0]].get('quotaResult') == {'status': 'unknown', 'thresholdReached': False}
                     and rows[identities[0]]['status'] == 'completed'
                     and rows[identities[1]]['status'] == 'scheduled')
-            fixture._wait_for(ready, timeout=20, label='source once unknown and scheduled monitor')
+            try:
+                fixture._wait_for(ready, timeout=20, label='source once unknown and scheduled monitor')
+            except AssertionError:
+                checkpoint = root / 'quota-fixture-diagnostic.json'
+                last_observation['fixture'] = json.loads(checkpoint.read_text(encoding='utf8')) if checkpoint.exists() else 'missing'
+                (evidence / 'readiness-failure.json').write_text(json.dumps(last_observation, indent=2), encoding='utf8')
+                raise AssertionError('Quota projection readiness failed: ' + json.dumps(last_observation))
             assert ready()
             rows = {r['jobId']: r for r in client.get('/api/jobs/legacy-list').json()['jobs']}
             for identity in identities:
