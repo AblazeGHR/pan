@@ -225,6 +225,12 @@ def test_owned_host_signal_vs_exit_api_handshake(tmp_path, monkeypatch, method):
         else:
             instance.request("POST", f"/__test/host-signal/{method.removeprefix('idle-')}")
         _wait_for(lambda: instance.process.poll() is not None, timeout=25, label="owned host stopped")
+        if getattr(instance, '_genuine_main', False):
+            # The genuine main fixture must exercise the original IPC shutdown,
+            # not pass after a launcher timeout and a forced process-tree kill.
+            internal = json.loads((instance.data_root / 'cpx1-internal.json').read_text(encoding='utf-8'))
+            assert internal['statusCode'] == 200
+            assert internal['response']['ok'] is True and internal['shouldExit'] is True
         value = durable(instance, sid)
         illegal = method not in {"safe-api", "q-config", "q-menu", "idle-SIGINT", "idle-SIGTERM"}
         assert value["legal_offline"] is (not illegal)

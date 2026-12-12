@@ -1,7 +1,8 @@
 """Opt-in instrumentation for the unchanged seven owned-host pytest nodes.
 
 Copies the existing launcher into that test's own data root, isolating the
-canonical receipt root and port. No product or shared fixture is patched.
+canonical receipt root and port. The genuine main bootstrap keeps the real
+checkout/data IPC locator layout. No product implementation is patched.
 """
 import json
 import os
@@ -85,7 +86,8 @@ def instrument_owned_host(request, monkeypatch):
             event["serviceIdentity"] = {key: checked.get(key) for key in
                 ("pid", "createdAt", "rootMarker", "entryMarker", "commandMarker", "ok", "error")}
         try:
-            response = httpx.get(instance.base_url + "/__test/cpx1-should-exit", timeout=.5, trust_env=False)
+            response = httpx.get(instance.base_url + "/__test/cpx1-should-exit",
+                                 headers=instance.auth_headers, timeout=.5, trust_env=False)
             event["shouldExit"] = response.json().get("shouldExit")
         except (httpx.HTTPError, ValueError):
             event["shouldExit"] = "unavailable"
@@ -106,13 +108,21 @@ def instrument_owned_host(request, monkeypatch):
         records.append(event)
 
     def start(instance):
+        instance._genuine_main = genuine
         instance.data_root.mkdir(parents=True, exist_ok=True)
         if genuine:
             owned_launcher = instance.data_root / "main.py"
             shutil.copyfile(real.ROOT / "main.py", owned_launcher)
             assert owned_launcher.read_bytes() == (real.ROOT / "main.py").read_bytes()
-            shutil.copyfile(real.ROOT / "tests/support/lifecycle_main_sitecustomize.py",
-                            instance.data_root / "sitecustomize.py")
+            bootstrap = (real.ROOT / "tests/support/lifecycle_main_sitecustomize.py").read_text(encoding="utf-8")
+            # Real main's lifecycle client resolves <checkout>/data/core-ipc.json.
+            # Keep that layout for its real plugin bridge, while Session roots
+            # remain owned by this fixture. A locator at <checkout>/core-ipc.json
+            # silently forced the launcher's hard-stop fallback instead.
+            anchor = '    server.DATA_DIR = root\n'
+            assert bootstrap.count(anchor) == 1
+            (instance.data_root / "sitecustomize.py").write_text(
+                bootstrap.replace(anchor, '    server.DATA_DIR = root / "data"\n'), encoding="utf-8")
             config_path = instance.data_root / "config.json"
             config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
             config["qq"] = {"enabled": False}
@@ -137,6 +147,9 @@ def instrument_owned_host(request, monkeypatch):
                 result = original_start(instance)
         else:
             result = original_start(instance)
+        if genuine:
+            locator = json.loads((instance.data_root / "data/core-ipc.json").read_text(encoding="utf-8"))
+            assert locator['pid'] == launcher.listener_owner(real.PORT)
         snapshot(instance, "started")
         return result
 

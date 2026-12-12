@@ -1,4 +1,5 @@
 """Failed HTTP fixture admission must retire its owned process tree."""
+import json
 import socket
 
 import psutil
@@ -45,6 +46,9 @@ else:
         with pytest.raises(AssertionError, match='isolated server failed to start'):
             runtime.start()
         assert runtime.process is None, 'Failed admission must not leave a live server handle'
+        diagnostic = json.loads((runtime.data_root / 'startup-diagnostic.json').read_text(encoding='utf-8'))
+        assert diagnostic['popenPid'] == captured[0][0].pid
+        assert diagnostic['ownedProcesses']
         _, remaining = psutil.wait_procs([p for p, _ in captured], timeout=5)
         assert not remaining, [(p.pid, p.status()) for p in remaining]
         assert real._port_is_free(port)
@@ -56,3 +60,18 @@ else:
             except psutil.NoSuchProcess:
                 pass
         psutil.wait_procs([p for p, _ in captured], timeout=5)
+
+
+def test_readiness_retains_only_fixed_refusal_fields(tmp_path, monkeypatch):
+    import httpx
+    runtime = real._PanRuntime(tmp_path / 'profile')
+    def refused(*args, **kwargs):
+        return httpx.Response(503, json={'ok': False, 'error': {
+            'code': 'runtime_ownership_unverified', 'reason': 'legacy_leases_unverified',
+            'message': 'SYNTHETIC PRIVATE BODY', 'credential': 'SYNTHETIC TOKEN'}})
+    monkeypatch.setattr(real.httpx, 'get', refused)
+    assert runtime._health_ok() is False
+    diagnostic = runtime._startup_diagnostic()
+    assert diagnostic['health'] == {'status': 503, 'code': 'runtime_ownership_unverified',
+                                    'reason': 'legacy_leases_unverified'}
+    assert 'SYNTHETIC' not in json.dumps(diagnostic)

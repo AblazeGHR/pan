@@ -11,6 +11,78 @@ from packages.acp.local import initialize, request
 from tests import test_real_queue_http_e2e as h
 
 
+def _assert_secret_absent(data, secret):
+    """Read one opened identity, including the stable successor of a temp file."""
+    sessions = data / 'sessions'
+    def scan(path):
+        with path.open('rb') as stream:
+            if os.fstat(stream.fileno()).st_size < 1024 * 1024:
+                assert secret.encode() not in stream.read(), path.name
+    # These authoritative documents must always be readable, with no exception
+    # for a permission error or a missing stable Session record.
+    for path in sessions.glob('*.json'):
+        scan(path)
+    for path in data.rglob('*'):
+        if path.is_dir():
+            continue
+        try:
+            scan(path)
+        except FileNotFoundError:
+            # Session.save uses exactly <id>.json.tmp -> <id>.json. Opening
+            # after that replace is safe only when its stable successor can
+            # itself be opened and checked. Other disappearing files fail.
+            if path.parent != sessions or not path.name.endswith('.json.tmp'):
+                raise
+            scan(path.with_suffix(''))
+        except PermissionError:
+            # These two exact profile ownership locks use OS byte-range locks.
+            # Other permission errors remain failures, including stable JSON.
+            if path not in (data / 'job-runtime-owner.lock', data / '.pan-profile-owner.lock'):
+                raise
+
+
+@pytest.mark.parametrize('case', ['replace', 'stable-secret', 'temp-secret', 'other-missing',
+                                  'successor-missing', 'stable-permission', 'owner-lock', 'profile-lock'])
+def test_private_evidence_scan_atomic_replacement(tmp_path, monkeypatch, case):
+    from pathlib import Path
+    data = tmp_path / 'data'
+    sessions = data / 'sessions'
+    sessions.mkdir(parents=True)
+    stable, pending = sessions / 'session.json', sessions / 'session.json.tmp'
+    stable.write_bytes(b'clean')
+    pending.write_bytes(b'synthetic-only-value' if case in ('stable-secret', 'temp-secret') else b'clean')
+    other = data / 'other.bin'
+    other.write_bytes(b'clean')
+    lock = data / ('.pan-profile-owner.lock' if case == 'profile-lock' else 'job-runtime-owner.lock')
+    lock.write_bytes(b'')
+    original = Path.open
+    def raced_open(path, *args, **kwargs):
+        if path == pending and case not in ('temp-secret', 'stable-permission', 'owner-lock', 'profile-lock'):
+            if case == 'other-missing':
+                return original(path, *args, **kwargs)
+            if case == 'successor-missing':
+                pending.unlink(); stable.unlink()
+            else:
+                pending.replace(stable)
+        if path == other and case == 'other-missing':
+            other.unlink()
+        if (path == stable and case == 'stable-permission') or (path == lock and case in ('owner-lock', 'profile-lock')):
+            raise PermissionError('synthetic locked file')
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', raced_open)
+    if case in ('stable-secret', 'temp-secret'):
+        with pytest.raises(AssertionError):
+            _assert_secret_absent(data, 'synthetic-only-value')
+    elif case in ('other-missing', 'successor-missing'):
+        with pytest.raises(FileNotFoundError):
+            _assert_secret_absent(data, 'synthetic-only-value')
+    elif case == 'stable-permission':
+        with pytest.raises(PermissionError):
+            _assert_secret_absent(data, 'synthetic-only-value')
+    else:
+        _assert_secret_absent(data, 'synthetic-only-value')
+
+
 @pytest.mark.skipif(os.name != 'nt', reason='ACP transport is Windows-only')
 def test_private_environment_provisioned_via_stdin(tmp_path):
     from packages.acp.local import _read_profile
@@ -101,14 +173,7 @@ def test_private_mcp_environment_is_scoped_and_revoked(tmp_path, monkeypatch, na
         assert broker is not None and secret not in repr(broker.cmdline())
         provider = broker.parent()
         assert provider is not None and secret not in repr(provider.cmdline())
-        for path in (data / 'sessions').glob('*.json'):
-            assert secret.encode() not in path.read_bytes()
-        for path in data.rglob('*'):
-            if path.is_file() and path.stat().st_size < 1024 * 1024:
-                try:
-                    assert secret.encode() not in path.read_bytes(), path.name
-                except PermissionError:
-                    pass  # Live service lock files are not evidence surfaces.
+        _assert_secret_absent(data, secret)
         (data / 'acp/editor.profile').unlink()
         process.wait(timeout=10)
         descendant.wait(timeout=10)

@@ -29,6 +29,12 @@ def test_real_queue_stream_and_terminal_identity(tmp_path, monkeypatch):
     auth.initialize(password)
     token = auth.login(password)
     runtime = h._PanRuntime(root)
+    runtime.auth_headers = {'Authorization': 'Bearer ' + token}
+    def assert_owner_closed():
+        import sqlite3
+        with sqlite3.connect((root / 'job-runtime-owner.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
+            assert db.execute('SELECT state FROM owner WHERE singleton=1').fetchone() == ('closed',)
+            assert db.execute('SELECT COUNT(*) FROM legacy_leases').fetchone()[0] == 0
     events, ready, stop = [], threading.Event(), threading.Event()
     requested_ids = []
     errors = []
@@ -124,6 +130,7 @@ def test_real_queue_stream_and_terminal_identity(tmp_path, monkeypatch):
         assert not thread.is_alive() and not errors
         thread = None
         runtime.stop()
+        assert_owner_closed()
         runtime.start()
         with httpx.Client(base_url=runtime.base_url, headers={'Authorization': 'Bearer ' + token}, timeout=15, trust_env=False) as client:
             retry = client.post(f'/api/sessions/{sid}/queue', json={'text':'phase0-2', 'clientMessageId':'acp-phase0-2'})
@@ -138,4 +145,5 @@ def test_real_queue_stream_and_terminal_identity(tmp_path, monkeypatch):
         stop.set()
         if thread: thread.join(timeout=5)
         runtime.stop()
+    assert_owner_closed()
     assert not errors and h._port_is_free(port)

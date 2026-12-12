@@ -144,6 +144,7 @@ class _PanRuntime:
         self.pan_pids: list[int] = []
         self._owned_processes: list[tuple[int, float, str]] = []
         self._ready = False
+        self._last_health = None
 
     @property
     def base_url(self) -> str:
@@ -152,6 +153,7 @@ class _PanRuntime:
     def start(self):
         assert _port_is_free(PORT), f"isolated port {PORT} is not free"
         self.data_root.mkdir(parents=True, exist_ok=True)
+        self._last_health = None
         env = dict(os.environ)
         existing_pythonpath = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
@@ -184,6 +186,9 @@ class _PanRuntime:
                 label="isolated FastAPI readiness",
             )
         except Exception as exc:
+            diagnostic = self._startup_diagnostic()
+            (self.data_root / 'startup-diagnostic.json').write_text(
+                json.dumps(diagnostic, indent=2), encoding='utf-8')
             details = (self.data_root / "pan.log").read_text(encoding="utf-8", errors="replace")
             trace = self.data_root / 'startup-stacks.txt'
             if trace.exists():
@@ -193,7 +198,8 @@ class _PanRuntime:
                 self.stop()
             except Exception as cleanup:
                 raise ExceptionGroup('Isolated startup and owned cleanup failed', [exc, cleanup]) from exc
-            raise AssertionError(f"isolated server failed to start:\n{details[-8000:]}") from exc
+            raise AssertionError(f"isolated server failed to start:\n"
+                                 f"Owned startup diagnostic: {json.dumps(diagnostic)}\n{details[-8000:]}") from exc
         finally:
             log.close()
         self._capture_owned_processes()
@@ -235,9 +241,36 @@ class _PanRuntime:
                 self.base_url + "/api/health", timeout=0.5,
                 trust_env=False, verify=False,
             )
+            self._last_health = {'status': response.status_code}
+            try:
+                error = response.json().get('error', {})
+                if isinstance(error, dict):
+                    self._last_health.update({key: error.get(key) for key in ('code', 'reason')})
+            except ValueError:
+                self._last_health['invalidJSON'] = True
             return response.status_code == 200
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            self._last_health = {'transportError': type(exc).__name__}
             return False
+
+    def _startup_diagnostic(self):
+        """Fixed fields only: never persist response bodies, argv or credentials."""
+        import sqlite3
+        result = {'health': self._last_health,
+                  'popenPid': self.process.pid if self.process else None,
+                  'exitCode': self.process.poll() if self.process else None,
+                  'ownedProcesses': [{'pid': pid, 'createdAt': born}
+                                     for pid, born, _ in self._owned_processes]}
+        path = self.data_root / 'job-runtime-owner.sqlite3'
+        if path.exists():
+            try:
+                with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.5) as db:
+                    result['owner'] = db.execute('SELECT epoch,state FROM owner WHERE singleton=1').fetchone()
+                    result['leasePrefixes'] = [row[0].split(':')[0]
+                                               for row in db.execute('SELECT id FROM legacy_leases')]
+            except sqlite3.Error as exc:
+                result['ownerReadError'] = type(exc).__name__
+        return result
 
     def stop(self):
         self._capture_owned_processes()
