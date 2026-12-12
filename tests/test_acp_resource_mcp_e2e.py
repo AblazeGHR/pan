@@ -14,26 +14,26 @@ from tests import test_real_queue_http_e2e as h
 def _assert_secret_absent(data, secret):
     """Read one opened identity, including the stable successor of a temp file."""
     sessions = data / 'sessions'
-    def scan(path):
+    def scan(path, *, authoritative=False):
         with path.open('rb') as stream:
-            if os.fstat(stream.fileno()).st_size < 1024 * 1024:
+            if authoritative or os.fstat(stream.fileno()).st_size < 1024 * 1024:
                 assert secret.encode() not in stream.read(), path.name
     # These authoritative documents must always be readable, with no exception
     # for a permission error or a missing stable Session record.
     for path in sessions.glob('*.json'):
-        scan(path)
+        scan(path, authoritative=True)
     for path in data.rglob('*'):
         if path.is_dir():
             continue
         try:
-            scan(path)
+            scan(path, authoritative=path.parent == sessions and path.suffix == '.json')
         except FileNotFoundError:
             # Session.save uses exactly <id>.json.tmp -> <id>.json. Opening
             # after that replace is safe only when its stable successor can
             # itself be opened and checked. Other disappearing files fail.
             if path.parent != sessions or not path.name.endswith('.json.tmp'):
                 raise
-            scan(path.with_suffix(''))
+            scan(path.with_suffix(''), authoritative=True)
         except PermissionError:
             # These two exact profile ownership locks use OS byte-range locks.
             # Other permission errors remain failures, including stable JSON.
@@ -81,6 +81,42 @@ def test_private_evidence_scan_atomic_replacement(tmp_path, monkeypatch, case):
             _assert_secret_absent(data, 'synthetic-only-value')
     else:
         _assert_secret_absent(data, 'synthetic-only-value')
+
+
+@pytest.mark.parametrize('replacement', [False, True])
+def test_private_evidence_scan_large_authoritative_session(tmp_path, monkeypatch, replacement):
+    from pathlib import Path
+    data = tmp_path / 'data'
+    sessions = data / 'sessions'
+    sessions.mkdir(parents=True)
+    secret = 'synthetic-only-value'
+    large = json.dumps({'padding': ' ' * (1024 * 1024 + 1), 'credential': secret}).encode()
+    stable, pending = sessions / 'session.json', sessions / 'session.json.tmp'
+    stable.write_bytes(b'clean' if replacement else large)
+    if replacement:
+        pending.write_bytes(large)
+        original = Path.open
+        def raced_open(path, *args, **kwargs):
+            if path == pending:
+                pending.replace(stable)
+            return original(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'open', raced_open)
+    with pytest.raises(AssertionError, match='session.json'):
+        _assert_secret_absent(data, secret)
+
+
+@pytest.mark.parametrize('size', [1024 * 1024 - 1, 1024 * 1024, 1024 * 1024 + 1])
+def test_private_evidence_scan_peripheral_size_limit(tmp_path, size):
+    # Preserve the original perimeter threshold; it never limited Session JSON.
+    data = tmp_path / 'data'
+    data.mkdir()
+    secret = 'synthetic-only-value'
+    (data / 'large.bin').write_bytes(b' ' * (size - len(secret)) + secret.encode())
+    if size < 1024 * 1024:
+        with pytest.raises(AssertionError, match='large.bin'):
+            _assert_secret_absent(data, secret)
+    else:
+        _assert_secret_absent(data, secret)
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='ACP transport is Windows-only')

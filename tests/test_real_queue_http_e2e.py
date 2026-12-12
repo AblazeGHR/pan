@@ -186,18 +186,26 @@ class _PanRuntime:
                 label="isolated FastAPI readiness",
             )
         except Exception as exc:
-            diagnostic = self._startup_diagnostic()
-            (self.data_root / 'startup-diagnostic.json').write_text(
-                json.dumps(diagnostic, indent=2), encoding='utf-8')
-            details = (self.data_root / "pan.log").read_text(encoding="utf-8", errors="replace")
-            trace = self.data_root / 'startup-stacks.txt'
-            if trace.exists():
-                details += '\nStartup stacks:\n' + trace.read_text(encoding='utf-8', errors='replace')
-            self._capture_owned_processes()
+            diagnostic, details, secondary = None, '', []
             try:
-                self.stop()
-            except Exception as cleanup:
-                raise ExceptionGroup('Isolated startup and owned cleanup failed', [exc, cleanup]) from exc
+                diagnostic = self._startup_diagnostic()
+                (self.data_root / 'startup-diagnostic.json').write_text(
+                    json.dumps(diagnostic, indent=2), encoding='utf-8')
+                details = (self.data_root / "pan.log").read_text(encoding="utf-8", errors="replace")
+                trace = self.data_root / 'startup-stacks.txt'
+                if trace.exists():
+                    details += '\nStartup stacks:\n' + trace.read_text(encoding='utf-8', errors='replace')
+            except Exception as diagnostic_error:
+                secondary.append(diagnostic_error)
+            finally:
+                # Diagnostics must never be a prerequisite for owned cleanup.
+                try:
+                    self.stop()
+                except Exception as cleanup:
+                    secondary.append(cleanup)
+            if secondary:
+                raise ExceptionGroup('Isolated startup, diagnostic or owned cleanup failed',
+                                     [exc, *secondary]) from exc
             raise AssertionError(f"isolated server failed to start:\n"
                                  f"Owned startup diagnostic: {json.dumps(diagnostic)}\n{details[-8000:]}") from exc
         finally:
@@ -243,7 +251,8 @@ class _PanRuntime:
             )
             self._last_health = {'status': response.status_code}
             try:
-                error = response.json().get('error', {})
+                body = response.json()
+                error = body.get('error', {}) if isinstance(body, dict) else None
                 if isinstance(error, dict):
                     self._last_health.update({key: error.get(key) for key in ('code', 'reason')})
             except ValueError:
