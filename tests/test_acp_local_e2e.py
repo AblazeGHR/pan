@@ -70,6 +70,15 @@ def test_local_stdio_two_turns(tmp_path, monkeypatch):
     initialize(data, 'editor', 'default', workspace)
     initialize(data, 'other', 'default', workspace)
     runtime = h._PanRuntime(data)
+    # The normal owned stop endpoint has the same administrator boundary as
+    # other HTTP writes. Supply the already-provisioned identity so restart
+    # exercises a completed shutdown rather than an unauthenticated hard kill.
+    runtime.auth_headers = {'Authorization': 'Bearer ' + admin_token}
+    def assert_owner_closed():
+        import sqlite3
+        with sqlite3.connect((data / 'job-runtime-owner.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
+            assert db.execute('SELECT state FROM owner WHERE singleton=1').fetchone() == ('closed',)
+            assert db.execute('SELECT COUNT(*) FROM legacy_leases').fetchone()[0] == 0
     child = None
     try:
         runtime.start()
@@ -145,6 +154,7 @@ def test_local_stdio_two_turns(tmp_path, monkeypatch):
         assert terminal['status'] == 'done' and terminal['executionSeq'] > 0
         assert 'result' not in terminal
         runtime.stop()
+        assert_owner_closed()
         runtime.start()
         assert recovered() == terminal
         # Output was not durably acknowledged across the service restart;
@@ -170,6 +180,7 @@ def test_local_stdio_two_turns(tmp_path, monkeypatch):
         assert request(data, 'editor', 'poll', {'handle':cancel_handle, 'turnId':'withdraw', 'cursor':0})['status'] == 'cancelled'
         assert not h._received(runtime, cwd=str(workspace), text='not-delivered')
         runtime.stop()
+        assert_owner_closed()
         runtime.start()
         assert request(data, 'editor', 'recover', {'handle':cancel_handle, 'turnId':'withdraw'})['state'] == 'withdrawn'
         assert request(data, 'editor', 'recover', {'handle':cancel_handle, 'turnId':'warmup'})['status'] == 'done'
@@ -197,4 +208,5 @@ def test_local_stdio_two_turns(tmp_path, monkeypatch):
             child.stdin.close()
             child.wait(timeout=10)
         runtime.stop()
+    assert_owner_closed()
     assert h._port_is_free(port)

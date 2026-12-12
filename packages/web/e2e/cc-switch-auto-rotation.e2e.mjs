@@ -19,6 +19,16 @@ const interactions = [];
 async function verifyAccountDragging(context) {
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
+  // Keep the real global CLI warning visible on every machine. It is an
+  // independent alert and must not satisfy or obscure panel write errors.
+  await page.route(`${base}/api/cli/status`, route => route.fulfill({ json: {
+    adapters: [{ name: 'synthetic-missing', label: 'Synthetic missing CLI',
+      available: false, command: [], missing: ['synthetic-missing'], hint: '' }],
+    available: [], hasAvailable: false,
+  } }));
+  const cliWarning = page.getByRole('alert').filter({
+    has: page.getByRole('button', { name: '关闭 CLI 提示', exact: true }),
+  });
   const actionBase = `${base}/api/plugins/cc-switch-bridge/panels/accounts/actions/`;
   const result = await context.request.post(actionBase + 'list', { headers: { Origin: base }, data: { arguments: { app: 'codex' } } });
   const seed = (await result.json()).structuredContent;
@@ -67,6 +77,7 @@ async function verifyAccountDragging(context) {
   try {
     await page.setViewportSize({ width: 1100, height: 850 });
     await page.goto(`${base}/react/plugins/cc-switch-bridge/accounts`);
+    await expect(cliWarning).toContainText('Synthetic missing CLI');
     await expect(rows).toHaveCount(28);
     await expect(handle(0)).toBeEnabled();
     let x = await begin(0);
@@ -131,7 +142,12 @@ async function verifyAccountDragging(context) {
       failure = code;
       const confirmed = state.providers.map(p => p.id);
       x = await begin(0); await moveTo(x, 1, true); await page.mouse.up();
-      await expect(page.getByRole('alert')).toContainText(code); await clean();
+      const panelAlert = scrollport.getByRole('alert');
+      await expect(panelAlert).toHaveCount(1);
+      await expect(panelAlert).toContainText(code);
+      await expect(cliWarning).toBeVisible();
+      await expect(page.getByRole('alert')).toHaveCount(2);
+      await clean();
       assert.deepEqual(await rows.getByRole('heading').allTextContents(), state.providers.map(p => p.name));
       assert.deepEqual(state.providers.map(p => p.id), confirmed);
       if (code === 'outcome_unknown') {
