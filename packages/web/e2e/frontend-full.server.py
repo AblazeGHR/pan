@@ -19,7 +19,25 @@ from packages.core.adapters.cbc import adapter as cbc_module
 from packages.core import session as sessions
 from packages.core import worker as worker_module
 
+# Let actual WS deltas overtake the initial authoritative snapshot, as can
+# happen while its history read waits on I/O. No frames or identities are
+# manufactured and the transport keeps its real delivery cursor ordering.
+if os.environ.get('PAN_E2E_TRANSCRIPT_REFRESH') == '1':
+    from packages.web import server as refresh_server
+    _send_refresh_snapshot = refresh_server._send_resync_snapshot
+
+    async def _delayed_refresh_snapshot(*args, **kwargs):
+        await asyncio.sleep(float(os.environ.get('PAN_E2E_REFRESH_SNAPSHOT_DELAY', '0')))
+        return await _send_refresh_snapshot(*args, **kwargs)
+
+    refresh_server._send_resync_snapshot = _delayed_refresh_snapshot
+
 CLI = str(ROOT / 'tests/support/frontend_stream_cli.py')
+if os.environ.get('PAN_E2E_TRANSCRIPT_REFRESH') == '1':
+    # Only the disposable transcript harness opts in. Exercise normal login,
+    # including WS Cookie authentication, without changing product auth.
+    from packages.automation.auth import UserAuth
+    UserAuth(fixture.RUNTIME / 'automation').initialize('transcript-fixture-password-20261215')
 CbcAdapter._resolve_cbc_argv = lambda self: [sys.executable, '-u', CLI]
 ClaudeAdapter._resolve_claude_argv = lambda self: [sys.executable, '-u', CLI, '--claude']
 CodexAdapter.base_args = lambda self: [sys.executable, '-u', CLI, '--codex']

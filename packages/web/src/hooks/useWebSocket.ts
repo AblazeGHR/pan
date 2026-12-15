@@ -1572,6 +1572,9 @@ function appendEvent(sessionId: string, event: StreamEvent['event'], meta: Strea
     replayed: meta.replayed === true,
     turnId: event.turn_id,
     itemId: event.item_id !== undefined ? String(event.item_id) : undefined,
+    finalItemId: event.final && event.item_id !== undefined
+      && extractBlocks(event).some(block => block.role === 'assistant')
+      ? String(event.item_id) : undefined,
     streamText: event.delta && typeof event.stream_text === 'string'
       ? event.stream_text
       : undefined,
@@ -1610,7 +1613,16 @@ function appendEvent(sessionId: string, event: StreamEvent['event'], meta: Strea
   }
   if (event.final) {
     const blocks = extractBlocks(event);
-    markCompletedLiveRows(messages.filter(row => blocks.some(block => block.role === row.role && block.content === row.content)));
+    const prior = new Set(before);
+    // Explicit items (including a resolved delta/completion alias) must not
+    // mark a same-content sibling complete. Id-less envelopes retain their
+    // existing task-local block compatibility path.
+    const completed = messages.filter(row => event.item_id !== undefined
+      ? row.nativeItemId === String(event.item_id)
+        || (!prior.has(row) && blocks.some(block => block.role === row.role))
+      : blocks.some(block => block.role === row.role && block.content === row.content));
+    markCompletedLiveRows(completed);
+    scope.finalItemId = completed.findLast(row => row.role === 'assistant')?.nativeItemId;
   }
   const accepted = store.applyLiveStream(sessionId, messages, scope);
   return accepted;

@@ -568,6 +568,7 @@ function mergeTerminalIdentity(
 }
 
 export interface LiveStreamBuffer {
+  serverEpoch?: string;
   workerId?: string;
   generation?: number;
   taskSeq?: number;
@@ -576,6 +577,8 @@ export interface LiveStreamBuffer {
   replayed?: boolean;
   turnId?: string;
   itemId?: string;
+  /** Explicit item in the latest completed assistant envelope of this task. */
+  finalItemId?: string;
   streamText?: string;
   /** Identity of the task this buffer belongs to; scopes id-less block slots. */
   taskKey?: string;
@@ -625,6 +628,7 @@ export interface SessionTranscript {
     epoch: string;
     revision: number;
     precedingRevision?: number;
+    historyTerminalId?: string;
     finalRow: Message;
   }>;
 }
@@ -717,6 +721,8 @@ export interface LiveStreamMeta {
   replayed?: boolean;
   turnId?: string;
   itemId?: string;
+  /** Item identity of a completed assistant envelope, scoped to this task. */
+  finalItemId?: string;
   streamText?: string;
 }
 
@@ -1091,6 +1097,11 @@ function normalizedToolContent(content: string): string | undefined {
 
 function runtimeRowCompatible(runtimeRow: Message, durableRow: Message): boolean {
   if (runtimeRow.role !== durableRow.role) return false;
+  // Equal bodies cannot bridge two explicitly different provider items.
+  if (runtimeRow.nativeItemId && durableRow.nativeItemId
+      && runtimeRow.nativeItemId !== durableRow.nativeItemId) return false;
+  if (runtimeRow.blockId && durableRow.blockId
+      && runtimeRow.blockId !== durableRow.blockId) return false;
   if (runtimeRow.content === durableRow.content) return true;
   // Tool content is a display projection of structured JSON input. Providers
   // serialize the same object with different whitespace/Unicode escaping, so
@@ -1246,10 +1257,23 @@ function convergeCompletedRuns(transcript: SessionTranscript): SessionTranscript
       // Without either proof retain the runtime (including paginated tails).
       const last = window.rows.get(end - 1);
       const finalIds = explicitIdentityOf(run.finalRow);
-      if (!last || last.role !== 'assistant' || !finalIds.length
-          || !explicitIdentityOf(last).some(id => finalIds.includes(id))) return true;
+      let finalOffset = end - 1;
+      if (last?.kind === 'terminal' && last.messageId === run.historyTerminalId
+          && last.terminal?.status === 'done' && last.terminal.anchorMessageId) {
+        // Current history ends with a durable terminal, not the assistant.
+        // Its exact result-referenced ID and anchor bind the final native
+        // item without inferring a match from body text or list position.
+        const anchors = [...window.rows.entries()].filter(([offset, row]) =>
+          offset >= window.start! && offset < end - 1
+          && row.role === 'assistant' && row.messageId === last.terminal!.anchorMessageId);
+        if (anchors.length !== 1) return true;
+        finalOffset = anchors[0]![0];
+      }
+      const final = window.rows.get(finalOffset);
+      if (!final || final.role !== 'assistant' || !finalIds.length
+          || !explicitIdentityOf(final).some(id => finalIds.includes(id))) return true;
       let boundary: number | undefined;
-      for (let offset = end - 2; offset >= window.start!; offset -= 1) {
+      for (let offset = finalOffset - 1; offset >= window.start!; offset -= 1) {
         const row = window.rows.get(offset);
         if (!row) return true;
         if (row.role === 'user') {
@@ -1269,8 +1293,9 @@ function convergeCompletedRuns(transcript: SessionTranscript): SessionTranscript
     if (!hasFinal) return true;
     if (recoveringBoundary) {
       recoveredAnchorOffset = Math.max(recoveredAnchorOffset, end);
-      loadedIdentities ??= new Set([...window.rows.values()].flatMap(row =>
-        explicitIdentityOf(row).map(id => `${row.role}\0${id}`)));
+      loadedIdentities = new Set([...window.rows.entries()].flatMap(([offset, row]) =>
+        offset >= start && offset < end
+          ? explicitIdentityOf(row).map(id => `${row.role}\0${id}`) : []));
       const prefix = `slot:${run.taskKey}:`;
       let unrepresented = false;
       for (const row of transcript.runtime) {
@@ -3164,6 +3189,18 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (!epoch) return;
     set((s) => {
       if (s.serverEpoch === epoch) return s;
+      // A cold socket may deliver scoped live frames before its first
+      // snapshot. Learning their already-declared epoch is not a restart.
+      // Unknown or conflicting provenance still takes the retirement path.
+      if (s.serverEpoch === null
+          && Object.values(s.liveStreamBuffers).every(buffer => buffer.serverEpoch === epoch)
+          && Object.values(s.terminalWatermarks).every(mark => mark.serverEpoch === epoch)) {
+        return {
+          serverEpoch: epoch,
+          sessionTranscripts: Object.fromEntries(Object.entries(s.sessionTranscripts)
+            .map(([id, transcript]) => [id, { ...transcript, serverEpoch: epoch }])),
+        };
+      }
       // A process restart invalidates runtime-only watermarks and transient
       // live buffers. Durable history, queue projections, and drafts remain.
       const runtimeMessages = Object.values(s.liveStreamBuffers).flatMap(
@@ -3485,6 +3522,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       }
       const buffer: LiveStreamBuffer = {
         ...meta,
+        finalItemId: meta.finalItemId ?? (!replacing ? previous?.finalItemId : undefined),
         taskKey,
         historyStartOffset: replacing ? Math.max(base.window.total, base.anchorOffset)
           : previous?.historyStartOffset ?? base.anchorOffset,
@@ -3613,10 +3651,18 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           && s.currentMessages.some((row) => row.nativeItemId === markerId))
       )) return s;
       const liveMessages = previousBuffer?.messages ?? [];
-      // The protocol-referenced final block is the last assistant block *of this
-      // task's own live rows* — never "the last assistant anywhere".
+      // Native completion order can differ from the items' reserved display
+      // order. Use the last completed item's identity, while an unfinished
+      // later assistant still owns a result if its completion was missed.
+      // Legacy/id-less streams keep their task-local last-assistant rule.
       let finalSlot = -1;
-      for (let index = liveMessages.length - 1; index >= 0; index -= 1) {
+      if (previousBuffer?.finalItemId) {
+        finalSlot = liveMessages.findLastIndex(message => message.role === 'assistant'
+          && message.nativeItemId === previousBuffer.finalItemId);
+        if (liveMessages.slice(finalSlot + 1).some(message =>
+          message.role === 'assistant' && !completedLiveRows.has(message))) finalSlot = -1;
+      }
+      for (let index = liveMessages.length - 1; finalSlot < 0 && index >= 0; index -= 1) {
         if (liveMessages[index]!.role === 'assistant') {
           finalSlot = index;
           break;
@@ -3641,6 +3687,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           appendedResult = true;
         }
       }
+      const finalResultRow = finalSlot >= 0 ? finalized[finalSlot] : finalized.at(-1);
       // Codex plan/diff are live turn summaries and never durable history
       // rows. Their own terminal is sufficient proof to retire them; waiting
       // for complete older history can strand them behind the DONE marker.
@@ -3748,7 +3795,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (previousBuffer?.taskKey && hasResult && coverage.historyEpoch
           && Number.isSafeInteger(coverage.historyRevision)
           && previousBuffer.historyStartOffset !== undefined) {
-        const finalRow = finalized.findLast(row => row.role === 'assistant');
+        const finalRow = finalResultRow;
         if (finalRow?.role === 'assistant') {
           nextTranscript = {
             ...nextTranscript,
@@ -3757,6 +3804,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
               start: previousBuffer.historyStartOffset,
               epoch: coverage.historyEpoch,
               revision: coverage.historyRevision!,
+              historyTerminalId: event.historyTerminalId,
               ...(terminal?.historyEpoch === coverage.historyEpoch
                 && typeof terminal.historyRevision === 'number'
                 && terminal.historyRevision < coverage.historyRevision!

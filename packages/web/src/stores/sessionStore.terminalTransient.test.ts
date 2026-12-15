@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { useSessionStore } from './sessionStore';
+import { useSessionStore, markCompletedLiveRows } from './sessionStore';
 import type { Message, Session } from '@/types';
 
 vi.mock('@/services/api', async (original) => ({
@@ -140,6 +140,69 @@ beforeEach(() => {
   });
   useSessionStore.getState().applyHistoryPage('A', page(initial, 1));
 });
+
+it('keeps live text when the first server epoch snapshot trails a cold-start delta', () => {
+  const store = useSessionStore.getState;
+  useSessionStore.setState({ serverEpoch: null });
+  store().applyLiveStream('A', [row('assistant', 'visible prefix', 'body')], {
+    ...meta, serverEpoch: 'server',
+  });
+  expect(store().currentMessages.some(m => m.content === 'visible prefix')).toBe(true);
+  store().acceptServerEpoch('server');
+  expect(store().currentMessages.some(m => m.content === 'visible prefix')).toBe(true);
+  store().applyHistoryPage('A', page(initial, 1));
+  expect(store().currentMessages.some(m => m.content === 'visible prefix')).toBe(true);
+  store().applyLiveStream('A', [row('assistant', 'visible prefix continues', 'body')], {
+    ...meta, serverEpoch: 'server',
+  });
+  expect(store().currentMessages.filter(m => m.nativeItemId === 'body').map(m => m.content))
+    .toEqual(['visible prefix continues']);
+});
+
+it('does not consume a same-content canonical sibling with a different native identity', () => {
+  const store = useSessionStore.getState;
+  store().applyLiveStream('A', [row('assistant', 'same body', 'live-one')], meta);
+  store().applyHistoryPage('A', page([...initial, row('assistant', 'same body', 'durable-other')], 2));
+  expect(store().currentMessages.filter(m => m.content === 'same body').map(m => m.nativeItemId))
+    .toEqual(['durable-other', 'live-one']);
+});
+
+it.each(['matched', 'wrong-terminal', 'missing-anchor', 'stale'] as const)(
+  'converges a cold task through its persisted terminal anchor only with complete proof (%s)', proof => {
+    const store = useSessionStore.getState;
+    useSessionStore.setState({ sessions: store().sessions.map(s => ({ ...s, history: [], historyTotal: 0 })),
+      currentMessages: [], sessionTranscripts: {}, liveStreamBuffers: {} });
+    store().applyWorkerStatus('A', 'running', meta);
+    store().applyHistoryPage('A', { ...page(initial, 1), start: 5000, total: 5001, hasMore: true });
+    const body = { ...row('assistant', 'final answer', 'body'), messageId: 'pan:body' };
+    const reasoning = row('thinking', 'real reasoning', 'thought');
+    const sameA = row('assistant', 'same body', 'same-a');
+    const sameB = row('assistant', 'same body', 'same-b');
+    const live = [row('assistant', 'prefix', 'body'), row('thinking', '', 'orphan'), reasoning, sameA, sameB];
+    markCompletedLiveRows([sameA, sameB]);
+    store().applyLiveStream('A', live, { ...meta, finalItemId: 'body' });
+    store().reconcileWorkerResult('A', { result: 'final answer', status: 'done',
+      historyTerminalId: proof === 'wrong-terminal' ? 'pan:other-terminal' : 'pan:terminal',
+      terminalCoverage: { historyEpoch: 'epoch', historyRevision: 7 } }, meta);
+    const terminal: Message = { role: 'system', content: '', kind: 'terminal', messageId: 'pan:terminal',
+      terminal: { eventId: 'terminal-event', terminalKey: 'terminal-key', status: 'done',
+        occurredAt: '2026-12-15T00:00:00Z', order: 1,
+        anchorMessageId: proof === 'missing-anchor' ? 'pan:unloaded' : 'pan:body',
+        taskSeq: 1, taskId: null, executionSeq: null, workerId: 'worker-a', generation: 1 } };
+    const history = [...initial, reasoning, sameA, { ...sameA }, sameB, body, terminal];
+    store().applyHistoryPage('A', { ...page(history, proof === 'stale' ? 6 : 7),
+      start: 5000, total: 5007, hasMore: true });
+    if (proof === 'matched') {
+      expect(store().currentMessages.map(m => [m.role, m.content, m.nativeItemId]))
+        .toEqual(history.map(m => [m.role, m.content, m.nativeItemId]));
+      expect(store().sessionTranscripts.A!.completedRuns).toHaveLength(0);
+      expect(store().sessionTranscripts.A!.runtime).toHaveLength(0);
+    } else {
+      expect(store().sessionTranscripts.A!.completedRuns).toHaveLength(1);
+      expect(store().sessionTranscripts.A!.runtime.some(m => m.nativeItemId === 'orphan')).toBe(true);
+    }
+  },
+);
 
 it.each([false, true])(
   'removes non-durable blocks only after final task history is loaded (page before done=%s)',

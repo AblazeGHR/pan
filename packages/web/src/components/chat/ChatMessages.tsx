@@ -291,7 +291,8 @@ export const ChatMessages = forwardRef<ChatMessagesHandle, ChatMessagesProps>(fu
       showMetaAgent,
       showTaskAgent,
       showQQ,
-    });
+    }).filter(message => message.role !== 'thinking' || message.content.trim()
+      || message.parts?.some(part => part.type !== 'text' || part.text.trim()));
     if (!searchTargetMessageId) return filtered;
 
     // Search is intentionally broader than the display-prefix filters. Keep

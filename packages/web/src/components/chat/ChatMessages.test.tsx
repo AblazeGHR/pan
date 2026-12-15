@@ -1806,6 +1806,18 @@ describe('ChatMessages scroll positioning', () => {
       .toEqual(['0']);
   });
 
+  it('hides empty thinking placeholders but renders their later content without removing store identities', () => {
+    const empty: Message = { role: 'thinking', content: '', nativeItemId: 'empty-to-real' };
+    useSessionStore.setState({ currentSessionId: 's1', currentMessages: [empty] });
+    m.setVirtualItems([{ index: 0, start: 0, size: 120 }]);
+    render(<ChatMessages />);
+    expect(screen.queryByRole('button', { name: 'thinking' })).toBeNull();
+    expect(useSessionStore.getState().currentMessages).toEqual([empty]);
+    act(() => useSessionStore.setState({ currentMessages: [{ ...empty, content: 'real reasoning' }] }));
+    fireEvent.click(screen.getByRole('button', { name: 'thinking' }));
+    expect(screen.getByText('real reasoning')).toBeTruthy();
+  });
+
   it('keeps an expanded thinking group and its virtual row while adjacent thinking streams in', () => {
     const first: Message = {
       role: 'thinking',

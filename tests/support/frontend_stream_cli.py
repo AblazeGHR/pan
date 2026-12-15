@@ -82,6 +82,45 @@ def main():
             emit({'type': 'result', 'result': f'answer:{label}', 'is_error': False})
             continue
         turn = f'turn:{label}'
+        if label == 'transcript-refresh':
+            runtime = Path(os.environ['PAN_E2E_RUNTIME'])
+
+            def gate(stage):
+                (runtime / f'refresh-{stage}-ready').write_text('ready', encoding='utf-8')
+                while not (runtime / f'refresh-{stage}-release').exists():
+                    time.sleep(.01)
+
+            def publish(body):
+                emit({'type': 'content.part', 'role': 'assistant', 'delta': True,
+                      'item_id': 'refresh-body', 'turn_id': turn,
+                      'part': {'type': 'text', 'text': body}, 'stream_text': body})
+
+            publish('REFRESH visible prefix')
+            gate('prefix')
+            publish('REFRESH visible prefix growing 0')
+            gate('resumed')
+            for index in range(1, 24):
+                publish(f'REFRESH visible prefix growing {index}')
+                time.sleep(.05)
+            gate('growth')
+            # Empty native reasoning items are forwarded live, but the real
+            # Codex adapter excludes them from its durable history projection.
+            for index in range(16):
+                emit({'type': 'thinking', 'content': '', 'final': True,
+                      'item_id': f'empty:{index}', 'turn_id': turn})
+            gate('empty')
+            emit({'type': 'thinking', 'content': 'placeholder became real reasoning',
+                  'final': True, 'item_id': 'empty:0', 'turn_id': turn})
+            for identity in ['same-a', 'same-a', 'same-b']:
+                emit({'type': 'assistant', 'final': True, 'item_id': identity,
+                      'turn_id': turn, 'message': {'content': [
+                          {'type': 'text', 'text': 'legitimate identical reply'}]}})
+            gate('final')
+            answer = 'REFRESH visible prefix growing 23 completed'
+            emit({'type': 'assistant', 'final': True, 'item_id': 'refresh-body',
+                  'turn_id': turn, 'message': {'content': [{'type': 'text', 'text': answer}]}})
+            emit({'type': 'result', 'result': answer, 'is_error': False})
+            continue
         if label.startswith('codex-aggregate-ghost-'):
             runtime = Path(os.environ['PAN_E2E_RUNTIME'])
             emit({'type': 'assistant', 'final': True, 'item_id': f'tool:{label}', 'turn_id': turn,

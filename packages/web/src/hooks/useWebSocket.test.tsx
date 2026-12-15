@@ -206,6 +206,46 @@ describe('useWebSocket worker.result wiring', () => {
     vi.useRealTimers();
   });
 
+  it('finalizes the last completed native item rather than overwriting a later-positioned sibling', () => {
+    apiMock.fetchSessionHistory.mockImplementation(() => new Promise(() => {}));
+    renderHook(() => useWebSocket());
+    const scope = { sessionId: 'A', workerId: 'w1', generation: 1, taskSeq: 1, executionSeq: 1 };
+    const emit = (item: string, text: string, final: boolean) => act(() => wsMock.trigger('worker.stream', {
+      type: 'worker.stream', ...scope, event: { type: 'assistant', item_id: item,
+        turn_id: 'native-result-turn', content: text, ...(final ? { final: true } : { delta: true, stream_text: text }) },
+    }));
+    emit('body', 'prefix', false);
+    emit('sibling-a', 'identical legitimate body', true);
+    emit('sibling-b', 'identical legitimate body', true);
+    emit('body', 'complete answer', true);
+    act(() => wsMock.trigger('worker.result', { type: 'worker.result', ...scope,
+      result: 'complete answer', status: 'done',
+      terminalCoverage: { historyEpoch: 'native-results', historyRevision: 4 } }));
+    expect(useSessionStore.getState().currentMessages.filter(m => m.role === 'assistant')
+      .map(m => [m.nativeItemId, m.content])).toEqual([
+      ['body', 'complete answer'], ['sibling-a', 'identical legitimate body'], ['sibling-b', 'identical legitimate body'],
+    ]);
+  });
+
+  it('retains a later unfinished native item as the result target after an earlier item completes', () => {
+    apiMock.fetchSessionHistory.mockImplementation(() => new Promise(() => {}));
+    renderHook(() => useWebSocket());
+    const scope = { sessionId: 'A', workerId: 'w1', generation: 1, taskSeq: 1, executionSeq: 1 };
+    const emit = (item: string, text: string, final: boolean) => act(() => wsMock.trigger('worker.stream', {
+      type: 'worker.stream', ...scope, event: { type: 'assistant', item_id: item,
+        turn_id: 'unfinished-result-turn', content: text, ...(final ? { final: true } : { delta: true, stream_text: text }) },
+    }));
+    emit('body', 'prefix', false);
+    emit('tail', 'unfinished', false);
+    emit('body', 'complete earlier item', true);
+    act(() => wsMock.trigger('worker.result', { type: 'worker.result', ...scope,
+      result: 'complete tail', status: 'done' }));
+    expect(useSessionStore.getState().currentMessages.filter(m => m.role === 'assistant')
+      .map(m => [m.nativeItemId, m.content])).toEqual([
+      ['body', 'complete earlier item'], ['tail', 'complete tail'],
+    ]);
+  });
+
   it('coalesces visible, focus, and pageshow into one authoritative recovery', async () => {
     vi.useFakeTimers();
     apiMock.fetchSessions.mockResolvedValue([
