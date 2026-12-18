@@ -278,7 +278,9 @@ def choose(snapshot, now, priorities=None, fallback_filters=None):
                     or type(reset) not in (int, float) or not math.isfinite(reset) or reset <= now):
                 return {"decision": "unknown"}
     current = snapshot.get("currentAccountId")
-    if current not in seen:
+    # Only the rotation-specific sampler sets this for a catalog-proven source.
+    if current not in seen and not (snapshot.get('currentHidden') is True
+                                    and isinstance(current, str) and current):
         return {"decision": "unknown"}
     usable = [r for r in rows if all(r[k]["usedPercent"] < 100 for k in ("fiveHour", "week"))]
     if any(r["id"] == current for r in usable):
@@ -523,7 +525,7 @@ def inspect_quota(ledger, bridge, now=time.time, fallback_filters=None):
         return {"decision": "wait", "until": min(b["quotaDecision"]["until"] for b in waiting)}
     gates = bridge.settings.gates("codex")
     disabled = {pid for pid, value in gates.items() if value}
-    _, snapshot = sample(bridge, disabled, now, time.monotonic() + 30)
+    _, snapshot = sample(bridge, disabled, now, time.monotonic() + 30, True)
     priorities = bridge.settings.priorities('codex') if hasattr(bridge.settings, 'priorities') else {}
     decision = choose(snapshot, now(), priorities, filters)
     for batch in ledger.data["batches"]:

@@ -55,7 +55,7 @@ def window_sample(value,provider_id,now):
             'receivedAt':now,'source':'cc-switch-provider-quota','providerUpdatedAt':None,**result}
 
 
-def sample(bridge,disabled,clock,deadline):
+def sample(bridge,disabled,clock,deadline,allow_hidden_current=False):
     """One bounded sample, reads outside all policy/business locks. No retry."""
     started=time.monotonic();request_id=uuid.uuid4().hex
     phase='catalog_before';failed=skipped=0
@@ -84,12 +84,16 @@ def sample(bridge,disabled,clock,deadline):
         result['catalogDigest']=hashlib.sha256(json.dumps(before,separators=(',',':')).encode()).hexdigest()
         now=clock();result['observedAt']=now
         selected=[r for r in result['providers'] if r['status']!='disabled']
-        if (current not in official or current in disabled or not selected
+        # Rotation may retain a catalog-proven hidden official source solely for
+        # its expected-current fence; it is never queried or added to accounts.
+        hidden_current = allow_hidden_current and current in disabled and current in official
+        if (current not in official or (current in disabled and not hidden_current) or not selected
                 or any(r['status']!='known' or not 0<=now-r['queriedAt']<=300
                        or any(r[k]['resetsAt']<=now for k in ('fiveHour','week')) for r in selected)):
             result['reason']='provider_windows_unknown_or_current_disabled';return result,unknown
         result.update(status='known',reason=None)
         return result,{'status':'known','identityDomain':DOMAIN,'observedAt':now,
+                       **({'currentHidden':True} if hidden_current else {}),
                        'currentAccountId':current,'accounts':[
                            {'id':r['id'],**{k:{f:r[k][f] for f in ('usedPercent','resetsAt')} for k in ('fiveHour','week')}}
                            for r in selected]}

@@ -13,6 +13,121 @@ from packages.cc_switch_bridge.provider import Bridge, BridgeError
 from test_cc_switch_bridge_gates import FakeCli
 
 
+def test_hidden_current_rotation_sample(tmp_path):
+    import time
+    from packages.automation.quota_provider import sample
+    from tests.test_quota_provider_source import injected
+    _, bridge, _, _, calls, now = injected(tmp_path)
+    result, snapshot = sample(bridge, {'p-a'}, lambda: now, time.monotonic() + 8, True)
+    assert result['status'] == snapshot['status'] == 'known'
+    assert [c[4] for c in calls if c[3:4] == ['quota']] == ['p-b']
+    assert rotation.choose(snapshot, now) == {'decision': 'switch', 'provider': 'p-b', 'expected': 'p-a'}
+
+
+def test_hidden_current_reconcile_and_switch_gates(tmp_path):
+    import time
+    from tests.test_quota_provider_source import injected
+    from test_cc_switch_bridge_gates import config
+    _, bridge, listing, quotas, calls, now = injected(tmp_path)
+    read = bridge.runner
+    switches = []
+    def runner(args, json_output=True):
+        if args[3:4] == ['switch']:
+            switches.append(args[4])
+            listing['currentProviderId'] = args[4]
+            return None
+        return read(args)
+    bridge.runner = runner
+    config(bridge, 'p-a', True, 0)
+    ledger = rotation.Ledger(tmp_path / 'ledger.json', True)
+    ledger.data['batches'] = [{'status': 'observed_only', 'workers': {}, 'targets': []}]
+    decision = rotation.inspect_quota(ledger, bridge, lambda: now)
+    assert decision == {'decision': 'switch', 'provider': 'p-b', 'expected': 'p-a'}
+    rotation.reconcile(None, bridge, ledger, now=lambda: now)
+    assert switches == ['p-b'] and listing['currentProviderId'] == 'p-b'
+    assert ledger.data['batches'][0]['switch']['status'] == 'confirmed'
+    assert not any(c[3:5] == ['quota', 'p-a'] for c in calls)
+    with pytest.raises(ValueError):
+        bridge.invoke('auto_switch', {'app': 'codex', 'id': 'p-a', 'expectedCurrentId': 'p-b'})
+    assert switches == ['p-b']
+
+
+@pytest.mark.parametrize('case', ['target_hidden', 'current_changed', 'filtered', 'unknown', 'no_target', 'exhausted'])
+def test_hidden_current_never_switches_without_confirmed_target(tmp_path, case):
+    from tests.test_quota_provider_source import injected
+    from test_cc_switch_bridge_gates import config
+    _, bridge, listing, quotas, calls, now = injected(tmp_path)
+    read = bridge.runner
+    switches = []
+    def runner(args, json_output=True):
+        if args[3:4] == ['switch']:
+            switches.append(args[4])
+            return None
+        return read(args)
+    bridge.runner = runner
+    config(bridge, 'p-a', True, 0)
+    if case == 'no_target':
+        config(bridge, 'p-b', True, 1)
+    if case == 'unknown':
+        quotas['p-b']['available'] = False
+    if case == 'exhausted':
+        quotas['p-b']['result']['quota']['tiers'][0]['utilization'] = 100
+    ledger = rotation.Ledger(tmp_path / 'ledger.json', True)
+    ledger.data['batches'] = [{'status': 'observed_only', 'workers': {}, 'targets': []}]
+    filters = rotation.validate_fallback({'remainingEnabled': True, 'remainingPercent': 99}) if case == 'filtered' else None
+    decision = rotation.inspect_quota(ledger, bridge, lambda: now, filters)
+    if case == 'target_hidden':
+        assert decision['decision'] == 'switch'
+        config(bridge, 'p-b', True, 1)
+    elif case == 'current_changed':
+        assert decision['decision'] == 'switch'
+        listing['currentProviderId'] = 'other'
+    elif case in ('filtered', 'exhausted'):
+        assert decision['decision'] == 'wait'
+    else:
+        assert decision['decision'] == 'unknown'
+    rotation.reconcile(None, bridge, ledger, now=lambda: now)
+    assert switches == []
+    if case == 'current_changed':
+        assert ledger.data['batches'][0]['status'] == 'quota_recheck'
+        rotation.reconcile(None, bridge, ledger, now=lambda: now)
+        assert switches == []
+
+
+def test_hidden_current_sample_is_strict_by_default_and_stable(tmp_path):
+    import time
+    from packages.automation.quota_provider import sample
+    from tests.test_quota_provider_source import injected
+    _, bridge, listing, _, _, now = injected(tmp_path)
+    assert sample(bridge, {'p-a'}, lambda: now, time.monotonic()+8)[1]['status'] == 'unknown'
+    listing['providers'][0]['category'] = 'third_party'
+    assert sample(bridge, {'p-a'}, lambda: now, time.monotonic()+8, True)[1]['status'] == 'unknown'
+    listing['providers'].pop(0)
+    assert sample(bridge, {'p-a'}, lambda: now, time.monotonic()+8, True)[1]['status'] == 'unknown'
+
+    _, bridge, listing, _, _, now = injected(tmp_path / 'changed')
+    original = bridge.runner
+    def changing(args):
+        value = original(args)
+        if args[3:5] == ['quota', 'p-b']:
+            listing['providers'][0]['category'] = 'third_party'
+        return value
+    bridge.runner = changing
+    assert sample(bridge, {'p-a'}, lambda: now, time.monotonic()+8, True)[1]['status'] == 'unknown'
+
+
+def test_hidden_source_absence_requires_proof_and_toggle_is_not_trigger(tmp_path):
+    from test_cc_switch_bridge_gates import config
+    snapshot = fallback_snapshot()
+    snapshot['accounts'].pop(0)
+    assert rotation.choose(snapshot, 100) == {'decision': 'unknown'}
+    c = controller(tmp_path)
+    ledger = rotation.Ledger(tmp_path / 'empty-ledger.json', True)
+    config(c.bridge, 'p-a', True, 0)
+    assert rotation.inspect_quota(ledger, c.bridge, lambda: 100) == {'decision': 'none'}
+    assert not ledger.data['batches']
+
+
 def fallback_snapshot(remaining=40, seconds=2 * 86400 + 18 * 3600, current_used=100):
     return {'status': 'known', 'observedAt': 100, 'currentAccountId': 'a', 'accounts': [
         {'id': 'a', 'fiveHour': {'usedPercent': current_used, 'resetsAt': 1000},
@@ -164,7 +279,7 @@ def test_filter_wait_time_recovery_disabled_candidates_and_unknown_switch(tmp_pa
     c.bridge.invoke('panel_order', {'app': 'codex', 'expectedRevision': 1,
                                    'ids': ['p-c', 'p-b', 'p-a']})
     snapshots = []
-    def sample(bridge, disabled, now, deadline):
+    def sample(bridge, disabled, now, deadline, allow_hidden_current):
         assert disabled == {'p-c'}
         snapshots.append(now())
         return {}, {**snapshot, 'observedAt': now()}

@@ -159,6 +159,22 @@ def test_agent_views_hide_gated_profiles_completely(tmp_path):
     assert bridge.invoke('panel_quota', {'app': 'codex', 'id': 'p-b'})['quota']['available'] is True
 
 
+def test_hidden_current_identity_remains_absent_from_agent_reads_and_writes(tmp_path):
+    cli = FakeCli()
+    bridge = bridge_at(tmp_path, cli)
+    config(bridge, 'p-a', True, 0)
+    view = bridge.invoke('list', {'app': 'codex'})
+    assert view['currentProviderId'] is None
+    assert 'p-a' not in json.dumps(view)
+    for operation in ('quota', 'switch', 'auto_switch'):
+        arguments = {'app': 'codex', 'id': 'p-a'}
+        if operation != 'quota':
+            arguments['expectedCurrentId'] = 'p-a'
+        with pytest.raises(ValueError):
+            bridge.invoke(operation, arguments)
+    assert cli.switches == 0 and cli.queries == []
+
+
 def test_non_manual_switch_refuses_gate_without_fallback_and_never_replays(tmp_path):
     cli = FakeCli()
     bridge = bridge_at(tmp_path, cli)
