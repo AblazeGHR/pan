@@ -116,9 +116,13 @@ describe('dynamic panel shortcut registry', () => {
       'queue.editSelected': 'Alt+Enter',
       'queue.toggleSelectedLock': 'Alt+L',
     };
+    const sessionDefaults: Record<string, string> = {
+      'session.decreaseEffort': 'Alt+,',
+      'session.increaseEffort': 'Alt+.',
+    };
     for (const action of actions) {
       if (action.id.startsWith('session.')) {
-        expect(action.defaultBinding, action.id).toBeNull();
+        expect(action.defaultBinding, action.id).toBe(sessionDefaults[action.id] ?? null);
       }
       if (action.id.startsWith('queue.')) {
         expect(action.defaultBinding, action.id).toBe(queueDefaults[action.id] ?? null);

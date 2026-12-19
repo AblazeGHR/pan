@@ -22,6 +22,26 @@ await fs.mkdir(artifacts, { recursive: true });
 
 const results = [];
 const evidence = {};
+const compareExisting = process.env.PAN_TEST_SHORTCUT_COMPARE === '1';
+const terminalOnly = process.env.PAN_TEST_SHORTCUT_TERMINAL_ONLY === '1';
+evidence.selection = compareExisting ? 'existing cases only for frozen baseline comparison' : 'full suite';
+if (terminalOnly) evidence.selection = 'focused real terminal prerequisite and keyboard guards';
+let authToken = '';
+let browserAuthCookie = null;
+
+// Reuse the real login boundary for the owned fixture; no auth middleware is disabled.
+if (process.env.PAN_TEST_AUTH_PASSWORD) {
+  const response = await fetch(`${baseURL}/api/automation/login`, {
+    method: 'POST',
+    headers: { Origin: baseURL, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: process.env.PAN_TEST_AUTH_PASSWORD }),
+  });
+  if (!response.ok) throw new Error(`Owned fixture login failed: HTTP ${response.status}`);
+  authToken = (await response.json()).token;
+  const cookie = response.headers.get('set-cookie')?.split(';')[0];
+  if (!authToken || !cookie?.startsWith('pan_automation_session=')) throw new Error('Owned fixture login credentials missing');
+  browserAuthCookie = { name: 'pan_automation_session', value: cookie.slice(cookie.indexOf('=') + 1), url: baseURL, httpOnly: true, sameSite: 'Lax' };
+}
 
 async function api(method, apiPath, body) {
   const response = await fetch(baseURL + apiPath, {
@@ -30,6 +50,7 @@ async function api(method, apiPath, body) {
     // does not add Origin automatically, so send the browser-equivalent origin.
     headers: {
       Origin: baseURL,
+      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -99,6 +120,7 @@ async function openPage(browser) {
     deviceScaleFactor: 1,
     permissions: ['clipboard-read', 'clipboard-write'],
   });
+  if (browserAuthCookie) await context.addCookies([browserAuthCookie]);
   const page = await context.newPage();
   page.setDefaultTimeout(12000);
   page.setDefaultNavigationTimeout(20000);
@@ -242,6 +264,8 @@ async function writeResults() {
 }
 
 async function runCase(browser, name, body) {
+  if (terminalOnly && name !== 'avoid IME composer editor and terminal') return;
+  if (compareExisting && (name.startsWith('concrete effort ') || name.startsWith('effort '))) return;
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   let context;
   let page;
@@ -276,7 +300,7 @@ async function runCase(browser, name, body) {
   }
 }
 
-const suffix = Date.now();
+const suffix = process.env.PAN_TEST_FIXTURE_SUFFIX || Date.now();
 const manager = await createSession(`Shortcut-Manager-${suffix}`);
 const target = await createSession(`Shortcut-Target-${suffix}`);
 const other = await createSession(`Shortcut-Other-${suffix}`);
@@ -300,6 +324,221 @@ assert.equal(targetDetail.msgBridgeEnabled, true);
 
 const browser = await chromium.launch({ headless: true });
 try {
+  await runCase(browser, 'concrete effort real settings persistence focus boundaries and rebind', async ({ page }) => {
+    const config = await api('GET', '/api/adapter/config?adapter=cbc');
+    const choices = (config.modelEfforts?.[target.model] ?? config.effortValues)
+      .filter((value) => value && value.trim());
+    assert.ok(choices.length > 1, 'real fixture must expose multiple supported efforts');
+    await api('PATCH', `/api/sessions/${target.id}`, { alwaysThinkingEnabled: true, effort: choices[0] });
+    await reloadApp(page);
+    await selectSession(page, target.name);
+    const select = page.locator('select[title="Effort"]');
+    await waitFor(() => select.inputValue(), (value) => value === choices[0], 5000, 'explicit starting effort');
+    await clearComposer(page);
+    const composer = page.getByTestId('rich-text-composer');
+    await page.keyboard.type('effort draft stays here');
+    const writes = [];
+    page.on('request', (request) => {
+      if (request.method() === 'PATCH' && new URL(request.url()).pathname === `/api/sessions/${target.id}`) {
+        const body = request.postDataJSON();
+        if (Object.hasOwn(body, 'effort')) writes.push(body);
+      }
+    });
+    await page.keyboard.press('Alt+,');
+    await page.waitForTimeout(150);
+    assert.equal(writes.length, 0, 'lower boundary must not save');
+    for (let index = 1; index < choices.length; index++) {
+      await page.keyboard.press('Alt+.');
+      await waitFor(() => select.inputValue(), (value) => value === choices[index], 5000, 'higher effort');
+    }
+    await page.keyboard.press('Alt+.');
+    await page.waitForTimeout(200);
+    assert.equal(writes.length, choices.length - 1, 'upper boundary must not save');
+    assert.equal(await composer.evaluate((node) => document.activeElement === node), true);
+    assert.equal((await composer.innerText()).trim(), 'effort draft stays here');
+    await page.keyboard.down('Alt');
+    await page.keyboard.down(',');
+    await waitFor(() => select.inputValue(), (value) => value === choices.at(-2), 5000, 'lower effort');
+    // Playwright emits repeat=true for a second down before the matching up.
+    await page.keyboard.down(',');
+    await page.keyboard.up(',');
+    await page.keyboard.up('Alt');
+    await page.waitForTimeout(150);
+    assert.equal(writes.length, choices.length, 'held chord must save once');
+    await waitFor(() => api('GET', `/api/sessions/${target.id}?view=metadata`),
+      (value) => value.effort === choices.at(-2), 5000, 'durable Effort readback');
+    await openShortcuts(page);
+    assert.equal(await bindingText(page, 'session.decreaseEffort'), 'Alt+,');
+    assert.equal(await bindingText(page, 'session.increaseEffort'), 'Alt+.');
+    await recordShortcut(page, 'session.increaseEffort', 'Control+Shift+F11');
+    await closeSettings(page);
+    await composer.click();
+    const beforeRebind = writes.length;
+    await page.keyboard.press('Alt+.');
+    await page.waitForTimeout(150);
+    assert.equal(writes.length, beforeRebind, 'old binding must be inactive');
+    await page.keyboard.press('Control+Shift+F11');
+    await waitFor(() => select.inputValue(), (value) => value === choices.at(-1), 5000, 'rebound effort key');
+    await reloadApp(page);
+    await selectSession(page, target.name);
+    await waitFor(() => select.inputValue(), (value) => value === choices.at(-1), 5000, 'effort survives reload');
+    await openShortcuts(page);
+    assert.equal(await bindingText(page, 'session.increaseEffort'), 'Ctrl+Shift+F11');
+    await closeSettings(page);
+    evidence.effortRealBackend = { choices, writes, concreteStartOnly: true, defaultStartDecision: 'leave_default_by_direction' };
+  });
+
+  await runCase(browser, 'concrete effort mock model ranges session scope and unavailable controls', async ({ page }) => {
+    const config = await api('GET', '/api/adapter/config?adapter=cbc');
+    assert.ok(config.models.length >= 2, 'fixture requires two models');
+    const [firstModel, secondModel] = config.models;
+    // Only catalog metadata is mocked. Session PATCH and durable readback stay real.
+    await page.route('**/api/adapter/config?adapter=cbc', (route) => route.fulfill({
+      json: { ...config, modelEfforts: { [firstModel]: ['high', 'low', 'medium'], [secondModel]: [] } },
+    }));
+    await api('PATCH', `/api/sessions/${target.id}`, { model: firstModel, effort: 'high', alwaysThinkingEnabled: true });
+    await api('PATCH', `/api/sessions/${other.id}`, { model: firstModel, effort: 'low', alwaysThinkingEnabled: true });
+    await reloadApp(page);
+    await selectSession(page, target.name);
+    const composer = page.getByTestId('rich-text-composer');
+    const select = page.locator('select[title="Effort"]');
+    await waitFor(() => select.inputValue(), (value) => value === 'high', 5000, 'mock catalog anchor');
+    assert.deepEqual(await select.locator('option').evaluateAll((nodes) => nodes.map((node) => node.value)),
+      ['', 'high', 'low', 'medium']);
+    const writes = [];
+    page.on('request', (request) => {
+      if (request.method() === 'PATCH' && /^\/api\/sessions\/[^/]+$/.test(new URL(request.url()).pathname)) {
+        const body = request.postDataJSON();
+        if (Object.hasOwn(body, 'effort')) writes.push({ path: new URL(request.url()).pathname, body });
+      }
+    });
+    await composer.click();
+    await page.keyboard.press('Alt+.');
+    await waitFor(() => select.inputValue(), (value) => value === 'low', 5000, 'advertised order, not hardcoded ranks');
+    await selectSession(page, other.name);
+    await waitFor(() => select.inputValue(), (value) => value === 'low', 5000, 'successor anchor');
+    await page.getByTestId('rich-text-composer').click();
+    await page.keyboard.press('Alt+.');
+    await waitFor(() => select.inputValue(), (value) => value === 'medium', 5000, 'successor effort');
+    assert.deepEqual(writes.map((entry) => entry.path), [`/api/sessions/${target.id}`, `/api/sessions/${other.id}`]);
+    assert.equal((await api('GET', `/api/sessions/${target.id}?view=metadata`)).effort, 'low');
+    // The latest selected model has an explicitly empty supported list.
+    await api('PATCH', `/api/sessions/${other.id}`, { model: secondModel, effort: 'low' });
+    await reloadApp(page);
+    await selectSession(page, other.name);
+    await select.waitFor({ state: 'hidden' });
+    await page.getByTestId('rich-text-composer').click();
+    const before = writes.length;
+    await page.keyboard.press('Alt+.');
+    await page.keyboard.press('Alt+,');
+    await page.waitForTimeout(200);
+    assert.equal(writes.length, before, 'empty model range must not write');
+    evidence.effortMockCatalog = { firstModel, secondModel, writes, metadataMocked: true, sessionPersistenceReal: true };
+  });
+
+  for (const initial of ['unset', 'invalid']) {
+    for (const direction of ['raise', 'lower']) {
+      await runCase(browser, `effort default ${initial} independently ${direction}`, async ({ page }) => {
+        const session = initial === 'unset'
+          ? await createSession(`Effort-Unset-${direction}-${suffix}`)
+          : (await api('GET', '/api/sessions?summary=1')).sessions
+            .find((entry) => entry.name === `Effort-Invalid-${direction}`);
+        assert.ok(session?.id, 'isolated historical invalid-value fixture is required');
+        const before = await api('GET', `/api/sessions/${session.id}?view=metadata`);
+        assert.equal(before.effort || '', initial === 'unset' ? '' : 'obsolete');
+        await api('PATCH', `/api/sessions/${session.id}`, { alwaysThinkingEnabled: true });
+        const config = await api('GET', '/api/adapter/config?adapter=cbc');
+        await page.route('**/api/adapter/config?adapter=cbc', (route) => route.fulfill({
+          json: { ...config, modelEfforts: { [before.model]: ['low', 'medium', 'high'] } },
+        }));
+        await reloadApp(page);
+        await selectSession(page, session.name);
+        const select = page.locator('select[title="Effort"]');
+        await waitFor(() => select.inputValue(), (value) => value === '', 5000, 'Default display');
+        assert.equal(await select.locator('option:checked').innerText(), '默认');
+        const writes = [];
+        page.on('request', (request) => {
+          if (request.method() === 'PATCH' && new URL(request.url()).pathname === `/api/sessions/${session.id}`) {
+            const body = request.postDataJSON();
+            if (Object.hasOwn(body, 'effort')) writes.push(body);
+          }
+        });
+        const key = direction === 'raise' ? 'Alt+.' : 'Alt+,';
+        const first = direction === 'raise' ? 'low' : 'high';
+        await page.getByTestId('rich-text-composer').click();
+        await page.keyboard.press(key);
+        await waitFor(() => api('GET', `/api/sessions/${session.id}?view=metadata`),
+          (value) => value.effort === first, 5000, 'first concrete effort committed');
+        assert.deepEqual(writes, [{ effort: first }], 'first key saves exactly one supported concrete value');
+        assert.equal(await select.inputValue(), first);
+        await reloadApp(page);
+        await selectSession(page, session.name);
+        await waitFor(() => select.inputValue(), (value) => value === first, 5000, 'concrete effort visible after reload');
+        assert.deepEqual(writes, [{ effort: first }], 'reload must not create another setting write');
+        await page.getByTestId('rich-text-composer').click();
+        await page.keyboard.press(key);
+        await waitFor(() => api('GET', `/api/sessions/${session.id}?view=metadata`),
+          (value) => value.effort === 'medium', 5000, 'next ordinary step committed');
+        assert.deepEqual(writes, [{ effort: first }, { effort: 'medium' }]);
+        evidence[`default-${initial}-${direction}`] = { historicalInitial: before.effort || '',
+          catalogMetadataMocked: true, sessionStorageReal: true, writes, visibleAfterReload: first, nextStep: 'medium' };
+      });
+    }
+  }
+
+  for (const initial of ['unset', 'invalid']) {
+    await runCase(browser, `effort no sentinel ${initial} follows displayed first fallback`, async ({ page }) => {
+      const session = initial === 'unset' ? await createSession(`Effort-NoSentinel-${suffix}`)
+        : (await api('GET', '/api/sessions?summary=1')).sessions.find((entry) => entry.name === 'Effort-Invalid-NoSentinel');
+      assert.ok(session?.id);
+      const before = await api('GET', `/api/sessions/${session.id}?view=metadata`);
+      assert.equal(before.effort || '', initial === 'unset' ? '' : 'obsolete');
+      await api('PATCH', `/api/sessions/${session.id}`, { alwaysThinkingEnabled: true });
+      const config = await api('GET', '/api/adapter/config?adapter=cbc');
+      await page.route('**/api/adapter/config?adapter=cbc', (route) => route.fulfill({
+        json: { ...config, modelEfforts: undefined, effortValues: ['low', 'medium', 'high'] },
+      }));
+      await reloadApp(page);
+      await selectSession(page, session.name);
+      const select = page.locator('select[title="Effort"]');
+      await waitFor(() => select.inputValue(), (value) => value === 'low', 5000, 'displayed first fallback');
+      assert.deepEqual(await select.locator('option').evaluateAll((nodes) => nodes.map((node) => node.value)), ['low', 'medium', 'high']);
+      const writes = [];
+      page.on('request', (request) => {
+        if (request.method() === 'PATCH' && new URL(request.url()).pathname === `/api/sessions/${session.id}`) writes.push(request.postDataJSON());
+      });
+      await page.getByTestId('rich-text-composer').click();
+      await page.keyboard.press('Alt+,');
+      await page.waitForTimeout(150);
+      assert.deepEqual(writes, []);
+      await page.keyboard.press('Alt+.');
+      await waitFor(() => api('GET', `/api/sessions/${session.id}?view=metadata`),
+        (value) => value.effort === 'medium', 5000, 'step from visible low to medium');
+      assert.deepEqual(writes, [{ effort: 'medium' }]);
+    });
+  }
+
+  await runCase(browser, 'effort default without concrete choices never writes', async ({ page }) => {
+    const session = await createSession(`Effort-Empty-${suffix}`);
+    await api('PATCH', `/api/sessions/${session.id}`, { alwaysThinkingEnabled: true });
+    const config = await api('GET', '/api/adapter/config?adapter=cbc');
+    await page.route('**/api/adapter/config?adapter=cbc', (route) => route.fulfill({
+      json: { ...config, modelEfforts: { [session.model]: [] } },
+    }));
+    await reloadApp(page);
+    await selectSession(page, session.name);
+    assert.equal(await page.locator('select[title="Effort"]').count(), 0);
+    const writes = [];
+    page.on('request', (request) => {
+      if (request.method() === 'PATCH' && new URL(request.url()).pathname === `/api/sessions/${session.id}`) writes.push(request.postDataJSON());
+    });
+    await page.getByTestId('rich-text-composer').click();
+    await page.keyboard.press('Alt+.');
+    await page.keyboard.press('Alt+,');
+    await page.waitForTimeout(150);
+    assert.deepEqual(writes, []);
+  });
+
   await runCase(browser, 'record persist and execute general shortcut', async ({ page }) => {
     await openShortcuts(page);
     await recordShortcut(page, 'app.toggleSidebar', 'Control+Shift+F10');
@@ -423,6 +662,39 @@ try {
     await page.keyboard.press('Control+b');
     assert.equal(await sidebarCollapsed(page), null);
 
+    evidence.editorAvoidance = { realMonaco: true, commandPaletteIgnored: true, sidebarIgnored: true };
+    // Independent event-guard probe, explicitly NOT a real terminal/engine test.
+    // It remains observable even when the owned sidecar precondition fails below.
+    await page.evaluate(() => {
+      const host = document.createElement('div');
+      host.className = 'xterm';
+      const input = document.createElement('textarea');
+      input.setAttribute('data-testid', 'terminal-event-guard-probe');
+      input.dataset.events = '[]';
+      host.append(input);
+      document.body.append(host);
+      input.focus();
+      document.addEventListener('keydown', (event) => {
+        if (event.target !== input || !['k', 'b'].includes(event.key)) return;
+        input.dataset.events = JSON.stringify([...JSON.parse(input.dataset.events), {
+          key: event.key, defaultPrevented: event.defaultPrevented, trusted: event.isTrusted,
+        }]);
+      });
+    });
+    await page.keyboard.press('Control+k');
+    assert.equal(await page.getByPlaceholder('Search commands, sessions...').count(), 0);
+    await page.keyboard.press('Control+b');
+    assert.equal(await sidebarCollapsed(page), null);
+    evidence.terminalEventGuard = { syntheticXtermTarget: true, realTerminalAccepted: false,
+      focused: await page.getByTestId('terminal-event-guard-probe').evaluate((node) => node === document.activeElement),
+      commandPaletteIgnored: true, sidebarIgnored: true };
+    const guardedEvents = await page.getByTestId('terminal-event-guard-probe').evaluate((node) => JSON.parse(node.dataset.events));
+    assert.deepEqual(guardedEvents, [
+      { key: 'k', defaultPrevented: false, trusted: true },
+      { key: 'b', defaultPrevented: false, trusted: true },
+    ]);
+    evidence.terminalEventGuard.events = guardedEvents;
+
     // Terminal lives on the second nav page; navigate directly instead of
     // depending on the visual carousel page. Create an isolated terminal in
     // the E2E runtime (PAN_TERMINALS_DIR) and focus its real xterm textarea.
@@ -434,14 +706,17 @@ try {
       });
       terminalId = createdTerminal.result?.terminal_id ?? null;
       terminalEngineStarted = Boolean(terminalId);
-    } catch {
-      // The isolated checkout has no terminal emulator sidecar, so engine
-      // start fails. The failed create still leaves a real registry record;
-      // select it to mount the real xterm DOM (WebSocket may be disconnected).
+      evidence.terminalCreation = { status: createdTerminal.result?.status, pid: createdTerminal.result?.pid,
+        terminalId, successfulHttpResponse: true };
+    } catch (error) {
+      evidence.terminalStartupFailure = String(error);
+      // Preserve the failed record only as diagnostic evidence. It cannot
+      // satisfy the live-engine precondition or count as xterm acceptance.
       const listed = await api('GET', '/api/terminals');
       terminalId = (listed.result || [])
         .find((record) => record.terminal_id)?.terminal_id ?? null;
     }
+    assert.equal(terminalEngineStarted, true, 'A real isolated terminal engine is required for xterm acceptance');
     assert.ok(terminalId, 'no terminal record available for xterm focus');
     await page.goto(`${baseURL}/react/terminals`);
     await page.waitForURL(/\/react\/terminals/);
@@ -449,11 +724,26 @@ try {
     const terminalInput = page.locator('.xterm-helper-textarea').first();
     await terminalInput.waitFor({ state: 'attached' });
     await terminalInput.focus();
+    assert.equal(await terminalInput.evaluate((node) => document.activeElement === node), true);
+    await terminalInput.evaluate((node) => {
+      node.dataset.guardEvents = '[]';
+      node.addEventListener('keydown', (event) => {
+        if (!['k', 'b'].includes(event.key)) return;
+        node.dataset.guardEvents = JSON.stringify([...JSON.parse(node.dataset.guardEvents), {
+          key: event.key, trusted: event.isTrusted, ctrlKey: event.ctrlKey,
+        }]);
+      }, true);
+    });
     await page.keyboard.press('Control+k');
     assert.equal(await page.getByPlaceholder('Search commands, sessions...').count(), 0);
     await page.keyboard.press('Control+b');
     assert.equal(await sidebarCollapsed(page), null);
-    evidence.terminalAvoidance = { terminalAvailable: true, terminalId, terminalEngineStarted };
+    const terminalEvents = await terminalInput.evaluate((node) => JSON.parse(node.dataset.guardEvents));
+    assert.deepEqual(terminalEvents, [
+      { key: 'k', trusted: true, ctrlKey: true }, { key: 'b', trusted: true, ctrlKey: true },
+    ]);
+    evidence.terminalAvoidance = { terminalAvailable: true, terminalId, terminalEngineStarted,
+      focused: true, realXterm: true, events: terminalEvents };
     if (terminalEngineStarted) {
       await api('POST', `/api/terminals/${encodeURIComponent(terminalId)}/close`, {});
       await api('POST', `/api/terminals/${encodeURIComponent(terminalId)}/remove`, {});
@@ -623,6 +913,21 @@ try {
       (value) => value === true, 5000, 'queue pause control loaded');
 
     const writes = trackWrites(page);
+    const timeline = [];
+    let pauseResponseObserved = false;
+    evidence.queuePauseTimeline = timeline;
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname.endsWith('/queue/paused') && request.method() !== 'GET') {
+        timeline.push({ event: 'browser-request', paused: request.postDataJSON()?.paused });
+      }
+    });
+    page.on('response', (response) => {
+      const request = response.request();
+      if (new URL(response.url()).pathname.endsWith('/queue/paused') && request.method() !== 'GET') {
+        pauseResponseObserved = true;
+        timeline.push({ event: 'browser-response', status: response.status(), paused: request.postDataJSON()?.paused });
+      }
+    });
     await page.keyboard.press('Control+Shift+F4');
     await waitFor(
       () => writes.filter((entry) => entry.path.endsWith(`/sessions/${target.id}/queue/locks`)),
@@ -640,16 +945,27 @@ try {
     await waitFor(() => page.getByLabel('Pause everything').first().isEnabled(),
       (value) => value === true, 5000, 'pause control enabled after lock all');
 
-    await page.keyboard.press('Control+Shift+F6');
-    await waitFor(
-      () => writes.filter((entry) => entry.path.endsWith('/queue/paused')),
-      (value) => value.length === 1,
-      5000,
-      'pause request',
-    );
+    // A request event is emitted before the server commits. Wait for the
+    // actual response within the existing 5s budget before authoritative GET.
+    const [pauseResponse] = await Promise.all([
+      page.waitForResponse((response) =>
+        new URL(response.url()).pathname === `/api/sessions/${target.id}/queue/paused` &&
+        response.request().method() === 'PATCH', { timeout: 5000 }),
+      (async () => {
+        await page.keyboard.press('Control+Shift+F6');
+        await waitFor(
+          () => writes.filter((entry) => entry.path.endsWith('/queue/paused')),
+          (value) => value.length === 1,
+          5000,
+          'pause request',
+        );
+      })(),
+    ]);
+    assert.equal(pauseResponse.status(), 200);
     assert.deepEqual(JSON.parse(writes.find((entry) => entry.path.endsWith('/queue/paused')).body),
       { paused: true });
     detail = await api('GET', `/api/sessions/${target.id}?view=metadata`);
+    timeline.push({ event: 'authoritative-read-after-response', queuePaused: detail.queuePaused, pauseResponseObserved });
     assert.equal(detail.queuePaused, true);
     await waitFor(() => page.getByLabel('Resume everything').first().isEnabled(),
       (value) => value === true, 5000, 'resume control enabled');

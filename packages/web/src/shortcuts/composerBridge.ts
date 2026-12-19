@@ -27,3 +27,27 @@ export function requestLockedComposerEnqueue(sessionId: string): boolean {
 export function hasLockedEnqueueHandler(): boolean {
   return handler !== null;
 }
+
+export type EffortStepDirection = -1 | 1;
+
+type EffortStepHandler = {
+  canStep: (sessionId: string, direction: EffortStepDirection) => boolean;
+  step: (sessionId: string, direction: EffortStepDirection) => boolean;
+};
+
+let effortStepHandler: EffortStepHandler | null = null;
+
+export function registerComposerEffortStepHandler(next: EffortStepHandler): () => void {
+  effortStepHandler = next;
+  return () => {
+    if (effortStepHandler === next) effortStepHandler = null;
+  };
+}
+
+export function canStepComposerEffort(sessionId: string, direction: EffortStepDirection): boolean {
+  return effortStepHandler?.canStep(sessionId, direction) ?? false;
+}
+
+export function requestComposerEffortStep(sessionId: string, direction: EffortStepDirection): boolean {
+  return effortStepHandler?.step(sessionId, direction) ?? false;
+}

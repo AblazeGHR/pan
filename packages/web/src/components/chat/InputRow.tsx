@@ -54,7 +54,7 @@ import {
   mockUploadSessionAttachment,
 } from '@/demo/mockBackend';
 import { directoryEntryExists, parentDirectory } from '@/utils/directoryInput';
-import { registerLockedEnqueueHandler } from '@/shortcuts/composerBridge';
+import { registerComposerEffortStepHandler, registerLockedEnqueueHandler, type EffortStepDirection } from '@/shortcuts/composerBridge';
 import { useAppSettingsStore } from '@/stores/appSettingsStore';
 import { getShortcutActions } from '@/shortcuts/registry';
 import { bindingFromEvent, findBindingConflicts, formatBinding, platformBinding, resolveBinding } from '@/shortcuts/bindings';
@@ -1983,6 +1983,40 @@ export function InputRow() {
       : hadEmptyEffort
         ? ''
         : (validEffortValues[0] ?? '');
+  const effortSelectRef = useRef<HTMLSelectElement>(null);
+
+  useEffect(() => {
+    const nextEffort = (sessionId: string, direction: EffortStepDirection): string | null => {
+      const store = useSessionStore.getState();
+      const select = effortSelectRef.current;
+      if (
+        sessionId !== currentSessionId || store.currentSessionId !== sessionId ||
+        !currentSession || store.sessions.find((session) => session.id === sessionId) !== currentSession ||
+        useAdapterStore.getState().getConfig() !== config ||
+        useAdapterStore.getState().currentAdapter !== (currentSession.adapter || 'cbc') ||
+        !showEffort || queueEditActive || !select?.isConnected || select.disabled ||
+        select.closest('[hidden], [inert]')
+      ) return null;
+      // Default has no numeric rank: leave it at the advertised first/last
+      // concrete option according to direction, never by persisting its sentinel.
+      if (hadEmptyEffort && currentEffort === '') {
+        return (direction === 1 ? validEffortValues[0] : validEffortValues.at(-1)) ?? null;
+      }
+      const index = validEffortValues.indexOf(currentEffort);
+      if (index < 0) return null;
+      const next = validEffortValues[index + direction];
+      return next && next !== currentEffort ? next : null;
+    };
+    return registerComposerEffortStepHandler({
+      canStep: (sessionId, direction) => nextEffort(sessionId, direction) !== null,
+      step: (sessionId, direction) => {
+        const next = nextEffort(sessionId, direction);
+        if (next === null) return false;
+        void applySetting('effort', next);
+        return true;
+      },
+    });
+  });
   const canSteer =
     (steerCapability ?? currentSession?.adapter === 'codex') &&
     currentSession?.outputMode !== 'oneshot' &&
@@ -2294,6 +2328,7 @@ export function InputRow() {
               </div>
               {showEffort && validEffortValues.length > 0 && (
                 <select
+                  ref={effortSelectRef}
                   value={currentEffort}
                   onChange={(e) => applySetting('effort', e.target.value)}
                   className="rounded-md border border-border-default bg-bg-tertiary px-1 py-1 text-xs text-text-primary focus:outline-none focus:border-accent"

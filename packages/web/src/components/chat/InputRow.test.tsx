@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render as renderComponent, fireEvent, screen, cleanup, waitFor } from '@testing-library/react';
+import { act, render as renderComponent, fireEvent, screen, cleanup, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { InputRow } from './InputRow';
 import { useSessionStore } from '@/stores/sessionStore';
@@ -26,7 +26,7 @@ import { useWorkerStore } from '@/stores/workerStore';
 import { resetDraftStateForTests } from '@/stores/composerDraftStore';
 import type { AdapterConfig } from '@/types';
 import { ATTACHMENT_DRAG_MIME } from '@/utils/attachmentDrag';
-import { requestLockedComposerEnqueue } from '@/shortcuts/composerBridge';
+import { requestComposerEffortStep, requestLockedComposerEnqueue } from '@/shortcuts/composerBridge';
 import { useAppSettingsStore } from '@/stores/appSettingsStore';
 import { setShortcutRecording, useGlobalShortcuts } from '@/shortcuts/useGlobalShortcuts';
 
@@ -2351,6 +2351,142 @@ function QueueShortcutHarness() {
   useGlobalShortcuts(() => {});
   return null;
 }
+
+describe('concrete Effort shortcuts', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function setup(efforts = ['low', 'medium', 'high'], effort = 'medium') {
+    setBusySession();
+    useSessionStore.getState().updateSession('s1', { model: 'test-model', effort });
+    vi.spyOn(useSessionStore.getState(), 'loadSessions').mockResolvedValue(undefined);
+    const config: AdapterConfig = {
+      models: ['test-model'], defaultModel: 'test-model', effortValues: ['invented-global'],
+      modelEfforts: { 'test-model': efforts }, supportedSettings: ['model', 'effort'],
+      permissionModes: [], defaultPermissionMode: '',
+    };
+    useAdapterStore.setState({ currentAdapter: 'cbc', adapterConfigs: { cbc: config } });
+    const view = render(<><QueueShortcutHarness /><InputRow /></>);
+    const editor = screen.getByTestId('rich-text-composer');
+    editor.focus();
+    return { editor, config, view };
+  }
+
+  const up = { key: '.', code: 'Period', altKey: true };
+  const down = { key: ',', code: 'Comma', altKey: true };
+
+  it.each([
+    { effort: '', key: up, first: 'low', next: 'medium' },
+    { effort: '', key: down, first: 'high', next: 'medium' },
+    { effort: 'obsolete', key: up, first: 'low', next: 'medium' },
+    { effort: 'obsolete', key: down, first: 'high', next: 'medium' },
+  ])('leaves Default from $effort toward $first with one concrete save', async ({ effort, key, first, next }) => {
+    const { editor } = setup(undefined, effort);
+    expect((screen.getByTitle('Effort') as HTMLSelectElement).value).toBe('');
+    fireEvent.keyDown(editor, key);
+    await waitFor(() => expect(patchSession).toHaveBeenCalledWith('s1', { effort: first }));
+    expect(patchSession).toHaveBeenCalledTimes(1);
+    expect((screen.getByTitle('Effort') as HTMLSelectElement).value).toBe(first);
+    fireEvent.keyDown(editor, key);
+    await waitFor(() => expect(patchSession).toHaveBeenLastCalledWith('s1', { effort: next }));
+    expect(patchSession).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(editor);
+  });
+
+  it.each(['', 'obsolete'])('steps from the displayed first fallback without a Default sentinel (%s)', async (effort) => {
+    const { editor, config } = setup(undefined, effort);
+    act(() => useAdapterStore.setState({ adapterConfigs: { cbc: {
+      ...config, modelEfforts: undefined, effortValues: ['low', 'medium', 'high'],
+    } } }));
+    expect((screen.getByTitle('Effort') as HTMLSelectElement).value).toBe('low');
+    fireEvent.keyDown(editor, down);
+    expect(patchSession).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor, up);
+    await waitFor(() => expect(patchSession).toHaveBeenCalledWith('s1', { effort: 'medium' }));
+    expect(patchSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['', 'obsolete'])('never saves an empty/unsupported value without concrete choices (%s)', (effort) => {
+    const { editor } = setup([], effort);
+    fireEvent.keyDown(editor, up);
+    fireEvent.keyDown(editor, down);
+    expect(patchSession).not.toHaveBeenCalled();
+  });
+
+  it('uses the dropdown save path, preserves the draft/focus and clamps without repeat writes', async () => {
+    const { editor } = setup();
+    fireEvent.change(screen.getByTestId('client-attachment-input'), {
+      target: { files: [new File(['preserve attachment'], 'effort.txt', { type: 'text/plain' })] },
+    });
+    await waitFor(() => expect(screen.getByTestId('draggable-attachment-chip').textContent).toContain('effort.txt'));
+    const chip = screen.getByTestId('draggable-attachment-chip');
+    fireEvent.change(screen.getByPlaceholderText(/Type a message/), { target: { value: 'keep this draft' } });
+    editor.focus();
+    fireEvent.keyDown(editor, up);
+    await waitFor(() => expect(patchSession).toHaveBeenLastCalledWith('s1', { effort: 'high' }));
+    fireEvent.keyDown(editor, up);
+    fireEvent.keyDown(editor, { ...down, repeat: true });
+    expect(patchSession).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(editor);
+    expect(useSessionStore.getState().inputDrafts.s1).toBe('keep this draft');
+    expect(screen.getByTestId('draggable-attachment-chip')).toBe(chip);
+    expect(uploadSessionAttachment).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(editor, down);
+    await waitFor(() => expect(patchSession).toHaveBeenLastCalledWith('s1', { effort: 'medium' }));
+    fireEvent.keyDown(editor, down);
+    await waitFor(() => expect(patchSession).toHaveBeenLastCalledWith('s1', { effort: 'low' }));
+    fireEvent.keyDown(editor, down);
+    expect(patchSession).toHaveBeenCalledTimes(3);
+    // Changing the existing select uses the very same settings PATCH contract.
+    fireEvent.change(screen.getByTitle('Effort'), { target: { value: 'medium' } });
+    await waitFor(() => expect(patchSession).toHaveBeenCalledTimes(4));
+    expect(patchSession).toHaveBeenLastCalledWith('s1', { effort: 'medium' });
+    expect(enqueueSessionMessage).not.toHaveBeenCalled();
+  });
+
+  it('follows model-advertised order and refuses stale model/config snapshots', async () => {
+    const { editor, config } = setup(['high', 'low', 'future'], 'high');
+    fireEvent.keyDown(editor, up);
+    await waitFor(() => expect(patchSession).toHaveBeenLastCalledWith('s1', { effort: 'low' }));
+    act(() => {
+      useSessionStore.getState().updateSession('s1', { model: 'other-model', effort: 'future' });
+      // React has not committed the successor model's dropdown yet.
+      expect(requestComposerEffortStep('s1', 1)).toBe(false);
+      useAdapterStore.setState({ adapterConfigs: { cbc: {
+        ...config, modelEfforts: { ...config.modelEfforts, 'other-model': ['future', 'custom'] },
+      } } });
+      expect(requestComposerEffortStep('s1', 1)).toBe(false);
+    });
+    fireEvent.keyDown(editor, up);
+    await waitFor(() => expect(patchSession).toHaveBeenLastCalledWith('s1', { effort: 'custom' }));
+    expect(patchSession).toHaveBeenCalledTimes(2);
+    expect(screen.getByTitle('Effort').textContent).not.toContain('invented-global');
+  });
+
+  it('rejects old Session handlers before commit and only updates the successor after commit', async () => {
+    setup();
+    act(() => {
+      const first = useSessionStore.getState().sessions[0]!;
+      useSessionStore.setState({ sessions: [first, { ...first, id: 's2', name: 'Second' }], currentSessionId: 's2' });
+      expect(requestComposerEffortStep('s1', 1)).toBe(false);
+      expect(requestComposerEffortStep('s2', 1)).toBe(false);
+    });
+    expect(patchSession).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByTestId('rich-text-composer'), up);
+    await waitFor(() => expect(patchSession).toHaveBeenCalledWith('s2', { effort: 'high' }));
+    expect(patchSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['empty', 'single', 'hidden', 'disabled'] as const)('does not write when the dropdown is %s', (scenario) => {
+    const { editor, config } = setup(scenario === 'empty' ? [] : scenario === 'single' ? ['medium'] : undefined);
+    if (scenario === 'hidden') {
+      act(() => useAdapterStore.setState({ adapterConfigs: { cbc: { ...config, supportedSettings: [] } } }));
+    }
+    if (scenario === 'disabled') (screen.getByTitle('Effort') as HTMLSelectElement).disabled = true;
+    fireEvent.keyDown(editor, up);
+    fireEvent.keyDown(editor, down);
+    expect(patchSession).not.toHaveBeenCalled();
+  });
+});
 
 describe('queue panel keyboard scope', () => {
   it('keeps composer focus while expanding and edits the selected row with Alt+Enter', async () => {

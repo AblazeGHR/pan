@@ -13,7 +13,7 @@ import {
   hasChatScrollToBottomHandler,
   requestChatScrollToBottom,
 } from './chatScrollBridge';
-import { requestLockedComposerEnqueue } from './composerBridge';
+import { canStepComposerEffort, requestComposerEffortStep, requestLockedComposerEnqueue } from './composerBridge';
 import { hasQueueSelectedEditHandler, requestQueueSelectedEdit } from './queueBridge';
 
 export type ShortcutGroup = 'General' | 'Panels' | 'Queue' | 'Session' | 'Composer';
@@ -329,6 +329,22 @@ const QUEUE_ACTIONS: ShortcutAction[] = [
 ];
 
 const SESSION_ACTIONS: ShortcutAction[] = [
+  ...([-1, 1] as const).map((direction): ShortcutAction => ({
+    id: direction === -1 ? 'session.decreaseEffort' : 'session.increaseEffort',
+    label: direction === -1 ? 'Decrease reasoning effort' : 'Increase reasoning effort',
+    description: 'Step through the current model’s supported Effort options without wrapping, using the chat Effort setting.',
+    group: 'Session',
+    defaultBinding: direction === -1 ? 'Alt+,' : 'Alt+.',
+    allowInComposer: true,
+    isEnabled: () => {
+      const sessionId = selectedSessionId();
+      return sessionId !== null && canStepComposerEffort(sessionId, direction);
+    },
+    run: () => {
+      const sessionId = selectedSessionId();
+      if (sessionId) requestComposerEffortStep(sessionId, direction);
+    },
+  })),
   {
     id: 'session.toggleStopReport',
     label: 'Toggle Stop report',

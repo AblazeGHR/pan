@@ -7,7 +7,7 @@ import { useQueueStore } from '@/stores/queueStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUIStore } from '@/stores/uiStore';
 import type { AgentQueueItem } from '@/types';
-import { registerLockedEnqueueHandler } from './composerBridge';
+import { registerComposerEffortStepHandler, registerLockedEnqueueHandler } from './composerBridge';
 import { registerQueueSelectedEditHandler } from './queueBridge';
 import { registerChatScrollToBottomHandler } from './chatScrollBridge';
 import {
@@ -53,6 +53,49 @@ afterEach(() => {
 });
 
 describe('central shortcut dispatcher', () => {
+  it('dispatches and rebinds effort keys with the existing editable, modal, IME and repeat guards', () => {
+    const step = vi.fn(() => true);
+    const unregister = registerComposerEffortStepHandler({ canStep: () => true, step });
+    try {
+      render(<Harness navigate={vi.fn()} />);
+      const composer = document.createElement('div');
+      composer.className = 'composer-editor';
+      composer.setAttribute('contenteditable', 'true');
+      document.body.append(composer);
+      const up = { key: '.', code: 'Period', altKey: true };
+      expect(press(up, composer)).toBe(false);
+      expect(step).toHaveBeenLastCalledWith('s1', 1);
+      step.mockClear();
+      for (const extra of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+        expect(press({ ...up, ...extra }, composer)).toBe(true);
+      }
+      setShortcutRecording(true);
+      expect(press(up, composer)).toBe(true);
+      setShortcutRecording(false);
+      const modal = document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      document.body.append(modal);
+      expect(press(up, composer)).toBe(true);
+      modal.remove();
+      for (const tag of ['input', 'textarea', 'select']) {
+        const input = document.createElement(tag);
+        document.body.append(input);
+        expect(press(up, input)).toBe(true);
+      }
+      expect(step).not.toHaveBeenCalled();
+      useAppSettingsStore.setState({ shortcuts: { 'session.increaseEffort': 'Mod+Shift+F7' } });
+      expect(press(up, composer)).toBe(true);
+      expect(press({ key: 'F7', code: 'F7', ctrlKey: true, shiftKey: true }, composer)).toBe(false);
+      expect(step).toHaveBeenCalledTimes(1);
+      expect(step).toHaveBeenLastCalledWith('s1', 1);
+      expect(press({ key: ',', code: 'Comma', altKey: true }, composer)).toBe(false);
+      expect(step).toHaveBeenLastCalledWith('s1', -1);
+    } finally {
+      unregister();
+    }
+  });
+
   it('fires exactly one action for the default sidebar binding', () => {
     const navigate = vi.fn();
     render(<Harness navigate={navigate} />);
