@@ -8,6 +8,33 @@ const pan: NativeControlState = { workerId: 'w', mode: 'pan', generation: 0, err
 const native: NativeControlState = { ...pan, mode: 'native', generation: 1 };
 beforeEach(() => { request.mockReset(); store.setState({ sessions: {}, switching: {}, terminalViews: {} }); });
 describe('native ownership receipts', () => {
+  it('accepts a lost Pan response only when the same worker generation confirms Pan', async () => {
+    store.setState({ sessions: { lostpan: { ...native, workerGeneration: 7 } } });
+    request.mockRejectedValueOnce(new Error('lost'));
+    request.mockResolvedValueOnce({ ...pan, generation: 2, workerGeneration: 7 });
+    await expect(store.getState().switchMode('lostpan', 'pan')).resolves.toBeUndefined();
+    expect(store.getState().sessions.lostpan).toMatchObject({ mode: 'pan', workerGeneration: 7 });
+  });
+  it.each([
+    { ...pan, workerId: 'other', workerGeneration: 7 },
+    { ...pan, workerGeneration: 8 },
+    { ...pan, workerGeneration: 7, generation: 0 },
+    { ...native, workerGeneration: 7 },
+    { ...pan, mode: 'switching' as const, workerGeneration: 7 },
+  ])('keeps input gated when reconciliation does not confirm the same Pan owner: $mode', async (status) => {
+    store.setState({ sessions: { guarded: { ...native, workerGeneration: 7 } } });
+    request.mockRejectedValueOnce(new Error('lost'));
+    request.mockResolvedValueOnce(status);
+    await expect(store.getState().switchMode('guarded', 'pan')).rejects.toThrow('lost');
+    expect(store.getState().sessions.guarded?.mode).not.toBe('pan');
+  });
+  it('rejects a successful but stale Pan response from a different worker generation', async () => {
+    store.setState({ sessions: { stale: { ...native, workerGeneration: 7 } } });
+    request.mockResolvedValueOnce({ ...pan, workerGeneration: 8, generation: 2 });
+    request.mockResolvedValueOnce({ ...native, workerGeneration: 8 });
+    await expect(store.getState().switchMode('stale', 'pan')).rejects.toThrow('stale');
+    expect(store.getState().sessions.stale?.mode).toBe('native');
+  });
   it('accepts a fresh runtime generation with reset control counters on the same Worker id', async () => {
     store.setState({ sessions: { restarted: { ...native, generation: 8, workerGeneration: 2 } } });
     request.mockResolvedValueOnce({ ...pan, workerGeneration: 3 });

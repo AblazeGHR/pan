@@ -33,8 +33,9 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   let mode = 'pan'; let generation = 0; let enabled = true; let pendingEnabled = null;
   const writes = []; const errors = []; const modes = []; const configurations = [];
-  let rejectSwitch = false;
-  const state = () => ({ workerId: 'same-worker', mode, generation, error: null, enabled, pendingEnabled });
+  let rejectSwitch = false; let losePanReceipt = false;
+  let holdNative = false; let releaseNative; let notifyNativeStarted;
+  const state = () => ({ workerId: 'same-worker', workerGeneration: 1, mode, generation, error: null, enabled, pendingEnabled });
   page.on('pageerror', (error) => errors.push(error.message));
   await page.route('**/api/**', async (route) => {
     const request = route.request(); const path = new URL(request.url()).pathname;
@@ -48,7 +49,16 @@ try {
         if (rejectSwitch) {
           await route.fulfill({ status: 409, json: { ok: false, error: { code: 'native-switch-unconfirmed' } } }); return;
         }
+        if (request.postDataJSON().mode === 'native' && holdNative) {
+          notifyNativeStarted();
+          await new Promise((resolve) => { releaseNative = resolve; });
+          holdNative = false;
+        }
         mode = request.postDataJSON().mode; generation++; modes.push(mode);
+        if (mode === 'pan' && losePanReceipt) {
+          losePanReceipt = false;
+          await route.abort('failed'); return;
+        }
       }
       if (path.endsWith('/write')) { writes.push(request.postDataJSON()); result = { ok: true }; }
       else if (path.endsWith('/output')) {
@@ -84,9 +94,11 @@ try {
   await page.getByTestId('native-terminal').waitFor({ state: 'visible' });
   await page.getByText('Durable queue retained').waitFor({ state: 'visible' });
   assert.equal(modes.length, beforeRefresh, 'refresh must not switch control or stop the kernel');
+  losePanReceipt = true;
   await page.getByRole('button', { name: 'Switch to Bubble view' }).click();
   await page.getByTestId('native-terminal').waitFor({ state: 'detached' });
   await page.locator('[contenteditable="true"][data-placeholder]').waitFor({ state: 'visible' });
+  assert.equal(await page.getByText('History view opened; control ownership is unconfirmed and input remains suspended').count(), 0);
   assert.deepEqual(modes, ['native', 'pan']);
   // Existing stdio Session upgrade: confirm, preserve Pan UI while pending,
   // then enter TUI only after the server acknowledges idle conversion.
@@ -106,6 +118,15 @@ try {
   assert.deepEqual(modes, ['native', 'pan', 'native']);
   await page.getByRole('button', { name: 'Switch to Bubble view' }).click();
   await page.locator('[contenteditable="true"][data-placeholder]').waitFor({ state: 'visible' });
+  const nativeStarted = new Promise((resolve) => { notifyNativeStarted = resolve; });
+  holdNative = true;
+  await tui.click();
+  await nativeStarted;
+  await page.getByRole('button', { name: 'Switch to Raw view' }).click();
+  await page.getByRole('button', { name: 'Switch to Bubble view' }).click();
+  releaseNative();
+  await page.locator('[contenteditable="true"][data-placeholder]').waitFor({ state: 'visible' });
+  assert.deepEqual(modes.slice(-2), ['native', 'pan']);
   // Unknown ownership is a write gate, not a navigation trap. No production
   // Session is mutated: this is the real UI against an intercepted fixture.
   rejectSwitch = true; mode = 'switching';

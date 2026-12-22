@@ -131,6 +131,42 @@ describe('TopBar compact worker presentation', () => {
     expect(switchMode.mock.calls).toEqual([[sid, 'native'], [sid, 'pan']]);
     expect(refresh).toHaveBeenCalledWith(sid);
   });
+  it('returns control after a history choice races an in-flight native entry', async () => {
+    const sid = 'session-123456789';
+    useSessionStore.setState((state) => ({ sessions: state.sessions.map((s) => ({ ...s, adapter: 'codex', nativeControl: true })) }));
+    useNativeControlStore.setState({ sessions: { [sid]: { workerId: 'worker-123', workerGeneration: 1, mode: 'pan', generation: 0, error: null } } });
+    vi.spyOn(useNativeControlStore.getState(), 'refresh').mockResolvedValue();
+    let release!: () => void;
+    const switchMode = vi.spyOn(useNativeControlStore.getState(), 'switchMode').mockImplementation(async (id, mode) => {
+      if (useNativeControlStore.getState().switching[id]) throw new Error('busy');
+      useNativeControlStore.setState((s) => ({ switching: { ...s.switching, [id]: true }, sessions: { ...s.sessions, [id]: { ...s.sessions[id]!, mode: 'switching' } } }));
+      if (mode === 'native') await new Promise<void>((resolve) => { release = resolve; });
+      useNativeControlStore.setState((s) => ({ switching: { ...s.switching, [id]: false }, sessions: { ...s.sessions, [id]: { ...s.sessions[id]!, mode } } }));
+    });
+    render(<TopBar />);
+    fireEvent.click(screen.getByRole('button', { name: 'Terminal TUI' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to Bubble view' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to Raw view' }));
+    act(() => useSessionStore.setState((s) => ({
+      sessions: [...s.sessions, { id: 'other-session', name: 'Other', history: [], alwaysThinkingEnabled: false, effort: '' }],
+      currentSessionId: 'other-session',
+    })));
+    await act(async () => { release(); });
+    await waitFor(() => expect(useNativeControlStore.getState().sessions[sid]?.mode).toBe('pan'));
+    expect(switchMode.mock.calls).toEqual([[sid, 'native'], [sid, 'pan']]);
+  });
+  it('does not issue a return against a replacement worker after a pending entry', async () => {
+    const sid = 'session-123456789';
+    useSessionStore.setState((state) => ({ sessions: state.sessions.map((s) => ({ ...s, adapter: 'codex', nativeControl: true })) }));
+    useNativeControlStore.setState({ sessions: { [sid]: { workerId: 'worker-123', workerGeneration: 1, mode: 'switching', generation: 0, error: null } }, switching: { [sid]: true } });
+    vi.spyOn(useNativeControlStore.getState(), 'refresh').mockResolvedValue();
+    const switchMode = vi.spyOn(useNativeControlStore.getState(), 'switchMode').mockResolvedValue();
+    render(<TopBar />);
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to Raw view' }));
+    act(() => useNativeControlStore.setState({ sessions: { [sid]: { workerId: 'worker-123', workerGeneration: 2, mode: 'native', generation: 1, error: null } }, switching: { [sid]: false } }));
+    await waitFor(() => expect(useUIStore.getState().toastQueue.some((toast) => toast.message.includes('ownership is unconfirmed'))).toBe(true));
+    expect(switchMode).not.toHaveBeenCalled();
+  });
   it('an unconfirmed handoff cannot trap the selected history view', async () => {
     const sid = 'session-123456789';
     useSessionStore.setState((state) => ({ sessions: state.sessions.map((s) => ({ ...s, adapter: 'codex', nativeControl: true })) }));

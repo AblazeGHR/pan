@@ -53,6 +53,32 @@ const CHAT_VIEW_OPTIONS = [
 /** Mobile click cycle: TUI → Bubble → Raw → TUI. */
 const CHAT_VIEW_CYCLE = { tui: 'bubble', bubble: 'raw', raw: 'tui' } as const;
 
+const pendingHistoryReturns = new Map<string, Promise<void>>();
+function returnHistoryControl(id: string): Promise<void> {
+  const pending = pendingHistoryReturns.get(id);
+  if (pending) return pending;
+  const operation = (async () => {
+    const initial = useNativeControlStore.getState();
+    const identity = initial.sessions[id];
+    if (initial.switching[id]) {
+      await new Promise<void>((resolve) => {
+        const unsubscribe = useNativeControlStore.subscribe((state) => {
+          if (!state.switching[id]) { unsubscribe(); resolve(); }
+        });
+      });
+      const settled = useNativeControlStore.getState().sessions[id];
+      if (!identity?.workerId || identity.workerGeneration == null
+        || settled?.workerId !== identity.workerId || settled.workerGeneration !== identity.workerGeneration
+        || settled.mode === 'switching') throw new Error('Control ownership unconfirmed');
+    }
+    const state = useNativeControlStore.getState().sessions[id];
+    if (state && state.mode !== 'pan') await useNativeControlStore.getState().switchMode(id, 'pan');
+  })();
+  pendingHistoryReturns.set(id, operation);
+  void operation.then(() => pendingHistoryReturns.delete(id), () => pendingHistoryReturns.delete(id));
+  return operation;
+}
+
 function tokenCount(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -150,9 +176,7 @@ export function TopBar({ rightAction }: { rightAction?: ReactNode }) {
     setChatViewStyle(value);
     if (currentSession) useNativeControlStore.getState().showTerminal(currentSession.id, false);
     try {
-      if (currentSession && nativeState && nativeState.mode !== 'pan') {
-        await useNativeControlStore.getState().switchMode(currentSession.id, 'pan');
-      }
+      if (currentSession) await returnHistoryControl(currentSession.id);
     } catch { showToast('History view opened; control ownership is unconfirmed and input remains suspended', 'error'); }
   };
   const delayedRestartState = useWorkerStore((s) =>

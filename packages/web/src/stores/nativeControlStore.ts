@@ -79,6 +79,7 @@ export const useNativeControlStore = create<NativeStore>((set, get) => ({
   },
   switchMode: async (id, mode) => {
     if (get().switching[id]) throw new Error('Control switch busy');
+    const previous = get().sessions[id];
     revisions[id] = (revisions[id] ?? 0) + 1;
     const viewRevision = viewRevisions[id] ?? 0;
     set((current) => ({ switching: { ...current.switching, [id]: true },
@@ -89,6 +90,10 @@ export const useNativeControlStore = create<NativeStore>((set, get) => ({
     }));
     try {
       const state = await nativeRequest<NativeControlState>(id, '/mode', { mode });
+      if (mode === 'pan' && (state.mode !== 'pan'
+        || (previous?.mode !== 'pan' && (!previous?.workerId || previous.workerGeneration == null
+          || state.workerId !== previous.workerId || state.workerGeneration !== previous.workerGeneration
+          || state.generation < previous.generation)))) throw new Error('Control receipt is stale');
       set((current) => ({ sessions: { ...current.sessions, [id]: { ...current.sessions[id], ...state } },
         terminalViews: viewRevision === (viewRevisions[id] ?? 0)
           ? { ...current.terminalViews, [id]: mode === 'native' } : current.terminalViews }));
@@ -106,7 +111,16 @@ export const useNativeControlStore = create<NativeStore>((set, get) => ({
       try {
         const state = await nativeRequest<NativeControlState>(id);
         if (!state || !['pan', 'native', 'switching'].includes(state.mode)) throw new Error('Invalid control status');
+        if (mode === 'pan' && state.mode === 'pan'
+          && (!previous?.workerId || previous.workerGeneration == null
+            || state.workerId !== previous.workerId || state.workerGeneration !== previous.workerGeneration
+            || state.generation < previous.generation)) {
+          throw new Error('Worker changed during control switch');
+        }
         set((current) => ({ sessions: { ...current.sessions, [id]: state } }));
+        if (mode === 'pan' && state.mode === 'pan' && previous?.workerId
+          && previous.workerGeneration != null && state.workerId === previous.workerId
+          && state.workerGeneration === previous.workerGeneration) return;
       } catch { /* keep unknown ownership and suspend both input surfaces */ }
       throw error;
     } finally {
