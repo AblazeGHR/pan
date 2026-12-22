@@ -8,6 +8,30 @@ const pan: NativeControlState = { workerId: 'w', mode: 'pan', generation: 0, err
 const native: NativeControlState = { ...pan, mode: 'native', generation: 1 };
 beforeEach(() => { request.mockReset(); store.setState({ sessions: {}, switching: {}, terminalViews: {} }); });
 describe('native ownership receipts', () => {
+  it.each(['pan', 'native'] as const)('does not apply a refresh started during a switch to %s', async (target) => {
+    const id = `during-${target}`;
+    const old = { ...(target === 'pan' ? native : pan), generation: 5, workerGeneration: 7, enabled: true };
+    const next = { ...old, mode: target, generation: 6 };
+    store.setState({ sessions: { [id]: old } });
+    useSessionStore.setState({ sessions: [{ id, name: id, history: [], nativeControl: true, alwaysThinkingEnabled: false, effort: '' }] });
+    let resolvePost!: (state: NativeControlState) => void;
+    let resolveGet: ((state: NativeControlState) => void) | undefined;
+    request.mockImplementation((_id, path) => new Promise((resolve) => {
+      if (path === '/mode') resolvePost = resolve;
+      else resolveGet = resolve;
+    }));
+    const switching = store.getState().switchMode(id, target);
+    const refresh = store.getState().refresh(id);
+    resolvePost(next); await switching;
+    resolveGet?.({ ...old, enabled: false });
+    await refresh;
+    expect(store.getState().sessions[id]).toEqual(next);
+    expect(useSessionStore.getState().sessions[0]?.nativeControl).toBe(true);
+    request.mockResolvedValueOnce({ ...next, generation: 7, enabled: false });
+    await store.getState().refresh(id);
+    expect(store.getState().sessions[id]).toMatchObject({ mode: target, generation: 7 });
+    expect(useSessionStore.getState().sessions[0]?.nativeControl).toBe(false);
+  });
   it('accepts a lost Pan response only when the same worker generation confirms Pan', async () => {
     store.setState({ sessions: { lostpan: { ...native, workerGeneration: 7 } } });
     request.mockRejectedValueOnce(new Error('lost'));

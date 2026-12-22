@@ -10,11 +10,13 @@ interface NativeStore {
   showTerminal: (id: string, visible: boolean) => void;
   refresh: (id: string) => Promise<void>;
   switchMode: (id: string, mode: 'pan' | 'native') => Promise<void>;
+  pendingCreatedNative: (id: string) => Promise<NativeControlState> | undefined;
   configureSession: (id: string, enabled: boolean) => Promise<NativeConfiguration>;
   configurePassthrough: (id: string, enabled: boolean) => Promise<void>;
 }
 const revisions: Record<string, number> = {};
 const viewRevisions: Record<string, number> = {};
+const pendingCreatedNative = new Map<string, Promise<NativeControlState>>();
 function sameControlState(a: NativeControlState | undefined, b: NativeControlState): boolean {
   if (!a) return false;
   const keys = Object.keys(a) as (keyof NativeControlState)[];
@@ -23,12 +25,13 @@ function sameControlState(a: NativeControlState | undefined, b: NativeControlSta
 }
 export const useNativeControlStore = create<NativeStore>((set, get) => ({
   sessions: {}, switching: {}, terminalViews: {},
+  pendingCreatedNative: (id) => pendingCreatedNative.get(id),
   showTerminal: (id, visible) => {
     viewRevisions[id] = (viewRevisions[id] ?? 0) + 1;
     set((current) => ({ terminalViews: { ...current.terminalViews, [id]: visible } }));
   },
   refresh: async (id) => {
-    if (isLocalSessionIdentity(id)) return;
+    if (isLocalSessionIdentity(id) || get().switching[id]) return;
     const revision = revisions[id] ?? 0;
     const state = await nativeRequest<NativeControlState>(id);
     set((current) => current.switching[id] || revision !== (revisions[id] ?? 0)
@@ -80,6 +83,13 @@ export const useNativeControlStore = create<NativeStore>((set, get) => ({
   switchMode: async (id, mode) => {
     if (get().switching[id]) throw new Error('Control switch busy');
     const previous = get().sessions[id];
+    let acceptCreated: ((state: NativeControlState) => void) | undefined;
+    let rejectCreated: ((error: unknown) => void) | undefined;
+    if (mode === 'native' && previous?.mode === 'pan' && previous.workerId === null && previous.workerGeneration === null) {
+      const pending = new Promise<NativeControlState>((resolve, reject) => { acceptCreated = resolve; rejectCreated = reject; });
+      void pending.catch(() => {});
+      pendingCreatedNative.set(id, pending);
+    }
     revisions[id] = (revisions[id] ?? 0) + 1;
     const viewRevision = viewRevisions[id] ?? 0;
     set((current) => ({ switching: { ...current.switching, [id]: true },
@@ -97,7 +107,12 @@ export const useNativeControlStore = create<NativeStore>((set, get) => ({
       set((current) => ({ sessions: { ...current.sessions, [id]: { ...current.sessions[id], ...state } },
         terminalViews: viewRevision === (viewRevisions[id] ?? 0)
           ? { ...current.terminalViews, [id]: mode === 'native' } : current.terminalViews }));
+      if (acceptCreated) {
+        if (state.mode === 'native' && state.workerId && state.workerGeneration != null) acceptCreated(state);
+        else rejectCreated?.(new Error('Created native owner unconfirmed'));
+      }
     } catch (error) {
+      rejectCreated?.(error);
       // Ownership is unknown after a lost receipt, not automatically Pan.
       set((current) => ({ sessions: { ...current.sessions, [id]: {
         ...current.sessions[id],
@@ -124,6 +139,7 @@ export const useNativeControlStore = create<NativeStore>((set, get) => ({
       } catch { /* keep unknown ownership and suspend both input surfaces */ }
       throw error;
     } finally {
+      pendingCreatedNative.delete(id);
       set((current) => ({ switching: { ...current.switching, [id]: false } }));
     }
   },

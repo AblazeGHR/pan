@@ -9,6 +9,7 @@ import { useWorkerStore } from '@/stores/workerStore';
 import { DEFAULT_SETTINGS, useAppSettingsStore } from '@/stores/appSettingsStore';
 import * as api from '@/services/api';
 import { useNativeControlStore } from '@/stores/nativeControlStore';
+import * as nativeApi from '@/services/nativeControl';
 
 function mockMatchMedia(matches = false) {
   vi.stubGlobal('matchMedia', vi.fn().mockImplementation((query: string) => ({
@@ -154,6 +155,53 @@ describe('TopBar compact worker presentation', () => {
     await act(async () => { release(); });
     await waitFor(() => expect(useNativeControlStore.getState().sessions[sid]?.mode).toBe('pan'));
     expect(switchMode.mock.calls).toEqual([[sid, 'native'], [sid, 'pan']]);
+  });
+  it('returns a worker created by the in-flight native entry after a history choice', async () => {
+    const sid = 'session-123456789';
+    useSessionStore.setState((state) => ({ sessions: state.sessions.map((s) => ({ ...s, adapter: 'cbc', nativeControl: true })) }));
+    useNativeControlStore.setState({ sessions: { [sid]: { workerId: null, workerGeneration: null, mode: 'pan', generation: 0, error: null } } });
+    vi.spyOn(useNativeControlStore.getState(), 'refresh').mockResolvedValue();
+    let release!: (value: unknown) => void;
+    const request = vi.spyOn(nativeApi, 'nativeRequest').mockImplementation((_id, path, body) => {
+      if (path === '/mode' && (body as { mode: string }).mode === 'native') return new Promise((resolve) => { release = resolve; });
+      return Promise.resolve({ workerId: 'created-worker', workerGeneration: 2, mode: 'pan', generation: 2, error: null }) as never;
+    });
+    render(<TopBar />);
+    fireEvent.click(screen.getByRole('button', { name: 'Terminal TUI' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to Raw view' }));
+    await act(async () => { release({ workerId: 'created-worker', workerGeneration: 2, mode: 'native', generation: 1, error: null }); });
+    await waitFor(() => expect(request).toHaveBeenCalledWith(sid, '/mode', { mode: 'pan' }));
+    expect(useNativeControlStore.getState().sessions[sid]?.mode).toBe('pan');
+  });
+  it('does not treat a failed entry reconciled as native as a confirmed creation', async () => {
+    const sid = 'session-123456789';
+    useSessionStore.setState((state) => ({ sessions: state.sessions.map((s) => ({ ...s, adapter: 'cbc', nativeControl: true })) }));
+    useNativeControlStore.setState({ sessions: { [sid]: { workerId: null, workerGeneration: null, mode: 'pan', generation: 0, error: null } } });
+    vi.spyOn(useNativeControlStore.getState(), 'refresh').mockResolvedValue();
+    let fail!: (error: Error) => void;
+    const request = vi.spyOn(nativeApi, 'nativeRequest').mockImplementation((_id, path) => {
+      if (path === '/mode') return new Promise((_resolve, reject) => { fail = reject; });
+      return Promise.resolve({ workerId: 'created-worker', workerGeneration: 2, mode: 'native', generation: 1, error: null }) as never;
+    });
+    render(<TopBar />);
+    fireEvent.click(screen.getByRole('button', { name: 'Terminal TUI' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to Raw view' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to Bubble view' }));
+    await act(async () => { fail(new Error('lost')); });
+    await waitFor(() => expect(useNativeControlStore.getState().switching[sid]).toBe(false));
+    expect(request.mock.calls.filter(([, path, body]) => path === '/mode' && (body as { mode: string }).mode === 'pan')).toHaveLength(0);
+    expect(useNativeControlStore.getState().sessions[sid]?.mode).toBe('native');
+    expect(useUIStore.getState().toastQueue.filter((toast) => toast.message.startsWith('History view opened'))).toHaveLength(1);
+  });
+  it('does not infer a created native owner from an unrelated busy operation', async () => {
+    const sid = 'session-123456789';
+    useNativeControlStore.setState({ sessions: { [sid]: { workerId: null, workerGeneration: null, mode: 'pan', generation: 0, error: null } }, switching: { [sid]: true } });
+    const switchMode = vi.spyOn(useNativeControlStore.getState(), 'switchMode');
+    render(<TopBar />);
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to Raw view' }));
+    act(() => useNativeControlStore.setState({ sessions: { [sid]: { workerId: 'other', workerGeneration: 2, mode: 'native', generation: 1, error: null } }, switching: { [sid]: false } }));
+    await waitFor(() => expect(useUIStore.getState().toastQueue.some((toast) => toast.message.startsWith('History view opened'))).toBe(true));
+    expect(switchMode).not.toHaveBeenCalled();
   });
   it('does not issue a return against a replacement worker after a pending entry', async () => {
     const sid = 'session-123456789';

@@ -11,7 +11,8 @@ import './index.css';
 // this does not connect to a running Pan instance or a provider.
 useSessionStore.setState({ currentSessionId: 'native-browser', sessions: [{
   id: 'native-browser', name: 'Native control browser fixture', adapter: new URLSearchParams(window.location.search).get('adapter') === 'cbc' ? 'cbc' : 'codex',
-  workerId: 'same-worker', workerStatus: 'idle',
+  workerId: new URLSearchParams(window.location.search).get('noworker') === '1' ? undefined : 'same-worker',
+  workerStatus: new URLSearchParams(window.location.search).get('noworker') === '1' ? undefined : 'idle',
   nativeControl: new URLSearchParams(window.location.search).get('standard') !== '1', alwaysThinkingEnabled: false, effort: '', history: [],
 }], currentMessages: [] });
 useAppSettingsStore.setState({ ...DEFAULT_SETTINGS, loaded: true });

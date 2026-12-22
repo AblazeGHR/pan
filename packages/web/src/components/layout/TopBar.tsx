@@ -61,13 +61,21 @@ function returnHistoryControl(id: string): Promise<void> {
     const initial = useNativeControlStore.getState();
     const identity = initial.sessions[id];
     if (initial.switching[id]) {
-      await new Promise<void>((resolve) => {
-        const unsubscribe = useNativeControlStore.subscribe((state) => {
-          if (!state.switching[id]) { unsubscribe(); resolve(); }
+      const created = identity?.workerId === null ? initial.pendingCreatedNative(id) : undefined;
+      const receipt = created ? await created : undefined;
+      if (!created) {
+        await new Promise<void>((resolve) => {
+          const unsubscribe = useNativeControlStore.subscribe((state) => {
+            if (!state.switching[id]) { unsubscribe(); resolve(); }
+          });
         });
-      });
+      }
       const settled = useNativeControlStore.getState().sessions[id];
-      if (!identity?.workerId || identity.workerGeneration == null
+      if (receipt) {
+        if (useNativeControlStore.getState().switching[id] || settled?.mode !== 'native'
+          || settled.workerId !== receipt.workerId || settled.workerGeneration !== receipt.workerGeneration
+          || settled.generation !== receipt.generation) throw new Error('Control ownership unconfirmed');
+      } else if (!identity?.workerId || identity.workerGeneration == null
         || settled?.workerId !== identity.workerId || settled.workerGeneration !== identity.workerGeneration
         || settled.mode === 'switching') throw new Error('Control ownership unconfirmed');
     }
@@ -175,9 +183,10 @@ export function TopBar({ rightAction }: { rightAction?: ReactNode }) {
     terminalEntry.cancelAutoEnter();
     setChatViewStyle(value);
     if (currentSession) useNativeControlStore.getState().showTerminal(currentSession.id, false);
+    const reportFailure = currentSession ? !pendingHistoryReturns.has(currentSession.id) : false;
     try {
       if (currentSession) await returnHistoryControl(currentSession.id);
-    } catch { showToast('History view opened; control ownership is unconfirmed and input remains suspended', 'error'); }
+    } catch { if (reportFailure) showToast('History view opened; control ownership is unconfirmed and input remains suspended', 'error'); }
   };
   const delayedRestartState = useWorkerStore((s) =>
     currentSession?.id ? s.delayedRestarts[currentSession.id] : undefined,

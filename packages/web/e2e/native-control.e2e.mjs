@@ -35,7 +35,9 @@ try {
   const writes = []; const errors = []; const modes = []; const configurations = [];
   let rejectSwitch = false; let losePanReceipt = false;
   let holdNative = false; let releaseNative; let notifyNativeStarted;
-  const state = () => ({ workerId: 'same-worker', workerGeneration: 1, mode, generation, error: null, enabled, pendingEnabled });
+  let workerId = null; let workerGeneration = null; let notifyInitialStatus;
+  const initialStatus = new Promise((resolve) => { notifyInitialStatus = resolve; });
+  const state = () => ({ workerId, workerGeneration, mode, generation, error: null, enabled, pendingEnabled });
   page.on('pageerror', (error) => errors.push(error.message));
   await page.route('**/api/**', async (route) => {
     const request = route.request(); const path = new URL(request.url()).pathname;
@@ -54,6 +56,7 @@ try {
           await new Promise((resolve) => { releaseNative = resolve; });
           holdNative = false;
         }
+        if (request.postDataJSON().mode === 'native' && workerId === null) { workerId = 'same-worker'; workerGeneration = 1; }
         mode = request.postDataJSON().mode; generation++; modes.push(mode);
         if (mode === 'pan' && losePanReceipt) {
           losePanReceipt = false;
@@ -65,13 +68,27 @@ try {
         const cursor = new URL(request.url()).searchParams.get('cursor');
         result = { ...state(), cursor: '25', gap: false, data: cursor === '0' ? Buffer.from('Codex native 中文\r\n').toString('base64') : '' };
       } else result = state();
-      await route.fulfill({ json: { ok: true, result } }); return;
+      await route.fulfill({ json: { ok: true, result } });
+      if (path.endsWith('/native-control') && workerId === null) notifyInitialStatus();
+      return;
     }
     if (path.endsWith('/queue')) result = { items: [{ id: 'q-browser', text: 'Durable queue retained', source: 'user', kind: 'task', createdAt: '2026-10-10T00:00:00Z', meta: { dispatchState: 'queued', revision: 1 } }], queueRevision: 1, paused: false };
     await route.fulfill({ json: result });
   });
-  await page.goto(url);
+  await page.goto(`${url}&noworker=1`);
   const tui = page.getByRole('button', { name: 'Terminal TUI', exact: true });
+  await initialStatus;
+  const firstNativeStarted = new Promise((resolve) => { notifyNativeStarted = resolve; });
+  holdNative = true;
+  await tui.click();
+  await firstNativeStarted;
+  await page.getByRole('button', { name: 'Switch to Raw view' }).click();
+  releaseNative();
+  await page.locator('[contenteditable="true"][data-placeholder]').waitFor({ state: 'visible' });
+  assert.deepEqual(modes, ['native', 'pan']);
+  assert.equal(await page.getByText('History view opened; control ownership is unconfirmed and input remains suspended').count(), 0);
+  modes.length = 0;
+  await page.goto(url);
   try { await tui.click({ timeout: 10000 }); }
   catch (error) { throw new Error(`${error.message}; page errors: ${JSON.stringify(errors)}; body: ${await page.locator('body').innerText()}`); }
   await page.getByTestId('native-terminal').waitFor({ state: 'visible' });
