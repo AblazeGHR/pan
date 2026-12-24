@@ -2,10 +2,12 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from packages.core import session as _sess
+from packages.core.agent_control import actor
 from packages.web import server
 
 
@@ -49,37 +51,29 @@ def test_selected_parent_and_child_do_not_duplicate_or_delete_unrelated_session(
 def test_batch_endpoint_expands_child_first_and_keeps_worker_cleanup(monkeypatch):
     calls = []
     scheduled = []
+    parent = _session("parent", ["child"])
+    child = _session("child")
+    child.managed_by = parent.id
+    child.readonly_session = True
+    unrelated = _session("unrelated")
+    for record in (parent, child, unrelated):
+        _sess.save_full(record)
+    _sess._cache.clear()
 
-    class FakeSessions:
-        def expand_managed_descendants(self, roots):
-            assert roots == ["parent"]
-            return ["child"]
+    def delete_with_release(sid):
+        calls.extend([("release", sid), ("delete", sid)])
 
-        def release(self, sid):
-            calls.append(("release", sid))
+    def find_worker(sid):
+        return SimpleNamespace(worker_id="worker-child", session_id=sid) if sid == "child" else None
 
-        def delete(self, sid):
-            calls.append(("delete", sid))
-
-        def delete_with_release(self, sid):
-            error = self.release(sid)
-            if error:
-                return error
-            self.delete(sid)
-            return None
-
-    class FakeWorker:
-        def find_worker_by_session(self, sid):
-            return SimpleNamespace(worker_id="worker-child", session_id=sid) if sid == "child" else None
-
-        async def cleanup_worker_background(self, worker_id, sid):
-            calls.append(("cleanup", sid))
+    cleanup = AsyncMock()
 
     async def fake_broadcast(payload):
         calls.append(("broadcast", payload["sessionIds"]))
 
-    monkeypatch.setattr(server, "sess", FakeSessions())
-    monkeypatch.setattr(server, "worker", FakeWorker())
+    monkeypatch.setattr(_sess, "delete_with_release", delete_with_release)
+    monkeypatch.setattr(server.worker, "find_worker_by_session", find_worker)
+    monkeypatch.setattr(server.worker, "cleanup_worker_background", cleanup)
     monkeypatch.setattr(server, "broadcast", fake_broadcast)
     monkeypatch.setattr(server, "_cleanup_mcp_config", lambda sid: calls.append(("mcp", sid)))
     monkeypatch.setattr(server, "_cleanup_kimi_home", lambda sid: calls.append(("kimi", sid)))
@@ -88,13 +82,20 @@ def test_batch_endpoint_expands_child_first_and_keeps_worker_cleanup(monkeypatch
         coro.close()
     monkeypatch.setattr(asyncio, "create_task", capture_task)
 
-    result = asyncio.run(server.api_batch_delete_sessions({
-        "sessionIds": ["parent"], "cascadeSessionIds": ["parent"],
-    }))
+    selection = {"sessionIds": ["parent"], "cascadeSessionIds": ["parent"]}
+    with actor("agent"):
+        denied = asyncio.run(server.api_batch_delete_sessions(selection))
+    assert denied["error"]["code"] == "readonly_session"
+    assert denied["error"]["sessionId"] == "child"
+    assert calls == [] and scheduled == []
+    with actor("user"):
+        result = asyncio.run(server.api_batch_delete_sessions(selection))
     assert result["deleted"] == 2
     assert [sid for action, sid in calls if action == "release"] == ["child", "parent"]
+    assert [sid for action, sid in calls if action == "delete"] == ["child", "parent"]
     assert result["sessionIds"] == ["child", "parent"]
     assert len(scheduled) == 1  # worker cleanup remains detached/background work
+    cleanup.assert_called_once_with("worker-child", "child")
     assert ("broadcast", ["child", "parent"]) in calls
 
 

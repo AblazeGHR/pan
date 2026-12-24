@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ import pytest
 def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
     from packages.web import server
     from packages.core import config, source_notifications as notifications
+    from packages.core.adapters import get_adapter
     from packages.core.manifest_loader import load_manifests, REPO_ROOT
     from packages.plugins.panels import panel_lifespan
     from packages.automation.service import Service
@@ -28,6 +30,14 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
     import uvicorn
     from packages.jobs.window import command_window_options
 
+    node = shutil.which('node')
+    assert node, 'Node.js is required on PATH for the production Chromium fixture'
+    try:
+        agy = get_adapter('agy')
+    except KeyError:
+        pass  # The fixture also runs on baselines predating AGY registration.
+    else:
+        monkeypatch.setattr(agy, 'resolved_cli_argv', lambda: [str(tmp_path / 'missing-agy')])
     evidence = Path(os.environ.get('CC_SWITCH_TEST_EVIDENCE', str(tmp_path / 'browser-evidence')))
     evidence.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(server, 'DATA_DIR', tmp_path / 'data')
@@ -143,16 +153,16 @@ def test_owned_http_and_production_chromium(tmp_path, monkeypatch):
                 plugin.controller.path.unlink()
                 env = {**os.environ, 'PAN_TEST_BASE': base, 'PAN_TEST_EVIDENCE': str(evidence),
                        'PAN_TEST_PASSWORD': 'owned-test-password-cc-rotation'}
-                process = await asyncio.to_thread(subprocess.run, ['D:/software/nodeJs/node.exe',
+                process = await asyncio.to_thread(subprocess.run, [node,
                     str(REPO_ROOT / 'packages/web/e2e/cc-switch-auto-rotation.e2e.mjs')], env=env,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150, **command_window_options())
                 (evidence / 'http-browser.log').write_bytes(process.stdout)
-                assert process.returncode == 0, process.stdout.decode('utf-8', errors='replace')[-4000:]
-                cache = await asyncio.to_thread(subprocess.run, ['D:/software/nodeJs/node.exe',
+                assert process.returncode == 0, process.stdout.decode('utf-8', errors='replace')[:4000]
+                cache = await asyncio.to_thread(subprocess.run, [node,
                     str(REPO_ROOT / 'packages/web/e2e/cc-switch-panel-cache.e2e.mjs')], env=env,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150, **command_window_options())
                 (evidence / 'cache-http-browser.log').write_bytes(cache.stdout)
-                assert cache.returncode == 0, cache.stdout.decode('utf-8', errors='replace')[-4000:]
+                assert cache.returncode == 0, cache.stdout.decode('utf-8', errors='replace')[:4000]
                 # The browser enabled explicit plugin recovery grants. Establish
                 # a blocked cycle and recover one window, then both, through the
                 # real quota sampler and production source outbox entry point.

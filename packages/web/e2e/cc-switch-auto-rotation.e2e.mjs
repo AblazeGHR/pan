@@ -47,6 +47,16 @@ async function verifyAccountDragging(context) {
   const insertion = page.getByTestId('account-order-insertion');
   const handle = i => rows.nth(i).getByRole('button', { name: /^调整/ });
   const scrollport = page.locator('section').filter({ has: page.getByRole('heading', { name: 'CC Switch', exact: true }) }).first();
+  const navigateForDragging = async navigate => {
+    const diagnostic = page.waitForResponse(response => response.url() === `${base}/api/cli/status`);
+    await navigate();
+    const status = await (await diagnostic).json();
+    // The asynchronously loaded CLI banner sits above the list. Let it take
+    // its space before sampling pointer coordinates for a real drag.
+    if (status.adapters.some(adapter => !adapter.available)) {
+      await expect(page.getByRole('alert').filter({ hasText: /部分 Agent CLI 不可用|未检测到可用 Agent CLI/ })).toBeVisible();
+    }
+  };
   const begin = async i => {
     await handle(i).scrollIntoViewIfNeeded();
     const b = await handle(i).boundingBox(); assert.ok(b);
@@ -64,23 +74,28 @@ async function verifyAccountDragging(context) {
     await expect(preview).toHaveCount(0); await expect(insertion).toHaveCount(0);
     assert.equal(await rows.evaluateAll(nodes => nodes.some(n => /opacity-70|ring-2/.test(n.className))), false);
   };
+  const rowInList = i => rows.nth(i).evaluate(row => {
+    const rect = row.getBoundingClientRect();
+    const list = row.closest('ul').getBoundingClientRect();
+    return { x: rect.x - list.x, y: rect.y - list.y, width: rect.width, height: rect.height };
+  });
   try {
     await page.setViewportSize({ width: 1100, height: 850 });
-    await page.goto(`${base}/react/plugins/cc-switch-bridge/accounts`);
+    await navigateForDragging(() => page.goto(`${base}/react/plugins/cc-switch-bridge/accounts`));
     await expect(rows).toHaveCount(28);
     await expect(handle(0)).toBeEnabled();
     let x = await begin(0);
-    const before = await rows.nth(1).boundingBox();
+    const before = await rowInList(1);
     await moveTo(x, 1, true);
     await expect(preview).toContainText('第 2 位');
-    assert.deepEqual(await rows.nth(1).boundingBox(), before, 'rows stay fixed during drag');
+    assert.deepEqual(await rowInList(1), before, 'preview must not rearrange rows within the list');
     await page.screenshot({ path: path.join(evidence, 'drag-desktop-insertion.png') });
     await page.mouse.up(); await expect.poll(() => writes.length).toBe(1); await clean();
     await expect(rows.first().getByRole('heading')).toHaveText('Drag account 01');
     x = await begin(1); await moveTo(x, 0);
     await page.mouse.up(); await expect.poll(() => writes.length).toBe(2); await clean();
     await expect(rows.first().getByRole('heading')).toHaveText('Drag account 00');
-    await page.reload(); await expect(handle(0)).toBeEnabled();
+    await navigateForDragging(() => page.reload()); await expect(handle(0)).toBeEnabled();
     await expect(rows.first().getByRole('heading')).toHaveText('Drag account 00');
 
     // A side-panel release cancels, but leaving and returning while held works.
@@ -131,7 +146,7 @@ async function verifyAccountDragging(context) {
       failure = code;
       const confirmed = state.providers.map(p => p.id);
       x = await begin(0); await moveTo(x, 1, true); await page.mouse.up();
-      await expect(page.getByRole('alert')).toContainText(code); await clean();
+      await expect(page.getByRole('alert').filter({ hasText: code })).toBeVisible(); await clean();
       assert.deepEqual(await rows.getByRole('heading').allTextContents(), state.providers.map(p => p.name));
       assert.deepEqual(state.providers.map(p => p.id), confirmed);
       if (code === 'outcome_unknown') {
@@ -145,7 +160,7 @@ async function verifyAccountDragging(context) {
     failure = null;
     let resumeRead;
     releaseRead = new Promise(resolve => { resumeRead = resolve; });
-    await page.reload();
+    await navigateForDragging(() => page.reload());
     await expect(handle(0)).toBeDisabled();
     assert.equal(writes.length, 7);
     resumeRead(); releaseRead = null; await expect(handle(0)).toBeEnabled();
@@ -153,12 +168,19 @@ async function verifyAccountDragging(context) {
     // Real CDP touch input on a narrow viewport; body swipe remains scrolling.
     await page.setViewportSize({ width: 390, height: 850 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    await handle(0).scrollIntoViewIfNeeded();
+    // With the CLI banner and wrapped controls, a visible first handle alone
+    // does not mean the lower half of the second row is in the scrollport.
+    await rows.nth(1).scrollIntoViewIfNeeded();
     const touch = await context.newCDPSession(page);
     const b = await handle(0).boundingBox(), t = await rows.nth(1).boundingBox();
+    const touchPort = await scrollport.boundingBox();
     const tx = b.x + b.width / 2, ty = b.y + b.height / 2;
+    const visibleBottom = Math.min(touchPort.y + touchPort.height, page.viewportSize().height);
+    const restingY = Math.min(t.y + t.height - 2, visibleBottom - 2);
+    assert.ok(ty >= Math.max(0, touchPort.y) && ty < visibleBottom, 'touch starts at the visible first handle');
+    assert.ok(restingY > t.y + t.height / 2, 'touch drops in the visible lower half of row two');
     await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: tx, y: ty }] });
-    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: tx, y: t.y + t.height - 2 }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: tx, y: restingY }] });
     await expect(preview).toContainText('第 2 位');
     await expect(insertion).toBeVisible();
     await page.screenshot({ path: path.join(evidence, 'drag-touch-390.png') });

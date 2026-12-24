@@ -26,7 +26,10 @@ class _Process:
         self.stdout = self
 
     async def read(self, _size=65536):
-        return self._chunks.pop(0) if self._chunks else b""
+        if self._chunks:
+            return self._chunks.pop(0)
+        self.returncode = 0
+        return b""
 
 
 def _line(value):
@@ -67,33 +70,30 @@ def test_stream_persists_before_result_then_idle_and_does_not_wait_for_enrich(mo
     saves = []
     events = []
     timeline = []
-    enrich_started = []
-    save_timings = []
-    event_timings = []
+    enrich_started = threading.Event()
+    release_enrich = threading.Event()
+    enrich_finished = threading.Event()
 
     original_save = _sess._save_body
 
     def save(value, **kwargs):
+        result = original_save(value, **kwargs)
         saves.append((value.last_result is not None, len(value.history)))
         timeline.append(("save", value.last_result is not None))
-        started = time.monotonic()
-        try:
-            return original_save(value, **kwargs)
-        finally:
-            save_timings.append(time.monotonic() - started)
+        return result
 
     async def broadcast(value):
         events.append(value)
-        event_timings.append((value.get("type"), time.monotonic()))
         timeline.append(("broadcast", value.get("type"), value.get("status")))
 
-    def slow_enrich(_session):
-        enrich_started.append(time.monotonic())
-        time.sleep(0.15)
+    def gated_enrich(_session):
+        enrich_started.set()
+        assert release_enrich.wait(10), "test did not release enrichment"
+        enrich_finished.set()
         return None
 
     monkeypatch.setattr(_sess, "_save_body", save)
-    monkeypatch.setattr(w.adapter, "enrich_after_result", slow_enrich)
+    monkeypatch.setattr(w.adapter, "enrich_after_result", gated_enrich)
     worker.set_broadcaster(broadcast)
     w.process = _Process([
         _line({"type": "system", "subtype": "init", "session_id": "cli-t041"}),
@@ -104,9 +104,17 @@ def test_stream_persists_before_result_then_idle_and_does_not_wait_for_enrich(mo
     ])
 
     async def scenario():
-        started = time.monotonic()
-        await worker._read_stdout(w)
-        elapsed = time.monotonic() - started
+        try:
+            # The watchdog only bounds a deadlock. The closed gate is what
+            # proves that persistence and the terminal broadcasts do not wait.
+            await asyncio.wait_for(worker._read_stdout(w), timeout=5)
+            assert await asyncio.to_thread(enrich_started.wait, 5)
+            assert not enrich_finished.is_set()
+        finally:
+            release_enrich.set()
+            scheduled = worker._usage_enrichment_tasks.get(s.id)
+            if scheduled is not None:
+                await asyncio.wait_for(scheduled, timeout=5)
         result_index = next(i for i, e in enumerate(events)
                             if e.get("type") == "worker.result")
         idle_index = next(i for i, e in enumerate(events)
@@ -127,16 +135,7 @@ def test_stream_persists_before_result_then_idle_and_does_not_wait_for_enrich(mo
             if item[0:2] == ("broadcast", "worker.result")
         )
         assert saved_terminal_index < result_timeline_index
-        assert elapsed < 0.12, (
-            f"terminal path waited for enrich: {elapsed:.3f}s; "
-            f"save_body_seconds={save_timings}; "
-            f"event_offsets={[(kind, stamp - started) for kind, stamp in event_timings]}; "
-            f"enrich_offsets={[stamp - started for stamp in enrich_started]}"
-        )
-        # Let the scheduled task finish so this test also proves the call was
-        # moved to a thread and remains eventual rather than being dropped.
-        await worker._run_usage_enrichment(s.id)
-        assert enrich_started
+        assert enrich_finished.is_set()
 
     try:
         asyncio.run(scenario())

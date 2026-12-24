@@ -371,7 +371,10 @@ def test_real_http_mcp_report_handoff_metadata_only(monkeypatch,record_property,
 
 
 @pytest.mark.parametrize("failure", ["reservation-save", "pause-after-save", "readonly-after-save", "lease-after-save", "owner-after-save"])
-def test_native_reservation_failure_or_final_gate_never_writes(monkeypatch, failure):
+def test_native_reservation_failure_or_final_gate_never_writes(monkeypatch, failure, tmp_path):
+    from packages.plugins.ipc import request
+    from tests.support.core_ipc import core_bridge
+
     async def run():
         s,a,b,_ = setup()
         _,stdin = runtime(s)
@@ -391,7 +394,16 @@ def test_native_reservation_failure_or_final_gate_never_writes(monkeypatch, fail
                     elif failure == "lease-after-save": worker.acquire_queue_edit_lock(s,"b","editor")
                     else: worker.find_alive_worker_by_session(s.id).native_control_mode = "manual"
             monkeypatch.setattr(sess,"_persist_async_outcome",persist)
-        result = await self_queue.report_consume(s.id)
+        # Core IPC binds the trusted Agent actor before the request enters the
+        # report reservation. Its shielded attempt must retain that actor.
+        bridge = core_bridge(server.app, tmp_path, caller=s)
+        try:
+            result = await asyncio.to_thread(request, {
+                "operation": "core_http", "session_id": s.id, "method": "POST",
+                "path": "/api/self-queue/report-consume", "body": {},
+            }, bridge.address)
+        finally:
+            await bridge.close()
         assert_private(result)
         assert not stdin.write.call_count and not s.history
         assert all(row in s.queue_pending for row in (a,b))

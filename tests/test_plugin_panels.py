@@ -38,7 +38,11 @@ def test_bridge_is_distinct_plugin_and_helper_is_hidden(manifest):
     assert plugin.panels[0]['renderer'] == 'account-switcher/v1'
     actions = plugin.panels[0]['actions']
     assert set(actions) == {'list', 'quota', 'switch', 'config', 'default_account',
-                            'order', 'rotation_status', 'rotation_config', 'recovery_config'}
+                            'order', 'rotation_status', 'rotation_config', 'recovery_config',
+                            'fallback_config'}
+    assert actions['fallback_config'] == {
+        'capability': 'cc-switch-bridge.fallback_config', 'effect': 'write_external',
+    }
     # The Panel is the manual path; automatic switching is never a Panel action.
     assert 'auto_switch' not in actions
 

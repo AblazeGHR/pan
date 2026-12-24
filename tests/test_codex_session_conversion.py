@@ -8,6 +8,7 @@ import pytest
 from fastapi import FastAPI
 
 from packages.core import session, worker
+from packages.core.agent_control import actor
 from packages.core.adapters import CodexAdapter
 from packages.core.adapters.cbc.adapter import CbcAdapter
 from packages.web import native_control_api as api
@@ -136,16 +137,29 @@ def test_native_busy_idle_projection_cannot_restart_early(target, monkeypatch):
 
 def test_other_adapter_readonly_and_security_gate_reject(target, monkeypatch):
     app, s, _ = target
+    supported_adapter = s.adapter
     # Capability gate, not a hardcoded name set: kimi declares
     # supports_native_control since the Terminal TUI landed (3bf174b1), so the
     # "other adapter" case must use one that genuinely has no native transport.
     s.adapter = "claude"
     assert request(app, {"enabled": True}).status_code == 409
-    s.adapter = "codex"; s.readonly_session = True
-    assert request(app, {"enabled": True}).status_code == 409
-    monkeypatch.setattr(api, "_enter", lambda req: (None, api.fail(403, "forbidden-origin")))
-    assert request(app, {"enabled": True}).status_code == 403
+    s.adapter = supported_adapter
+    s.readonly_session = True
+    with actor("agent"):
+        response = request(app, {"enabled": True})
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "native-control-unavailable"
+    with monkeypatch.context() as origin_gate:
+        origin_gate.setattr(api, "_enter", lambda req: (None, api.fail(403, "forbidden-origin")))
+        with actor("user"):
+            assert request(app, {"enabled": True}).status_code == 403
     assert "native_control_next" not in s.adapter_config
+    # Global auth binds authenticated browser requests as user operations.
+    with actor("user"):
+        response = request(app, {"enabled": True})
+    assert response.status_code == 200
+    assert response.json()["result"]["pendingEnabled"] is True
+    assert s.readonly_session is True
 
 
 @pytest.mark.parametrize("enabled", [True, False])
