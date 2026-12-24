@@ -110,31 +110,44 @@ def test_stream_persists_before_result_then_idle_and_does_not_wait_for_enrich(mo
             await asyncio.wait_for(worker._read_stdout(w), timeout=5)
             assert await asyncio.to_thread(enrich_started.wait, 5)
             assert not enrich_finished.is_set()
+
+            assert any(has_result for has_result, _ in saves), (
+                "the terminal result must be saved before enrichment completes"
+            )
+            result_index = next(
+                (i for i, e in enumerate(events) if e.get("type") == "worker.result"),
+                None,
+            )
+            assert result_index is not None, (
+                "worker.result must be published before enrichment completes"
+            )
+            idle_index = next(
+                (i for i, e in enumerate(events)
+                 if e.get("type") == "worker.status" and e.get("status") == "idle"),
+                None,
+            )
+            assert idle_index is not None, (
+                "worker.status idle must be published before enrichment completes"
+            )
+            assert result_index < idle_index
+            assert events[result_index]["result"] == s.last_result["result"] == "answer"
+            assert events[result_index]["executionSeq"] == 2
+            assert events[idle_index]["executionSeq"] == 2
+            assert s.last_result["executionSeq"] == 2
+            assert s.terminal_results[-1]["executionSeq"] == 2
+            saved_terminal_index = next(
+                i for i, item in enumerate(timeline) if item == ("save", True)
+            )
+            result_timeline_index = next(
+                i for i, item in enumerate(timeline)
+                if item[0:2] == ("broadcast", "worker.result")
+            )
+            assert saved_terminal_index < result_timeline_index
         finally:
             release_enrich.set()
             scheduled = worker._usage_enrichment_tasks.get(s.id)
             if scheduled is not None:
                 await asyncio.wait_for(scheduled, timeout=5)
-        result_index = next(i for i, e in enumerate(events)
-                            if e.get("type") == "worker.result")
-        idle_index = next(i for i, e in enumerate(events)
-                          if e.get("type") == "worker.status"
-                          and e.get("status") == "idle")
-        assert result_index < idle_index
-        assert events[result_index]['executionSeq'] == 2
-        assert events[idle_index]['executionSeq'] == 2
-        assert s.last_result['executionSeq'] == 2
-        assert s.terminal_results[-1]['executionSeq'] == 2
-        assert any(has_result for has_result, _ in saves)
-        saved_terminal_index = next(
-            i for i, item in enumerate(timeline)
-            if item == ("save", True)
-        )
-        result_timeline_index = next(
-            i for i, item in enumerate(timeline)
-            if item[0:2] == ("broadcast", "worker.result")
-        )
-        assert saved_terminal_index < result_timeline_index
         assert enrich_finished.is_set()
 
     try:
