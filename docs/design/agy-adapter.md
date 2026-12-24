@@ -4,6 +4,8 @@
 然后按普通 Session 的方式发送。Pan 主机须安装官方 `agy`，并在启动 Pan 的 PATH 中可见。
 可用性检查只运行 `agy acp --help`，使用临时工作目录和环境。登录由用户在同一主机
 自行运行 `agy login`。登录成功后重启该 Session，再根据上一轮结果决定是否重新发送。
+如果 AGY 缺失或版本过旧，新建弹窗会在 adapter 下拉框旁显示 `AGY unavailable` 和
+安装提示或具体原因。诊断来源是 `GET /api/cli/status`。
 
 Google 允许第三方界面使用受支持的接口运行原版 CLI。此接入面向单个本地用户，
 会话请求进入官方 CLI，认证、权益、模型默认值及配额由 CLI 管理。Pan 不读取官方私有会话、
@@ -58,3 +60,12 @@ Session 后从同一个官方 ID 继续。已交接的 prompt 不会自动重发
 的 `4d2733921c2959dc5d22c777af67ee37f394c706`，未引入协议库。
 Windows 的 AGY 1.6.4 可用性验证限于 CLI 版本、帮助和 MA 的无凭据 ACP 初始化。
 Pan 端到端验证使用合成 ACP 子进程和临时数据目录。
+
+## 自动化验证
+
+Linux 和 macOS 的 `posix-fast` 收集并运行 `tests/test_agy_protocol.py` 和
+`tests/test_agy_http.py`。协议及 HTTP 场景只使用合成进程。Windows 完整测试使用
+`AGY_E2E_PLAYWRIGHT=1` 运行真实浏览器场景。它加载已构建的 Web 产物，并通过
+`PLAYWRIGHT_BROWSERS_PATH` 使用 CI 安装的 Playwright Chromium headless shell。
+本地复验也可直接用 `AGY_E2E_CHROME` 指定 Chrome 可执行文件。
+[Playwright 浏览器管理](https://playwright.dev/docs/browsers#managing-browser-binaries)

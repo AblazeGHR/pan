@@ -18,6 +18,7 @@ from tests.support.authorization import authenticate_user_requests
 
 
 ROOT = Path(__file__).resolve().parents[1]
+USE_PLAYWRIGHT_CHROMIUM = os.environ.get("AGY_E2E_PLAYWRIGHT") == "1"
 
 
 def wait_for(check, timeout=15):
@@ -47,17 +48,22 @@ class Runtime:
         log = self.data_root / "wire.jsonl"
         return [json.loads(line) for line in log.read_text(encoding="utf8").splitlines()] if log.exists() else []
 
-    def start(self):
+    def isolated_environment(self):
         # Copy only OS/Python prerequisites and point all user data at the fixture.
         allowed = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "LANG"}
         env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
         home = self.data_root / "home"
-        home.mkdir()
+        home.mkdir(exist_ok=True)
         env.update(dict.fromkeys(("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
                                   "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
                                   "TEMP", "TMP", "TMPDIR"), str(home)))
+        return env
+
+    def start(self):
+        env = self.isolated_environment()
         env.update(AGY_FIXTURE_ROOT=str(self.data_root), PYTHONPATH=str(ROOT),
-                   PAN_PYTHON=sys.executable, PAN_API_URL=self.base_url, PAN_PORT=str(self.port))
+                   PAN_PYTHON=sys.executable, PAN_API_URL=self.base_url, PAN_PORT=str(self.port),
+                   PYTHONNOUSERSITE="1")
         with (self.data_root / "pan.log").open("wb") as log:
             self.process = subprocess.Popen(
                 [sys.executable, "-m", "tests.support.agy_http_server", "--port", str(self.port),
@@ -257,16 +263,34 @@ def test_agy_mcp_session_create_uses_registered_adapter(runtime, monkeypatch):
     ]
 
 
-@pytest.mark.skipif(not os.environ.get("AGY_E2E_CHROME"), reason="opt-in built Web/Chromium scenario")
+@pytest.mark.skipif(
+    not USE_PLAYWRIGHT_CHROMIUM and not os.environ.get("AGY_E2E_CHROME"),
+    reason="requires AGY_E2E_PLAYWRIGHT=1 or a local AGY_E2E_CHROME executable",
+)
 def test_agy_real_browser(runtime):
     from packages.automation.auth import UserAuth
     from tests.support.auth_credentials import provision
 
+    assert (ROOT / "packages" / "web" / "dist" / "index.html").is_file(), "build packages/web before running AGY Chromium"
+    env = runtime.isolated_environment()
+    # Branded Chrome must resolve Windows' default data location before it
+    # will allow DevTools against Playwright's separate temporary profile.
+    app_data = Path(env["USERPROFILE"]) / "AppData"
+    browser_paths = {"APPDATA": app_data / "Roaming", "LOCALAPPDATA": app_data / "Local",
+                     "TEMP": app_data / "Local" / "Temp", "TMP": app_data / "Local" / "Temp"}
+    for key, path in browser_paths.items():
+        path.mkdir(parents=True, exist_ok=True)
+        env[key] = str(path)
+    command = ["node", str(ROOT / "tests" / "support" / "agy_browser.mjs"), runtime.base_url]
+    if USE_PLAYWRIGHT_CHROMIUM:
+        assert os.environ.get("PLAYWRIGHT_BROWSERS_PATH"), "set PLAYWRIGHT_BROWSERS_PATH to the installed Playwright browsers"
+        env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+    else:
+        command.append(os.environ["AGY_E2E_CHROME"])
+
     password = provision(UserAuth(runtime.data_root / "automation"))
     result = subprocess.run(
-        ["node", str(ROOT / "tests" / "support" / "agy_browser.mjs"),
-         runtime.base_url, os.environ["AGY_E2E_CHROME"]],
-        input=password, text=True, capture_output=True, check=False, timeout=45,
+        command, env=env, input=password, text=True, capture_output=True, check=False, timeout=45,
         cwd=ROOT, **command_window_options(),
     )
     assert result.returncode == 0, result.stderr

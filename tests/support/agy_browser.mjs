@@ -39,6 +39,7 @@ try {
   await expect(page.getByText('once', { exact: true }).first()).toBeVisible();
   await expect(page.getByText('AGY requests permission', { exact: true })).toHaveCount(0);
   console.log(JSON.stringify({
+    launch: executablePath ? 'explicit-chrome' : 'playwright-headless-shell',
     browser: browser.version(), adapter: created.adapter, createClick: true,
     sendClick: true, liveTextBeforeApproval: true, approvalClick: true, finalVisible: true,
   }));

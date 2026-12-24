@@ -61,6 +61,7 @@ jobs:
       - name: Run tests
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pan-playwright
+          AGY_E2E_PLAYWRIGHT: "1"
         run: python scripts/run_tests_isolated.py -- python -m pytest tests/ packages/qq -q -ra --junitxml=pytest-results.xml
 
       - name: Upload test results
@@ -73,7 +74,7 @@ jobs:
 
   posix-fast:
     # Cross-platform Phase A fast layer (docs/plans&overviews/CROSS_PLATFORM_PLAN_20261025.md):
-    # import the real server, collect, and run the platform unit subset on real
+    # import the real server, collect, and run the platform subset on real
     # macOS/Linux. The Windows job above stays the fidelity/full-suite gate.
     name: posix-fast (${{ matrix.os }})
     strategy:
@@ -104,6 +105,8 @@ jobs:
           tests/test_platform_api.py
           tests/test_platform_import_chain.py
           tests/test_portability_paths.py
+          tests/test_agy_protocol.py
+          tests/test_agy_http.py
 
       - name: Run platform subset
         run: >
@@ -112,3 +115,5 @@ jobs:
           tests/test_platform_api.py
           tests/test_platform_import_chain.py
           tests/test_portability_paths.py
+          tests/test_agy_protocol.py
+          tests/test_agy_http.py
