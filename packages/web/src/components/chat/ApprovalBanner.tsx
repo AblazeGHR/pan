@@ -136,9 +136,11 @@ export function ApprovalBanner() {
   ) => {
     const permissionRequest = isPermissionRequest(request);
     const claudePermissionRequest = isClaudePermissionRequest(request);
+    const agyPermissionRequest = request.method === 'agy/permission';
     const isStructuredDecision = typeof decision === 'object';
     const control = {
-      type: permissionRequest || claudePermissionRequest ? 'permission_response' : 'approval_response',
+      type: permissionRequest || claudePermissionRequest || agyPermissionRequest
+        ? 'permission_response' : 'approval_response',
       request_id: request.requestId,
       ...(claudePermissionRequest
         ? { decision }
@@ -149,6 +151,16 @@ export function ApprovalBanner() {
         }
         : isStructuredDecision ? { result: { decision } } : { decision }),
     };
+    // AGY removes the card on the bridge's resolution event. A local WS
+    // enqueue does not confirm the request still belongs to the active turn.
+    if (agyPermissionRequest) {
+      try {
+        await sendSessionWorkerControl(request.sessionId, control);
+      } catch (error) {
+        showToast((error as Error).message || '审批未发送', 'error');
+      }
+      return;
+    }
     const sent = wsClient.send({
       type: 'worker_control',
       sessionId: request.sessionId,
@@ -172,7 +184,7 @@ export function ApprovalBanner() {
           <ShieldAlert size={17} className="mt-0.5 flex-shrink-0 text-warning" />
           <div className="min-w-0 flex-1">
             <div className="text-xs font-medium text-text-primary">
-              {isClaudePermissionRequest(request)
+              {request.method === 'agy/permission' ? 'AGY requests permission' : isClaudePermissionRequest(request)
                 ? 'Claude requests permission'
                 : isPermissionRequest(request) ? 'Codex requests additional permissions' : 'Codex requests approval'}
             </div>

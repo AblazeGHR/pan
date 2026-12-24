@@ -1,0 +1,60 @@
+# Google Antigravity CLI adapter
+
+在 Pan 的 **New with settings** 选择 **AGY (Google Antigravity CLI)**，设置工作目录，
+然后按普通 Session 的方式发送。Pan 主机须安装官方 `agy`，并在启动 Pan 的 PATH 中可见。
+可用性检查只运行 `agy acp --help`，使用临时工作目录和环境。登录由用户在同一主机
+自行运行 `agy login`。登录成功后重启该 Session，再根据上一轮结果决定是否重新发送。
+
+Google 允许第三方界面使用受支持的接口运行原版 CLI。此接入面向单个本地用户，
+会话请求进入官方 CLI，认证、权益、模型默认值及配额由 CLI 管理。Pan 不读取官方私有会话、
+凭据文件或浏览器数据，不发送 ACP 登录请求，也不改动服务端点、账号或权限旗标。
+[Google Antigravity 条款](https://antigravity.google/terms/) · [官方 FAQ](https://antigravity.google/docs/faq/)
+
+## 进程和会话
+
+| 方案 | 与 Pan 的衔接 |
+|---|---|
+| 逐条执行的 adapter | 每条消息还要恢复会话，容易丢失 ACP 的实时审批、取消和同一连接上的状态 |
+| 每个 Pan Worker 持有一份薄 ACP 客户端 | 保留正常队列、历史和审批入口，始终连接一份官方 ACP 进程 |
+| 全局共享 ACP 守护进程 | 需要额外的多路分发、所有权和恢复机制 |
+
+采用每个 Worker 一份独立的桥接进程和一份 `agy acp`。Google 为本地自定义客户端记录了
+默认单进程模式。Pan 已按 Session 隔离进程，所以不传 `--process-per-session`。
+Windows 使用 Job Object，POSIX 使用独立进程组。探测、位置解析和进程清理沿用 Pan 的平台层；
+标准错误输出留在 CLI 内部，桥接只向 Worker 发送经过映射的 ACP 内容和错误。
+[Google ACP 客户端配置](https://antigravity.google/docs/ide/extensions/acp/) ·
+[Google CLI 命令参考](https://antigravity.google/docs/cli/reference/)
+
+第一次发送时协商 ACP v1，再用 Session 工作目录创建会话。Pan 只绑定官方返回的
+`sessionId`。同一 Worker 后续发送复用该 ID。Worker 重开时，优先使用握手公告的
+`session/resume`，否则在公告支持时使用 `session/load`。加载期间同步回来的原始历史
+不会重复追加到 Pan 历史。恢复被拒绝时保留原 ID，并显示错误。
+
+每个 prompt 有一个独立的 JSON-RPC（JSON Remote Procedure Call）请求。Pan 流式呈现
+文本、思考和工具状态，同一内容块在终态前合并落盘。ACP 的 `end_turn` 映射为成功，
+`cancelled` 映射为取消，拒绝、限额、超时及断连均进入可见的错误终态。部分输出仍可查看。
+如果连接断开或 prompt 结局未确认，当前桥接拒绝继续向 CLI 投递，用户可在 Pan 重启
+Session 后从同一个官方 ID 继续。已交接的 prompt 不会自动重发。Pan 按正式取消接口发
+`session/cancel`，以 prompt 的正式返回确认取消。
+[ACP v1 规范](https://agentclientprotocol.com/protocol/v1/overview) ·
+[会话建立与恢复](https://agentclientprotocol.com/protocol/v1/session-setup)
+
+## 权限和能力
+
+- ACP 工具权限使用 Pan 现有的审批卡和 Session 控制入口。审批只在当前运行的回合有效，
+  浏览器断连后可同步仍待处理的卡片。批准只选择官方 `allow_once`。拒绝选择
+  `reject_once`，缺少该选项时回复 `cancelled`。取消回合、审批到期或请求无法明确呈现时取消权限请求。
+- CLI 可以根据自身已有规则直接允许或拒绝操作。Pan 不声明 ACP 文件系统或终端能力，
+  也不会代为读写文件或执行命令。对其它客户端请求返回协议的 method not found。
+- 模型、思考档位和 CLI 默认权限沿用官方运行时。Pan 不显示这些设置的选择器。
+  普通消息和 Pan 的文本路径提示可用。ACP 原生内联媒体、表单、Steer（回合内追加指令）、
+  原生历史导入、分叉、接管和用量统计当前无 Pan 入口。
+- 已配置的 Pan MCP（Model Context Protocol，模型上下文协议）描述符可随建立或恢复发送。
+  标准输入输出 MCP 使用 ACP 基础类型，Streamable HTTP 需要握手公告。每个外部
+  MCP 自定义工作目录只有与 Session 目录一致时可用。Pan 自带 MCP 使用共享模块入口及
+  导入路径，并保留原有 Session 身份和访问控制。运行时配置在桥接内存中传递。
+
+协议字段对照 [agent-client-protocol schema/v1](https://github.com/agentclientprotocol/agent-client-protocol/tree/4d2733921c2959dc5d22c777af67ee37f394c706/schema/v1)
+的 `4d2733921c2959dc5d22c777af67ee37f394c706`，未引入协议库。
+Windows 的 AGY 1.6.4 可用性验证限于 CLI 版本、帮助和 MA 的无凭据 ACP 初始化。
+Pan 端到端验证使用合成 ACP 子进程和临时数据目录。

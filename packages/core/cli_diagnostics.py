@@ -91,22 +91,28 @@ def _resolved_command(adapter) -> list[str]:
 
 
 def check_cli_adapter(adapter_name: str) -> CliDiagnostic:
-    """Resolve and check one registered adapter without invoking the CLI."""
+    """Resolve an adapter and run its optional, bounded availability probe."""
     label = _LABELS.get(adapter_name, adapter_name)
     hint = _HINTS.get(
         adapter_name,
         "安装该 CLI，并确保它位于启动 Pan 的 PATH 中，或配置对应的路径环境变量。",
     )
     try:
-        command = _resolved_command(get_adapter(adapter_name))
+        adapter = get_adapter(adapter_name)
+        label = getattr(adapter, "cli_label", label)
+        hint = getattr(adapter, "cli_hint", hint)
+        command = _resolved_command(adapter)
         missing = [part for part in command if not _is_resolvable(part)]
+        probe = getattr(adapter, "probe_cli", None)
+        error = probe(command) if not missing and probe is not None else None
         return CliDiagnostic(
             name=adapter_name,
             label=label,
-            available=not missing,
+            available=not missing and not error,
             command=command,
             missing=missing,
             hint=hint,
+            error=error,
         )
     except Exception as exc:  # noqa: BLE001 - diagnostics must never block startup
         return CliDiagnostic(
@@ -156,8 +162,7 @@ def log_cli_preflight(logger: logging.Logger) -> list[CliDiagnostic]:
     if not available:
         logger.error(
             "[Pan] No supported Agent CLI is available. Pan will start, but "
-            "new Workers cannot run until at least one of cbc, kimi, opencode, "
-            "claude, codex, or dsh is installed and visible to the Pan process."
+            "new Workers need a supported CLI installed and visible to the Pan process."
         )
     return checks
 
@@ -170,7 +175,7 @@ def format_cli_spawn_error(adapter_name: str, original: BaseException | None = N
         detail = (
             f"当前 Pan 进程找不到启动入口（{', '.join(check.missing)}）。"
             if check.missing
-            else "当前 Pan 进程无法解析它的启动入口。"
+            else (check.error or "当前 Pan 进程无法解析它的启动入口。")
         )
         if original is not None:
             detail += f" 原始错误：{original}"

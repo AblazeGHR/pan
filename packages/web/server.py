@@ -1141,6 +1141,7 @@ _NON_COALESCIBLE_STREAM_TYPES = frozenset({
     "codex.elicitation",
     "codex.terminal_interaction",
     "claude.permission_resolved",
+    "approval.resolved",
     "codex.request_resolved",
 })
 
@@ -13772,7 +13773,7 @@ async def api_list():
 @app.get("/api/cli/status")
 async def api_cli_status():
     """Return user-facing availability diagnostics for supported Agent CLIs."""
-    adapters = get_cli_diagnostics()
+    adapters = await asyncio.to_thread(get_cli_diagnostics)
     return {
         "adapters": adapters,
         "available": [entry["name"] for entry in adapters if entry["available"]],

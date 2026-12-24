@@ -5,10 +5,8 @@ Two layers:
 1. Pure unit tests (always run): param building, shim resolution against
    synthetic fake npm shims, stdout event parsing, takeover, and the
    result-usage cache bridging extract_result_text → enrich_after_result.
-2. Best-effort integration tests against the real probe session written during
-   exploration (``~/.claude/projects/C--Users-14709-AppData-Local-Temp-claude-probe/
-   3546578e-...jsonl``). These SKIP when the probe dir is absent so the suite
-   stays green in CI / other machines.
+2. Session-provider integration tests against a synthetic transcript under
+   pytest's temporary directory.
 
 No real ``claude`` process is spawned by this file.
 """
@@ -33,20 +31,25 @@ from packages.core.adapters.claude.adapter import _resolve_claude_exe_from_shim
 from packages.core import session as _sess
 
 
-# ── Real probe session (written during exploration; best-effort) ──
-
-CLAUDE_PROBE_SESSION_ID = "3546578e-b946-483d-9907-d6bbf80c08c4"
-CLAUDE_PROBE_CWD = r"C:\Users\14709\AppData\Local\Temp\claude-probe"
-CLAUDE_PROBE_PROJECT_DIR = (
-    Path.home() / ".claude" / "projects" / "C--Users-14709-AppData-Local-Temp-claude-probe"
-)
-
-# True skip (not print-and-return) so absent probe data is visible in the
-# pytest report instead of silently inflating the PASS count.
-PROBE_AVAILABLE = CLAUDE_PROBE_PROJECT_DIR.exists()
-_probe = pytest.mark.skipif(
-    not PROBE_AVAILABLE, reason="claude probe dir absent (machine-local data)"
-)
+@pytest.fixture
+def claude_transcript(tmp_path, monkeypatch):
+    projects = tmp_path / "projects"
+    cwd = str(tmp_path / "workspace")
+    project = projects / claude_sessions._encode_cwd(cwd)
+    project.mkdir(parents=True)
+    session_id = "synthetic-claude-session"
+    events = [
+        {"type": "user", "cwd": cwd, "message": {"content": "PING"}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "PONG"}],
+                                         "usage": {"input_tokens": 10, "output_tokens": 2},
+                                         "model": "synthetic-model"}},
+        {"type": "ai-title", "aiTitle": "Pong", "sessionId": session_id},
+    ]
+    (project / f"{session_id}.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8",
+    )
+    monkeypatch.setattr(claude_sessions, "_projects_dir", lambda: projects)
+    return session_id, cwd, project
 
 
 def _make_session(adapter_config=None, **kw):
@@ -565,29 +568,26 @@ def test_takeover_command_empty_without_cli_id():
     print("PASS: takeover_command empty when no cli_session_id")
 
 
-# ── sessions provider (real probe, best-effort) ──
+# ── sessions provider on a temporary transcript ──
 
-@_probe
-def test_session_exists_probe():
-    assert claude_sessions.session_exists(CLAUDE_PROBE_SESSION_ID, CLAUDE_PROBE_CWD) is True
-    assert claude_sessions.session_exists("no-such-session-id", CLAUDE_PROBE_CWD) is False
-    print("PASS: session_exists (probe)")
+def test_session_exists(claude_transcript):
+    sid, cwd, _ = claude_transcript
+    assert claude_sessions.session_exists(sid, cwd) is True
+    assert claude_sessions.session_exists("no-such-session-id", cwd) is False
 
 
-@_probe
-def test_parse_history_probe():
-    history = claude_sessions.parse_history(CLAUDE_PROBE_SESSION_ID, CLAUDE_PROBE_CWD)
+def test_parse_history(claude_transcript):
+    sid, cwd, _ = claude_transcript
+    history = claude_sessions.parse_history(sid, cwd)
     roles = [h["role"] for h in history]
     assert "user" in roles
     assert "assistant" in roles
-    # the probe replied with "PONG"
     assert any("PONG" in h["content"] for h in history if h["role"] == "assistant")
-    print("PASS: parse_history (probe)")
 
 
-@_probe
-def test_get_raw_usage_probe():
-    usage = claude_sessions.get_raw_usage(CLAUDE_PROBE_SESSION_ID, CLAUDE_PROBE_CWD)
+def test_get_raw_usage(claude_transcript):
+    sid, cwd, _ = claude_transcript
+    usage = claude_sessions.get_raw_usage(sid, cwd)
     assert len(usage) >= 1
     entry = usage[0]
     assert "rawUsage" in entry and "model" in entry
@@ -596,55 +596,37 @@ def test_get_raw_usage_probe():
     assert ru["completion_tokens"] > 0
     # cost is not present in JSONL → 0
     assert ru["cost"] == 0.0
-    print(f"PASS: get_raw_usage (probe) model={entry['model']}")
 
 
-@_probe
-def test_get_session_title_probe():
-    assert claude_sessions.get_session_title(CLAUDE_PROBE_SESSION_ID, CLAUDE_PROBE_CWD) == "Pong"
-    print("PASS: get_session_title (probe) == 'Pong'")
+def test_get_session_title(claude_transcript):
+    sid, cwd, _ = claude_transcript
+    assert claude_sessions.get_session_title(sid, cwd) == "Pong"
 
 
-@_probe
-def test_write_and_restore_custom_title_probe():
-    original = claude_sessions.get_session_title(CLAUDE_PROBE_SESSION_ID, CLAUDE_PROBE_CWD)
-    try:
-        claude_sessions.write_custom_title(
-            CLAUDE_PROBE_SESSION_ID, "PAN_TEST_TITLE_XYZ", CLAUDE_PROBE_CWD)
-        assert claude_sessions.get_session_title(
-            CLAUDE_PROBE_SESSION_ID, CLAUDE_PROBE_CWD) == "PAN_TEST_TITLE_XYZ"
-    finally:
-        # restore original so we never leave the real probe mutated
-        claude_sessions.write_custom_title(
-            CLAUDE_PROBE_SESSION_ID, original or "Pong", CLAUDE_PROBE_CWD)
-    assert claude_sessions.get_session_title(
-        CLAUDE_PROBE_SESSION_ID, CLAUDE_PROBE_CWD) == (original or "Pong")
-    print("PASS: write_custom_title + restore (probe)")
+def test_write_and_restore_custom_title(claude_transcript):
+    sid, cwd, _ = claude_transcript
+    original = claude_sessions.get_session_title(sid, cwd)
+    claude_sessions.write_custom_title(sid, "PAN_TEST_TITLE_XYZ", cwd)
+    assert claude_sessions.get_session_title(sid, cwd) == "PAN_TEST_TITLE_XYZ"
+    claude_sessions.write_custom_title(sid, original, cwd)
+    assert claude_sessions.get_session_title(sid, cwd) == original
 
 
-@_probe
-def test_fork_session_probe_and_cleanup():
-    new_id = claude_sessions.fork_session(
-        CLAUDE_PROBE_SESSION_ID, "pan-fork-test", CLAUDE_PROBE_CWD)
-    forked_path = CLAUDE_PROBE_PROJECT_DIR / f"{new_id}.jsonl"
-    try:
-        assert claude_sessions.session_exists(new_id, CLAUDE_PROBE_CWD) is True
-        hist = claude_sessions.parse_history(new_id, CLAUDE_PROBE_CWD)
-        assert len(hist) > 0
-        assert claude_sessions.get_session_title(new_id, CLAUDE_PROBE_CWD) == "pan-fork-test"
-    finally:
-        # clean up the forked transcript so we don't pollute ~/.claude
-        if forked_path.exists():
-            forked_path.unlink()
+def test_fork_session_and_cleanup(claude_transcript):
+    sid, cwd, project = claude_transcript
+    new_id = claude_sessions.fork_session(sid, "pan-fork-test", cwd)
+    forked_path = project / f"{new_id}.jsonl"
+    assert claude_sessions.session_exists(new_id, cwd) is True
+    assert claude_sessions.parse_history(new_id, cwd)
+    assert claude_sessions.get_session_title(new_id, cwd) == "pan-fork-test"
+    forked_path.unlink()
     assert forked_path.exists() is False
-    print("PASS: fork_session (probe) + cleanup")
 
 
-@_probe
-def test_list_sessions_probe():
-    sessions = claude_sessions.list_sessions(CLAUDE_PROBE_CWD)
-    assert any(s["session_id"] == CLAUDE_PROBE_SESSION_ID for s in sessions)
-    print(f"PASS: list_sessions (probe) → {len(sessions)} session(s)")
+def test_list_sessions(claude_transcript):
+    sid, cwd, _ = claude_transcript
+    sessions = claude_sessions.list_sessions(cwd)
+    assert any(s["session_id"] == sid for s in sessions)
 
 
 # ── encode_user_message ──

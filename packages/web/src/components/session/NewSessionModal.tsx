@@ -104,6 +104,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     () => new Set(availableAdapters.map((a) => a.name)),
     [availableAdapters],
   );
+  const unavailableAgy = cliStatus?.adapters.find((entry) => entry.name === 'agy' && !entry.available);
   const hasAvailableAdapter = availableAdapters.length > 0;
   const selectedAdapterAvailable = availableAdapterNames.has(adapter);
   const lockedAdapterUnavailable =
@@ -578,7 +579,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             ) : hasAvailableAdapter ? (
               availableAdapters.map((a) => (
                 <option key={a.name} value={a.name}>
-                  {a.name}
+                  {a.name === 'agy' ? a.label : a.name}
                 </option>
               ))
             ) : (
@@ -601,6 +602,11 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         {!cliStatusLoading && !cliStatusError && !hasAvailableAdapter && (
           <p className="-mt-2 text-[11px] leading-snug text-danger">
             No Agent CLI is available. Install an adapter CLI and try again; an unavailable cbc will not be selected automatically.
+          </p>
+        )}
+        {!cliStatusLoading && unavailableAgy && (
+          <p className="-mt-2 text-[11px] leading-snug text-text-secondary">
+            AGY unavailable. {unavailableAgy.error ?? unavailableAgy.hint}
           </p>
         )}
         {lockedAdapterUnavailable && (

@@ -57,4 +57,26 @@ describe('ApprovalBanner Claude permissions', () => {
       },
     });
   });
+
+  it('offers one-time AGY approval and keeps it visible until the bridge resolves it', () => {
+    useUIStore.setState({ approvalRequests: [{
+      sessionId: 'session-1',
+      workerId: 'worker-1',
+      requestId: 'agy-request',
+      method: 'agy/permission',
+      params: { reason: 'Synthetic command', availableDecisions: ['accept', 'decline'] },
+    }] });
+    apiMock.sendSessionWorkerControl.mockResolvedValue({ status: 'control sent' });
+    render(<ApprovalBanner />);
+
+    expect(screen.getByText('AGY requests permission')).toBeTruthy();
+    expect(screen.getByText('Synthetic command')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Allow for session' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Allow' }));
+    expect(apiMock.sendSessionWorkerControl).toHaveBeenCalledWith('session-1', {
+      type: 'permission_response', request_id: 'agy-request', decision: 'accept',
+    });
+    expect(screen.getByText('AGY requests permission')).toBeTruthy();
+    expect(wsMock.send).not.toHaveBeenCalled();
+  });
 });

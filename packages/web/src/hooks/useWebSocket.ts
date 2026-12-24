@@ -664,7 +664,7 @@ export function useWebSocket() {
         });
       }
       if (
-        e.event.type === 'claude.permission_resolved' &&
+        (e.event.type === 'claude.permission_resolved' || e.event.type === 'approval.resolved') &&
         e.sessionId &&
         e.event.request_id !== undefined
       ) {

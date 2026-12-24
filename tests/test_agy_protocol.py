@@ -1,0 +1,96 @@
+from argparse import Namespace
+from queue import Queue
+
+import pytest
+
+from packages.core.adapters.agy import AgyAdapter, wrapper
+from packages.core.adapters.registry import get_adapter
+from packages.core.adapters.base import CliAdapter
+from packages.core.session import Session
+
+
+def test_registration_only_exposes_supported_settings():
+    adapter = get_adapter("agy")
+    assert isinstance(adapter, CliAdapter)
+    assert adapter.supported_settings == adapter.permission_modes == adapter.supported_models == []
+    assert adapter.supports_fork is False
+    assert not getattr(adapter, "supports_native_steer", False)
+
+
+def test_mcp_projection_is_session_scoped_and_keeps_headers_off_the_command(tmp_path, monkeypatch):
+    monkeypatch.setattr(AgyAdapter, "probe_cli", staticmethod(lambda _: None))
+    session = Session(id="synthetic", name="test", adapter="agy", workdir=str(tmp_path))
+    session.adapter_config["mcp_servers"] = [
+        {"name": "fixture", "type": "http", "url": "http://127.0.0.1:9910",
+         "headers": {"X-Test": "fixture-header"}},
+    ]
+    adapter = AgyAdapter()
+    assert "fixture-header" not in " ".join(adapter.build_spawn_args(session))
+    import json
+    assert json.loads(adapter.spawn_environment(session)[wrapper.MCP_ENV]) == [{
+        "name": "fixture", "type": "http", "url": "http://127.0.0.1:9910",
+        "headers": [{"name": "X-Test", "value": "fixture-header"}],
+    }]
+
+
+@pytest.mark.parametrize("mode, methods, failure", [
+    ("resume", ["initialize", "session/resume", "session/prompt"], None),
+    ("no-reopen", ["initialize"], "does not support reopening"),
+    ("reopen-rejected", ["initialize", "session/load"], "saved session is unavailable"),
+    ("mismatched-id", ["initialize", "session/load"], "different session ID"),
+    ("timeout", ["initialize", "session/load", "session/prompt"], "before timeout"),
+    ("wrong-protocol", ["initialize"], "did not negotiate ACP v1"),
+])
+def test_reconnect_gates_and_unconfirmed_prompt(monkeypatch, mode, methods, failure):
+    events, sent = [], []
+    monkeypatch.setattr(wrapper, "emit", events.append)
+    monkeypatch.setattr(wrapper, "TURN_TIMEOUT", 0.06)
+
+    class FakeConnection:
+        closed = False
+
+        def __init__(self, command: list[str], inbox: Queue):
+            self.inbox = inbox
+
+        def send(self, **frame):
+            sent.append(frame)
+            method = frame["method"]
+            payload = {}
+            if method == "initialize":
+                payload = {
+                    "protocolVersion": 2 if mode == "wrong-protocol" else 1,
+                    "agentCapabilities": {
+                        "loadSession": mode != "no-reopen",
+                        "sessionCapabilities": {"resume": {}} if mode == "resume" else {},
+                    },
+                }
+            elif method == "session/load":
+                if mode == "reopen-rejected":
+                    self.inbox.put((self, {"jsonrpc": "2.0", "id": frame["id"],
+                                           "error": {"code": -32002, "message": "Session not found"}}))
+                    return
+                if mode == "mismatched-id":
+                    payload = {"sessionId": "different"}
+            elif method == "session/prompt":
+                if mode == "timeout":
+                    return
+                payload = {"stopReason": "end_turn"}
+            self.inbox.put((self, {"jsonrpc": "2.0", "id": frame["id"], "result": payload}))
+
+        def close(self):
+            type(self).closed = True
+
+    monkeypatch.setattr(wrapper, "Connection", FakeConnection)
+    bridge = wrapper.Bridge(Namespace(command=["synthetic", "acp"], session_id="official-id"), [])
+    bridge._turn("message")
+    assert [call["method"] for call in sent] == methods
+    assert bridge.session_id == "official-id"
+    if failure:
+        assert events[-1]["is_error"] and failure in events[-1]["result"]
+        assert FakeConnection.closed and bridge.connection is None
+        bridge._turn("another message")
+        assert [call["method"] for call in sent] == methods
+    else:
+        assert events[0]["session_id"] == "official-id"
+        assert events[-1]["is_error"] is False
+        bridge._close()

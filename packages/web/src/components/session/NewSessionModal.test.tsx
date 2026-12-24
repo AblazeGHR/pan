@@ -714,6 +714,25 @@ describe('New Session directory input', () => {
     expect(screen.getAllByRole('combobox')[0]!.textContent).not.toContain('kimi');
   });
 
+  it('creates through the normal AGY choice without filling provider settings', async () => {
+    const { createNewSession } = setup();
+    const agy = { ...cliStatus(), name: 'agy', label: 'AGY (Google Antigravity CLI)' };
+    useAdapterStore.setState({
+      cliStatus: { adapters: [cliStatus(), agy], available: ['cbc', 'agy'], hasAvailable: true },
+      adapterConfigs: { ...useAdapterStore.getState().adapterConfigs,
+        agy: { models: [], defaultModel: '', effortValues: [], permissionModes: [],
+          defaultPermissionMode: '', supportedSettings: [], executionModes: ['stream'] } },
+    });
+    await renderReady();
+    const picker = screen.getByRole('combobox', { name: /Adapter/ });
+    expect(screen.getByRole('option', { name: 'AGY (Google Antigravity CLI)' })).toBeTruthy();
+    fireEvent.change(picker, { target: { value: 'agy' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
+      'session-1', null, 'agy', undefined, { outputMode: undefined, workspaceIds: [] },
+    ));
+  });
+
   it('renders the mobile full-screen form and does not render when closed', async () => {
     vi.stubGlobal('matchMedia', vi.fn().mockImplementation((query: string) => ({
       matches: query.includes('max-width'), media: query, onchange: null,

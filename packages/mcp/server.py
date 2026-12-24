@@ -467,8 +467,8 @@ def session_create(
 
     Args:
         name: Session name (unique, no spaces)
-        adapter: CLI adapter to use (e.g. "cbc"/"kimi"/"codex"/"claude"/
-            "opencode"; 必须是已注册的 adapter 名，未知名返回错误)
+        adapter: Registered CLI adapter, such as "agy", "cbc", "kimi", "codex",
+            "claude", or "opencode".
         model: AI model name (e.g. "hy3", "deepseek-v4-flash"; 须在该 adapter
             的 supported_models 内)
         permission_mode: Permission mode ("bypassPermissions", "acceptEdits", "default", "plan")

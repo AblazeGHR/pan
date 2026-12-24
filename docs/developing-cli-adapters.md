@@ -18,8 +18,9 @@
 | [plugins/DEVELOPING.md](plugins/DEVELOPING.md) | **插件开发**（MCP manifest / capability 协议）。与 CLI adapter 是两回事，不要混用 |
 | [TESTING.md](TESTING.md) | 测试环境与数据目录隔离要求 |
 
-一个 CLI adapter = **一个 adapter 类**（argv 拼装 + 事件解析 + enrich）+ **一个 sessions 模块**（原生会话存储读写），
-在 `packages/core/adapters/__init__.py` 各注册一行即可，不需要改 worker / server 的分发逻辑。
+CLI adapter 类负责启动参数和事件映射，通过注册表进入普通 Session 流程。
+仅在支持原生会话导入、历史读取或分叉时注册 SessionsProvider。
+[AGY adapter](design/agy-adapter.md) 通过官方协议恢复 Session，并使用 Pan 自己记录的历史。
 
 ## 1. 目录结构与注册
 
@@ -73,6 +74,7 @@ register_sessions_provider("example", example_sessions)
 | 方法 | 语义 |
 |---|---|
 | `resolved_cli_argv()` | 不 spawn，返回可执行组件（供 `cli_diagnostics` 预检与 `.CMD` shim 解析） |
+| `probe_cli(argv)`（可选） | 文件存在后追加有时限的本机可用性检查，返回可显示的错误或 `None` |
 | `base_args()` | stream 长驻基础 argv |
 | `model_args(s)` / `thinking_args(s)` / `effort_args(s)` / `permission_mode_args(s)` | 各项设置 → argv 片段；不支持的项返回 `[]` |
 | `resume_args(s)` | `s.cli_session_id` 存在时的续接片段 |

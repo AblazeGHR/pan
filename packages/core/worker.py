@@ -2588,7 +2588,7 @@ def _update_pending_interactions(w: Worker, event: dict) -> dict | None:
         if request_id is not None:
             w.pending_interactions.pop(f"request:{request_id}", None)
         return None
-    if event_type == "claude.permission_resolved":
+    if event_type in ("claude.permission_resolved", "approval.resolved"):
         request_id = event.get("request_id")
         if request_id is not None:
             w.pending_interactions.pop(f"request:{request_id}", None)
@@ -9440,6 +9440,8 @@ async def _spawn_process(session_id: str,
         from packages.plugins.lifecycle import capture_async, io
         await capture_async(s)
         args = await io(adapter.build_spawn_args, s, extra_args)
+        spawn_environment = getattr(adapter, "spawn_environment", None)
+        stream_env = await io(spawn_environment, s) if spawn_environment is not None else None
         _log_mcp_launch(worker_id=s.worker_id if hasattr(s, "worker_id") else session_id,
                         session=s, args=args)
         from packages.core.adapters.codex import provider_launch
@@ -9463,7 +9465,7 @@ async def _spawn_process(session_id: str,
             stdin=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             cwd=s.workdir or None,
-              **({'env': await io(pending.environment)} if pending else {}),
+            env=await io(pending.environment) if pending else stream_env,
             **command_window_options(),
             )
             if pending:
@@ -10196,6 +10198,14 @@ async def _send_control_message_unlocked(worker_id: str, control: dict, *, drain
             return None
         if getattr(w.adapter, "name", "") == "claude":
             return "Claude permission request not found"
+        approval_method = getattr(w.adapter, "approval_method", None)
+        if approval_method is not None:
+            request_id = control.get("request_id")
+            pending = w.pending_interactions.get(f"request:{request_id}") if isinstance(request_id, str) else None
+            if (w.status != "running" or w._terminal_handled or pending is None
+                    or pending.get("method") != approval_method
+                    or control.get("decision") not in pending["params"]["availableDecisions"]):
+                return "Permission request is no longer pending or the decision is unavailable"
 
     if (w.process is None or w.process.returncode is not None
             or w.process.stdin is None):

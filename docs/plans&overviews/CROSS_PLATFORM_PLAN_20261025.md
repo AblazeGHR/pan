@@ -132,6 +132,13 @@ Windows 后台 Job 的隐藏窗口策略属于命令启动行为，具体失败�
 “可用”只表示**已声明**且 Windows 有实现；macOS/Linux 的**运行**证据来自
 `posix-fast` CI（import + collect + 平台单元子集），在 CI 实际跑绿前不得当作已验证。
 
+CLI adapter 可用性由 `GET /api/cli/status` 独立探测。AGY 使用平台进程所有权层和
+官方 ACP v1 标准输入输出协议。
+
+| Adapter | Windows | macOS | Linux |
+|---|---|---|---|
+| [AGY](../design/agy-adapter.md) | 运行时探测，Windows Job Object 回收 | 运行时探测，POSIX 进程组回收 | 运行时探测，POSIX 进程组回收 |
+
 ### Editor 的 OS 打开 / 定位
 
 Editor 顶栏的“用系统默认方式打开”（`POST /api/editor/open-external`）保留原行为，
