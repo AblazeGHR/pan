@@ -1174,6 +1174,44 @@ async def create_terminal(request: Request) -> JSONResponse:
     return await _execute(runtime, handler)
 
 
+@router.post("/agy-standalone")
+async def create_agy_terminal(request: Request) -> JSONResponse:
+    """Open the official interactive CLI in a separate owned Pan Terminal."""
+    from packages.core.agent_control import is_agent
+    from packages.core import session
+    from packages.core.adapters import get_adapter
+
+    runtime, denied = _enter(request)
+    if denied is not None:
+        return denied
+    if is_agent():
+        return fail(403, "forbidden-caller")
+    payload, bad_body = await _body_or_error(request, allow_empty=False)
+    if bad_body is not None:
+        return bad_body
+    assert payload is not None and runtime is not None
+    if set(payload) != {"session_id"}:
+        return fail(422, "unknown-field")
+    session_id, error = _optional_string_field(payload, "session_id")
+    if error or not session_id:
+        return fail(422, error or "unknown-session")
+
+    def handler() -> dict:
+        target = session.get(session_id, load_history=False)
+        if target is None or target.adapter != "agy" or not target.workdir:
+            raise GateRejected(422, "agy-workspace-required")
+        try:
+            argv = get_adapter("agy").standalone_terminal_command()
+        except ValueError as exc:
+            raise GateRejected(409, str(exc)) from exc
+        return project_view(runtime.service.create(
+            rows=ROWS_DEFAULT, cols=COLS_DEFAULT, cwd=target.workdir,
+            shell_argv=argv, context=WEB_LOCAL_CONTEXT,
+        ))
+
+    return await _execute(runtime, handler)
+
+
 @router.get("/{terminal_id}/read")
 async def read_terminal(
     terminal_id: str,

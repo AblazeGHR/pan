@@ -1,11 +1,59 @@
 import type { AgyOption, useAgySettings } from '@/hooks/useAgySettings';
 import { Button } from '@/components/ui/Button';
+import { useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { terminalRequest, type TerminalView } from '@/services/terminal';
+import { useCapability } from '@/stores/platformStore';
+import { useSessionStore } from '@/stores/sessionStore';
 
 const labels: Record<AgyOption['id'], string> = {
   model: 'Model', thought_level: 'Effort', mode: 'Mode',
 };
 
-export function AgySessionSettings({ state }: { state: ReturnType<typeof useAgySettings> }) {
+function AgyStandaloneTerminal({ sessionId }: { sessionId: string }) {
+  const supported = useCapability('terminal.native');
+  const navigate = useNavigate();
+  const launchPending = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  if (!supported) return <p className="text-text-secondary">Pan Terminal is unavailable on this host.</p>;
+
+  const launch = async () => {
+    if (launchPending.current || !window.confirm(
+      'Open a separate official AGY terminal in this working directory? It starts a new conversation. Keep active Pan conversations in chat.',
+    )) return;
+    launchPending.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const terminal = await terminalRequest<TerminalView>('/agy-standalone', { session_id: sessionId });
+      if (useSessionStore.getState().currentSessionId === sessionId) {
+        navigate(`/terminals?agy=${encodeURIComponent(terminal.terminal_id)}`);
+      }
+    } catch (reason) {
+      const code = (reason as Error).message;
+      setError(code === 'agy-standalone-version-required'
+        ? 'The separate terminal requires official AGY 1.6 or newer.'
+        : `Could not open the separate AGY terminal (${code}).`);
+    } finally {
+      launchPending.current = false;
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2 border-t border-border-muted pt-2">
+      <p className="text-text-secondary">Start a separate AGY conversation in this working directory.</p>
+      <Button disabled={busy} onClick={() => void launch()}>Open separate AGY Terminal</Button>
+      {error && <p role="status" className="text-danger">{error}</p>}
+    </div>
+  );
+}
+
+export function AgySessionSettings({
+  sessionId, state,
+}: { sessionId: string; state: ReturnType<typeof useAgySettings> }) {
   const { snapshot, notice, command, cancel, canCancel, refresh, isPending } = state;
   const busy = isPending();
   const disabled = busy || snapshot?.turnBusy;
@@ -66,6 +114,7 @@ export function AgySessionSettings({ state }: { state: ReturnType<typeof useAgyS
           ))}
         </>
       )}
+      <AgyStandaloneTerminal sessionId={sessionId} />
     </section>
   );
 }

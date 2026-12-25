@@ -80,6 +80,23 @@ AGY 1.6.4 的无凭据握手未公告 `sessionCapabilities.options`，因此显�
 [ACP v1 会话设置](https://agentclientprotocol.com/protocol/v1/session-config-options) ·
 [ACP v1 请求取消](https://agentclientprotocol.com/protocol/v1/cancellation)
 
+## 独立的官方终端
+
+在支持 Pan 原生终端的主机，从 **Session settings → Open separate AGY Terminal**
+启动官方终端界面。它以当前工作目录新开独立对话。该入口要求官方 AGY 1.6 或更新版本，
+用 `--no-server` 保留终端进程所有权，避免用户的共享服务设置使工作留在托管进程之外。
+本次启动使用临时 `agentViewOnStart=false`，直接进入单对话界面。
+可以用 Pan 终端的输入控制和关闭操作管理该进程，随后点击 **Back to Chat** 回到原会话。
+
+官方记录了 `agy --conversation <id>`、ACP `session/close` 以及本机共享服务行为。
+DPAPI 或 Job Object 所证明的是 Pan 所拥有的终端进程；同一 ACP ID 能否在互动端接受写入、
+是否与 ACP 互斥，以及退出后再加载能否取回最新历史，仍须有官方交接合同或真实认证下的隔离证据。
+单个无凭据握手只证明方法公告。独立入口启动时只使用工作目录，Pan 会话 ID 不传给终端，
+没有接管动作。把现有 Pan 对话留在聊天中，终端用于独立的新对话。
+[官方 CLI 参数](https://antigravity.google/docs/cli/reference/) ·
+[官方会话管理](https://antigravity.google/docs/cli/conversations/) ·
+[共享 CLI 服务器](https://antigravity.google/docs/cli/agent-view/#shared-local-cli-server)
+
 ## 自动化验证
 
 Linux 和 macOS 的 `posix-fast` 收集并运行 `tests/test_agy_protocol.py` 和

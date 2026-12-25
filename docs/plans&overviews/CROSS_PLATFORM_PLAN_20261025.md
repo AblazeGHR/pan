@@ -138,6 +138,7 @@ CLI adapter 可用性由 `GET /api/cli/status` 独立探测。AGY 使用平台�
 | Adapter | Windows | macOS | Linux |
 |---|---|---|---|
 | [AGY](../design/agy-adapter.md) | 运行时探测，Windows Job Object 回收 | 运行时探测，POSIX 进程组回收 | 运行时探测，POSIX 进程组回收 |
+| AGY 独立官方终端 | AGY 1.6+，使用 Pan `terminal.native` | 随 `terminal.native` 平台门禁 | 随 `terminal.native` 平台门禁 |
 
 ### Editor 的 OS 打开 / 定位
 

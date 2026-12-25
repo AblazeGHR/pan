@@ -389,7 +389,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
         </div>
       )}
       {/* Model — ModelSelect 支持关键字过滤（opencode 几十上百个模型时可快速检索） */}
-      {s.adapter === 'agy' && agySettings && <AgySessionSettings state={agySettings} />}
+      {s.adapter === 'agy' && agySettings && <AgySessionSettings key={s.id} sessionId={s.id} state={agySettings} />}
       {s.adapter !== 'agy' && <div>
         <label className="block text-xs text-text-secondary mb-1">Model</label>
         <ModelSelect

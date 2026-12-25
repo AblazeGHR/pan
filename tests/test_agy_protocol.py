@@ -1,5 +1,6 @@
 from argparse import Namespace
 from queue import Queue
+from subprocess import CompletedProcess
 
 import pytest
 
@@ -15,6 +16,31 @@ def test_registration_only_exposes_supported_settings():
     assert adapter.supported_settings == adapter.permission_modes == adapter.supported_models == []
     assert adapter.supports_fork is False
     assert not getattr(adapter, "supports_native_steer", False)
+    assert adapter.session_config_options is True
+    assert adapter.takeover_command(None) == []
+
+
+@pytest.mark.parametrize("version,available", [(b"1.6.4\n", True), (b"1.5.9", False), (b"unknown", False)])
+def test_standalone_terminal_uses_supported_no_server_flag(monkeypatch, version, available):
+    from packages.core.adapters.agy import adapter as agy
+
+    monkeypatch.setattr(AgyAdapter, "resolved_cli_argv", lambda self: ["agy.exe"])
+    monkeypatch.setattr(agy.shutil, "which", lambda path: path)
+    seen = []
+
+    def probe(command, *args):
+        seen.append((command, args))
+        return CompletedProcess(command, 0, stdout=version)
+
+    monkeypatch.setattr(agy, "_isolated_probe", probe)
+    if available:
+        assert AgyAdapter().standalone_terminal_command() == [
+            "agy.exe", "--no-server", "--settings", '{"agentViewOnStart":false}',
+        ]
+    else:
+        with pytest.raises(ValueError, match="agy-standalone-version-required"):
+            AgyAdapter().standalone_terminal_command()
+    assert seen == [(["agy.exe"], ("--version",))]
 
 
 def test_mcp_projection_is_session_scoped_and_keeps_headers_off_the_command(tmp_path, monkeypatch):

@@ -71,12 +71,37 @@ try {
   await expect(model).toHaveValue('fixture-large');
   await expect(effort).toHaveValue('max');
   await expect(mode).toHaveValue('plan');
+  const terminalTest = process.env.AGY_BROWSER_TERMINAL === '1';
+  if (terminalTest) {
+    page.once('dialog', (dialog) => void dialog.accept());
+    await settings.getByRole('button', { name: 'Open separate AGY Terminal', exact: true }).click();
+    await expect(page.getByText('Separate AGY conversation', { exact: true })).toBeVisible({ timeout: 15000 });
+    const screen = page.getByTestId('terminal-screen');
+    await expect(screen.locator('.xterm-rows')).toContainText('AGY_STANDALONE_READY', { timeout: 15000 });
+    await page.getByRole('button', { name: '取得输入控制权', exact: true }).click();
+    await expect(page.getByText(/控制模式/)).toBeVisible();
+    await screen.click();
+    await page.keyboard.type('fixture-echo');
+    await page.keyboard.press('Enter');
+    await expect(screen.locator('.xterm-rows')).toContainText('AGY_STANDALONE_INPUT_CONFIRMED');
+    page.once('dialog', (dialog) => void dialog.accept());
+    const terminalClosed = page.waitForResponse((response) => (
+      /\/api\/terminals\/[^/]+\/close$/.test(new URL(response.url()).pathname) &&
+      response.request().method() === 'POST'
+    ));
+    await page.getByRole('button', { name: '终止终端', exact: true }).click();
+    expect((await (await terminalClosed).json()).result.status).toBe('exited');
+    await page.getByRole('link', { name: 'Back to Chat', exact: true }).click();
+    await expect(input).toBeVisible();
+    await settingsButton.click();
+    await expect(model).toHaveValue('fixture-large');
+  }
   console.log(JSON.stringify({
     launch: executablePath ? 'explicit-chrome' : 'playwright-headless-shell',
     browser: browser.version(), adapter: created.adapter, createClick: true,
     modelChanged: true, effortShortcut: true, modeDeniedThenConfirmed: true,
     sendClick: true, liveTextBeforeApproval: true, approvalClick: true, finalVisible: true,
-    recoveredSettings: true,
+    recoveredSettings: true, separateTerminalInputAndClose: terminalTest,
   }));
 } finally {
   await browser.close();

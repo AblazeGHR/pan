@@ -10,7 +10,9 @@ from threading import Event, Lock, Thread
 if sys.argv[1:] == ["acp", "--help"]:
     print("Usage: agy acp [flags]\nStart the Agent Client Protocol (ACP) stdio server")
     raise SystemExit
-assert sys.argv[1:] == ["acp"]
+if sys.argv[1:] == ["--version"]:
+    print("1.6.4")
+    raise SystemExit
 
 root = Path(os.environ["AGY_FIXTURE_ROOT"])
 assert not {"GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"} & os.environ.keys()
@@ -107,6 +109,17 @@ def delayed_config(request, params, cancel):
             return
 
 
+if sys.argv[1:] == ["--no-server", "--settings", '{"agentViewOnStart":false}']:
+    assert Path.cwd().is_relative_to(root)
+    record(event="standalone-started", argv=sys.argv[1:])
+    print("AGY_STANDALONE_READY", flush=True)
+    for line in sys.stdin:
+        if line.strip() == "fixture-echo":
+            print("AGY_STANDALONE_INPUT_CONFIRMED", flush=True)
+    raise SystemExit
+
+
+assert sys.argv[1:] == ["acp"]
 record(event="started")
 prompt = None
 for line in sys.stdin:

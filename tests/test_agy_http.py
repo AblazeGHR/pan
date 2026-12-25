@@ -436,10 +436,13 @@ def test_agy_real_browser(runtime):
         env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
     else:
         command.append(os.environ["AGY_E2E_CHROME"])
+    if os.name == "nt":
+        assert (ROOT / "packages/core/terminal/emulator_sidecar/node_modules/@xterm/headless/package.json").is_file()
+        env["AGY_BROWSER_TERMINAL"] = "1"
 
     password = provision(UserAuth(runtime.data_root / "automation"))
     result = subprocess.run(
-        command, env=env, input=password, text=True, capture_output=True, check=False, timeout=45,
+        command, env=env, input=password, text=True, capture_output=True, check=False, timeout=75,
         cwd=ROOT, **command_window_options(),
     )
     assert result.returncode == 0, result.stderr
@@ -456,4 +459,7 @@ def test_agy_real_browser(runtime):
     assert [c["params"]["prompt"][0]["text"] for c in wire if c.get("method") == "session/prompt"] == [
         "approve", "disconnect",
     ]
+    assert [c["argv"] for c in wire if c.get("event") == "standalone-started"] == (
+        [["--no-server", "--settings", '{"agentViewOnStart":false}']] if os.name == "nt" else []
+    )
     assert any(call.get("result") == {"outcome": {"outcome": "selected", "optionId": "once"}} for call in wire)

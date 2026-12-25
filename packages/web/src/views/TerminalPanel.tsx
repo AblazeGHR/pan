@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -60,7 +61,8 @@ export default function TerminalPanel() {
 function TerminalWorkspace() {
   const [records, setRecords] = useState<TerminalView[]>([]);
   const [showArchived, setShowArchived] = useState(false);
-  const [selected, setSelected] = useState('');
+  const agyTerminal = new URLSearchParams(window.location.search).get('agy');
+  const [selected, setSelected] = useState(agyTerminal ?? '');
   const [cwd, setCwd] = useState('');
   const [workspaceId, setWorkspaceId] = useState('');
   const [sessionId, setSessionId] = useState('');
@@ -235,6 +237,12 @@ function TerminalWorkspace() {
   }
 
   return <section className="flex flex-col flex-1 min-h-0 p-3 gap-2" aria-label="全局终端">
+    {agyTerminal && (
+      <div className="flex items-center justify-between rounded border border-border-default px-3 py-2 text-sm">
+        <span>{selected === agyTerminal ? 'Separate AGY conversation' : 'AGY Session chat'}</span>
+        <Link to="/" className="text-accent">Back to Chat</Link>
+      </div>
+    )}
     <header className="flex flex-wrap items-center gap-2 rounded-xl border border-border-default bg-bg-secondary p-3">
       <h1 className="font-semibold mr-2">全局终端 <span className="text-xs font-normal text-text-tertiary">{records.filter(record => !record.archived).length} 个未归档 · {records.filter(record => record.archived).length} 个已归档</span></h1>
       <input aria-label="工作目录" placeholder="工作目录（留空用默认值）" value={cwd} onChange={(event) => setCwd(event.target.value)}

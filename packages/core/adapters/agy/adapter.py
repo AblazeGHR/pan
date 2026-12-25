@@ -21,14 +21,9 @@ INSTALL_HINT = "Install the official Antigravity CLI on the Pan host and make ag
 MCP_ENV = "PAN_AGY_MCP_SERVERS"
 
 
-def acp_help_error(command: list[str]) -> str | None:
-    """Check the documented help surface without opening an ACP session."""
-    if not command or not shutil.which(command[0]):
-        return "Official Antigravity CLI (agy) was not found."
-    if is_windows() and Path(command[0]).suffix.lower() != ".exe":
-        return "AGY requires the official native agy.exe."
+def _isolated_probe(command: list[str], *args: str) -> subprocess.CompletedProcess | None:
     try:
-        with TemporaryDirectory(prefix="pan-agy-help-") as home:
+        with TemporaryDirectory(prefix="pan-agy-probe-") as home:
             env = {k: v for k, v in os.environ.items() if k.upper() in {
                 "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "LANG",
             }}
@@ -36,12 +31,23 @@ def acp_help_error(command: list[str]) -> str | None:
                 "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR", "TEMP", "TMP",
             ), home))
-            help_result = subprocess.run(
-                [*command, "acp", "--help"], cwd=home, env=env,
+            return subprocess.run(
+                [*command, *args], cwd=home, env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, timeout=4, **command_window_options(),
             )
     except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def acp_help_error(command: list[str]) -> str | None:
+    """Check the documented help surface without opening an ACP session."""
+    if not command or not shutil.which(command[0]):
+        return "Official Antigravity CLI (agy) was not found."
+    if is_windows() and Path(command[0]).suffix.lower() != ".exe":
+        return "AGY requires the official native agy.exe."
+    help_result = _isolated_probe(command, "acp", "--help")
+    if help_result is None:
         return "AGY could not run agy acp --help."
     if help_result.returncode or not re.search(rb"\bacp\b[^\r\n]*\[flags\]", help_result.stdout, re.I):
         return "This Antigravity CLI version does not expose agy acp."
@@ -176,6 +182,23 @@ class AgyAdapter:
 
     def takeover_command(self, s) -> list[str]:
         return []
+
+    def standalone_terminal_command(self) -> list[str]:
+        """Launch a fresh interactive TUI without joining the shared CLI server."""
+        command = self.resolved_cli_argv()
+        if not command or not shutil.which(command[0]):
+            raise ValueError("agy-missing")
+        if is_windows() and Path(command[0]).suffix.lower() != ".exe":
+            raise ValueError("agy-native-binary-required")
+        version = _isolated_probe(command, "--version")
+        match = re.search(rb"(?<![\w.])v?(\d+)\.(\d+)\.\d+(?![\w.])", version.stdout) if (
+            version is not None and version.returncode == 0
+        ) else None
+        if match is None or (int(match[1]), int(match[2])) < (1, 6):
+            raise ValueError("agy-standalone-version-required")
+        # The per-process UI setting keeps a new launch out of Agent View's
+        # existing-conversation picker. No user defaults are written.
+        return [*command, "--no-server", "--settings", '{"agentViewOnStart":false}']
 
     def enrich_after_result(self, s) -> None:
         return None
