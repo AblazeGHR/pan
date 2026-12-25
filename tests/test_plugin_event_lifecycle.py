@@ -32,19 +32,30 @@ def test_hung_start_does_not_block_other_lifecycles_or_http(tmp_path, monkeypatc
         initial = None
         pending = None
         try:
-            if operation == 'revoke':
-                sessions['b'] = session('b', ['observer'])
-                # Establish B before admitting the blocked A.
-                saved = sessions.pop('a')
-                await manager.reconcile()
-                await within(b_started)
-                sessions['a'] = saved
-            initial = asyncio.create_task(manager.reconcile())
-            await within(entered)
+            # Establish the fixture before measuring operations under load.
+            # Reconcile still reads the real desired state off-loop and must
+            # return without waiting for the held startup.
+            async with asyncio.timeout(10):
+                if operation == 'revoke':
+                    sessions['b'] = session('b', ['observer'])
+                    # Establish B before admitting the blocked A.
+                    saved = sessions.pop('a')
+                    await manager.reconcile()
+                    await b_started.wait()
+                    sessions['a'] = saved
+                initial = asyncio.create_task(manager.reconcile())
+                await asyncio.shield(initial)
+                await entered.wait()
+            producer = manager.connections['producer']
+            assert producer.startup is not None and not producer.startup.done()
+            assert not producer.ready
             if operation == 'register':
                 sessions['b'] = session('b', ['observer'])
                 pending = asyncio.create_task(manager.reconcile())
-                await within(b_started)
+                async with asyncio.timeout(.5):
+                    await b_started.wait()
+                    await asyncio.shield(pending)
+                assert manager.connections['observer'].ready
             elif operation == 'revoke':
                 old = manager.connections['observer']
                 handle = old.handle
@@ -65,17 +76,22 @@ def test_hung_start_does_not_block_other_lifecycles_or_http(tmp_path, monkeypatc
                 async def send(message):
                     messages.append(message)
                 pending = asyncio.create_task(server.PluginEventBindingsMiddleware(next_handler)(request.scope, None, send))
-                await within(completed)
-                await asyncio.wait_for(asyncio.shield(pending), .5)
+                async with asyncio.timeout(.5):
+                    await completed.wait()
+                    await asyncio.shield(pending)
                 assert messages == [{'type':'http.response.start','status':200,
                     'headers':[(b'content-length',b'5')]},
                     {'type':'http.response.body','body':b'saved'}]
-            assert not release.is_set()
+            assert not release.is_set() and not producer.startup.done()
+            assert not svc.bus.diagnostics
         finally:
             release.set()
             await asyncio.gather(*(t for t in (initial, pending) if t), return_exceptions=True)
-            await manager.close()
-            await svc.close()
+            try:
+                await manager.close()
+            finally:
+                await svc.close()
+            assert not manager.connections and not manager.runners and not manager.cleanups
     asyncio.run(run())
 
 
