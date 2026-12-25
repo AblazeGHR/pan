@@ -8553,8 +8553,8 @@ async def _create_worker_admitted(session_id: str, *, agy_settings_only: bool = 
             alive.worker_id, session_id,
         )
         return alive
-    if agy_settings_only and (s.queue_pending or (s.system_prompt and not s.cli_session_id)):
-        return "Start this Session normally to process its startup prompt or queued work, then open AGY settings."
+    if agy_settings_only and (blocker := _agy_settings_open_blocker(s)):
+        return blocker
 
     await _prepare_offline_recovery(s)
     old = find_worker_by_session(session_id)
@@ -10187,10 +10187,19 @@ def _control_runtime_matches(worker_id: str, runtime) -> bool:
             and getattr(process, "stdin", None) is stdin)
 
 
+def _agy_settings_open_blocker(s) -> str | None:
+    if s is not None and (s.queue_pending or (s.system_prompt and not s.cli_session_id)):
+        return "Start this Session normally to process its startup prompt or queued work, then open AGY settings."
+    return None
+
+
 def agy_settings_snapshot(session_id: str) -> dict:
     w = find_alive_worker_by_session(session_id)
     if w is None or w.adapter.name != "agy":
-        return {"status": "unopened", "options": [], "pending": False, "turnBusy": False}
+        snapshot = {"status": "unopened", "options": [], "pending": False, "turnBusy": False}
+        if blocker := _agy_settings_open_blocker(_sess.get(session_id, load_history=False)):
+            snapshot["openBlockedReason"] = blocker
+        return snapshot
     return {
         "status": "unopened", "options": [],
         **(w._agy_config or {}),

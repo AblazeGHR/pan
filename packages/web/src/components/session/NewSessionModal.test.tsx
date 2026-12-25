@@ -714,6 +714,76 @@ describe('New Session directory input', () => {
     expect(screen.getAllByRole('combobox')[0]!.textContent).not.toContain('kimi');
   });
 
+  it.each(['Create', 'Create to configure', 'Create with directory confirmation', 'Save as Template'])(
+    'does not submit adapter-owned fields after switching to AGY via %s',
+    async (action) => {
+      const { createNewSession } = setup();
+      const cbc = cliStatus();
+      const agy = { ...cbc, name: 'agy', label: 'Google Antigravity CLI' };
+      useAdapterStore.setState({
+        cliStatus: { adapters: [cbc, agy], available: ['cbc', 'agy'], hasAvailable: true },
+        adapterConfigs: { cbc: {
+          models: ['model-x'], defaultModel: '', effortValues: ['high'],
+          permissionModes: [{ value: 'safe', label: 'Safe' }], defaultPermissionMode: '',
+          supportedSettings: ['model', 'permissionMode', 'effort', 'thinking', 'modelContextWindow', 'modelAutoCompactTokenLimit'],
+          executionModes: ['stream', 'secondary'],
+        } },
+      });
+      apiMock.fetchSessionTemplateTargets.mockResolvedValue([{ id: 'user', label: 'User manifest', writable: true }]);
+      await renderReady();
+      fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
+      fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'model-x' } });
+      fireEvent.change(screen.getByLabelText('Permission Mode'), { target: { value: 'safe' } });
+      fireEvent.change(screen.getByLabelText('Effort / Thinking Level'), { target: { value: 'high' } });
+      fireEvent.change(screen.getByLabelText('Always Thinking'), { target: { value: 'false' } });
+      fireEvent.change(screen.getByLabelText('Model Context Window'), { target: { value: '64000' } });
+      fireEvent.change(screen.getByLabelText('Auto Compact Token Limit'), { target: { value: '50000' } });
+      fireEvent.change(screen.getByLabelText('Output Mode'), { target: { value: 'secondary' } });
+      fireEvent.change(screen.getByLabelText('Session Name'), { target: { value: 'keep-name' } });
+      fireEvent.click(screen.getByLabelText('Override System Prompt (an empty value is submitted as an empty string)'));
+      fireEvent.change(screen.getByLabelText('System Prompt'), { target: { value: '' } });
+      fireEvent.change(screen.getByLabelText('MCP Servers'), { target: { value: 'custom' } });
+      fireEvent.change(screen.getByLabelText('Adapter'), { target: { value: 'agy' } });
+
+      if (action === 'Save as Template') {
+        apiMock.fetchSessionTemplates.mockResolvedValue([{ name: 'agy-template', adapter: 'agy' }]);
+        fireEvent.click(screen.getByRole('button', { name: 'Save as Template' }));
+        fireEvent.change(screen.getByLabelText(/Template Name/), { target: { value: 'agy-template' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Save Template' }));
+        await waitFor(() => expect(apiMock.saveSessionTemplate).toHaveBeenCalledWith({
+          manifestId: 'user', name: 'agy-template', adapter: 'agy', mcp_mode: 'optional',
+          system_prompt: '', mcp_servers: [],
+        }));
+        expect(createNewSession).not.toHaveBeenCalled();
+        return;
+      }
+
+      const withDirectory = action === 'Create with directory confirmation';
+      if (withDirectory) {
+        apiMock.fetchDirectories.mockRejectedValue(new Error('HTTP 404: Not Found'));
+        fireEvent.change(workdirInput(), { target: { value: 'D:\\workspace\\new' } });
+      }
+      fireEvent.click(screen.getByRole('button', {
+        name: action === 'Create' ? 'Create' : 'Create to configure',
+      }));
+      if (withDirectory) {
+        const confirm = await screen.findByRole('button', { name: 'Create Directory' });
+        expect(createNewSession).not.toHaveBeenCalled();
+        fireEvent.click(confirm);
+      }
+      await waitFor(() => expect(createNewSession).toHaveBeenCalledTimes(1));
+      const [name, directory, adapter, , settings] = createNewSession.mock.calls[0] as unknown[];
+      expect([name, directory, adapter]).toEqual(['keep-name', withDirectory ? 'D:\\workspace\\new' : null, 'agy']);
+      const body = settings as Record<string, unknown>;
+      for (const field of ['model', 'permissionMode', 'effort', 'alwaysThinkingEnabled',
+        'modelContextWindow', 'modelAutoCompactTokenLimit', 'outputMode', 'nativeControl']) {
+        expect(body[field], field).toBeUndefined();
+      }
+      expect(body.systemPrompt).toBe('');
+      expect(body.mcpServers).toEqual([]);
+    },
+  );
+
   it('creates through the normal AGY choice without filling provider settings', async () => {
     const { createNewSession } = setup();
     const agy = { ...cliStatus(), name: 'agy', label: 'AGY (Google Antigravity CLI)' };
@@ -731,6 +801,83 @@ describe('New Session directory input', () => {
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'session-1', null, 'agy', undefined, { outputMode: undefined, workspaceIds: [] },
     ));
+  });
+
+  it('preserves shared overrides through a template switch and blocks configuring before its startup prompt', async () => {
+    const { createNewSession } = setup();
+    const agy = { ...cliStatus(), name: 'agy', label: 'AGY' };
+    useAdapterStore.setState({
+      cliStatus: { adapters: [cliStatus(), agy], available: ['cbc', 'agy'], hasAvailable: true },
+    });
+    apiMock.fetchSessionTemplates.mockResolvedValue([
+      { name: 'with-startup', adapter: 'agy', system_prompt_preview: 'template startup prompt' },
+      { name: 'pins-a-model', model: 'cbc-only' },
+    ]);
+    await renderReady();
+    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
+    fireEvent.change(screen.getByLabelText('Session Name'), { target: { value: 'kept-name' } });
+    fireEvent.change(screen.getByLabelText('MCP Servers'), { target: { value: 'custom' } });
+    fireEvent.change(screen.getByLabelText('Adapter'), { target: { value: 'agy' } });
+    fireEvent.click(screen.getByRole('combobox', { name: /Session Template/ }));
+    fireEvent.click(screen.getByRole('option', { name: /pins-a-model/ }));
+    expect((screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/This template pins a model/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('combobox', { name: /Session Template/ }));
+    fireEvent.click(screen.getByRole('option', { name: /with-startup/ }));
+    expect((screen.getByLabelText('Adapter') as HTMLSelectElement).value).toBe('agy');
+    expect((screen.getByLabelText('Session Name') as HTMLInputElement).value).toBe('kept-name');
+    const configure = screen.getByRole('button', { name: 'Create to configure' }) as HTMLButtonElement;
+    expect(configure.disabled).toBe(true);
+    expect(screen.getByText(/This Session has a startup prompt/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Override System Prompt (an empty value is submitted as an empty string)'));
+    expect(configure.disabled).toBe(false);
+    fireEvent.click(configure);
+    await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
+      'kept-name', null, 'agy', 'with-startup',
+      expect.objectContaining({ prepareAgySettings: true, systemPrompt: '', mcpServers: [] }),
+    ));
+  });
+
+  it('never creates the directory or substitutes a different adapter after an availability change', async () => {
+    const { createNewSession, showToast } = setup();
+    const agy = { ...cliStatus(), name: 'agy', label: 'AGY' };
+    useAdapterStore.setState({
+      cliStatus: { adapters: [cliStatus(), agy], available: ['cbc', 'agy'], hasAvailable: true },
+    });
+    apiMock.fetchDirectories.mockRejectedValue(new Error('HTTP 404: Not Found'));
+    await renderReady();
+    fireEvent.change(workdirInput(), { target: { value: 'D:\\workspace\\new' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    const confirm = await screen.findByRole('button', { name: 'Create Directory' });
+    act(() => useAdapterStore.setState({
+      cliStatus: { adapters: [agy], available: ['agy'], hasAvailable: true },
+    }));
+    fireEvent.click(confirm);
+    expect(apiMock.createDirectory).not.toHaveBeenCalled();
+    expect(createNewSession).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith(expect.stringMatching(/selection changed|no longer available/), 'error');
+  });
+
+  it('saves the adapter chosen when Save as Template was opened during an availability refresh', async () => {
+    setup();
+    const agy = { ...cliStatus(), name: 'agy', label: 'AGY' };
+    useAdapterStore.setState({
+      cliStatus: { adapters: [cliStatus(), agy], available: ['cbc', 'agy'], hasAvailable: true },
+    });
+    apiMock.fetchSessionTemplateTargets.mockResolvedValue([{ id: 'user', label: 'User manifest', writable: true }]);
+    await renderReady();
+    fireEvent.change(screen.getByLabelText('Adapter'), { target: { value: 'agy' } });
+    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save as Template' }));
+    act(() => useAdapterStore.setState({
+      cliStatus: { adapters: [cliStatus()], available: ['cbc'], hasAvailable: true },
+    }));
+    apiMock.fetchSessionTemplates.mockResolvedValue([{ name: 'saved-agy', adapter: 'agy' }]);
+    fireEvent.change(screen.getByLabelText(/Template Name/), { target: { value: 'saved-agy' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Template' }));
+    await waitFor(() => expect(apiMock.saveSessionTemplate).toHaveBeenCalledWith({
+      manifestId: 'user', name: 'saved-agy', adapter: 'agy', mcp_mode: 'optional',
+    }));
   });
 
   it('renders the mobile full-screen form and does not render when closed', async () => {

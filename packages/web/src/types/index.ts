@@ -151,6 +151,7 @@ export interface SessionRuntimeSettings extends SessionRuntimeRevision {
   pending: boolean;
   turnBusy: boolean;
   error?: string;
+  openBlockedReason?: string;
   usage?: { used: number; size: number } | null;
   canFork?: boolean;
 }

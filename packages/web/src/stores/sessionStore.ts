@@ -213,6 +213,7 @@ interface SessionStore {
     adapter?: string,
     sessionTemplate?: string,
     settings?: {
+      prepareAgySettings?: boolean;
       nativeControl?: boolean;
       model?: string;
       permissionMode?: string;

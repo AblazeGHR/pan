@@ -3164,6 +3164,15 @@ def _build_session_params(
         )
         template_name = None  # don't record an explicit name for the default
 
+    original_prompt = data.get("originalPrompt", data.get("systemPrompt", template.system_prompt))
+    if "prepareAgySettings" in data:
+        if type(data["prepareAgySettings"]) is not bool:
+            raise ValueError("prepareAgySettings must be a boolean")
+        if data["prepareAgySettings"] and adapter_name != "agy":
+            raise ValueError("Preparing AGY settings requires the AGY adapter")
+        if data["prepareAgySettings"] and (original_prompt or (data.get("handoffPrompt") or "").strip()):
+            raise ValueError("This Session has a startup prompt. Use Create and start the Session before opening AGY settings, or clear the startup prompt to configure first.")
+
     # Capability flags: template values are the baseline; an explicit request
     # ``panAccess`` (or legacy flat body fields) overrides them.
     # Priority: explicit field > sessionTemplate template value > default.
@@ -3280,7 +3289,7 @@ def _build_session_params(
         },
         "session_template": template_name,
         "pan_access": pan_access,
-        "original_prompt": data.get("originalPrompt", data.get("systemPrompt", template.system_prompt)),
+        "original_prompt": original_prompt,
         "handoff_prompt": data.get("handoffPrompt"),
         "game_id": data.get("gameId") or None,
     }
@@ -6970,7 +6979,10 @@ async def api_create_session(data: dict):
         groups = _action_groups(params.get('adapter_config', {}))
         async with _plugin_coordinator().claim(shared=groups, exclusive={'session-name:' + name}):
             # Recompile after waiting: unbuild may have retired the selection.
-            params = await _plugin_io(_build_session_params, data)
+            try:
+                params = await _plugin_io(_build_session_params, data)
+            except ValueError as exc:
+                return {"error": str(exc)}
             if not _action_groups(params.get('adapter_config', {})) <= groups:
                 continue
             err = await _plugin_io(_check_session_name, name)

@@ -74,10 +74,10 @@ export function AgyConnectionStatus({ state }: { state: ReturnType<typeof useAgy
       {snapshot && (snapshot.status === 'unopened' || snapshot.status === 'error') && (
         <>
           <p className="text-text-secondary">
-            Connect to read the available models, effort and modes. If AGY requires sign-in,
-            use the official CLI on the Pan host and connect again.
+            {snapshot.openBlockedReason ??
+              'Connect to read the available models, effort and modes. If AGY requires sign-in, use the official CLI on the Pan host and connect again.'}
           </p>
-          <Button type="button" disabled={waiting || snapshot.turnBusy} onClick={() => void command()}>
+          <Button type="button" disabled={waiting || snapshot.turnBusy || !!snapshot.openBlockedReason} onClick={() => void command()}>
             {snapshot.status === 'error' ? 'Reconnect AGY' : 'Connect to AGY'}
           </Button>
         </>

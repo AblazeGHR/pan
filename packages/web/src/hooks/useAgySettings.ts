@@ -71,7 +71,8 @@ export function useAgySettings(sessionId?: string) {
     if (!sessionId) return;
     void refresh();
     const stops = ['agy.settings', 'worker.spawned', 'worker.restarted', 'worker.destroyed',
-      'worker.crashed', 'worker.zombie', 'worker.status', 'open', 'resync_required'].map((type) => wsClient.on(type, (event) => {
+      'worker.crashed', 'worker.zombie', 'worker.status', 'queue.item_added', 'queue.item_removed',
+      'queue.snapshot', 'open', 'resync_required'].map((type) => wsClient.on(type, (event) => {
       if (type === 'open' || type === 'resync_required' || event.sessionId === sessionId) void refresh();
     }));
     return () => {
@@ -87,7 +88,7 @@ export function useAgySettings(sessionId?: string) {
     selection?: { key: RuntimeSetting; value: string },
     reportError?: (message: string) => void,
   ) => {
-    if (!sessionId || !isActive(sessionId) || isPending() || snapshot?.turnBusy) return false;
+    if (!sessionId || !isActive(sessionId) || isPending() || snapshot?.turnBusy || snapshot?.openBlockedReason) return false;
     if (selection && snapshot?.status !== 'ready' && snapshot?.status !== 'preview') return false;
     if (selection) {
       const option = snapshot?.options.find((entry) => entry.id === settingIds[selection.key]);

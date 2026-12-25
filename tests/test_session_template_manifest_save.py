@@ -233,6 +233,35 @@ def test_save_rejects_model_outside_adapter_capabilities(tmp_path, monkeypatch):
     assert manifest.read_bytes() == before
 
 
+def test_copy_template_to_agy_does_not_inherit_cbc_model_or_permission(tmp_path, monkeypatch):
+    original = {"name": "cbc-base", "adapter": "cbc", "model": "cbc-only",
+                "permission_mode": "bypassPermissions", "system_prompt": "keep startup rules",
+                "mcp_mode": "optional", "pan_access": {"can_claim_unmanaged": False}}
+    manifest = _manifest(tmp_path / "plugin", templates=[original])
+    manager = _manager(tmp_path, manifest)
+    monkeypatch.setattr(srv, "_character_manager", manager)
+    target = manager.list_session_template_manifest_targets()[0]["id"]
+    response = asyncio.run(srv.api_save_session_template({
+        "manifestId": target, "name": "agy-copy", "baseTemplate": original["name"], "adapter": "agy",
+    }))
+    assert response["ok"] is True, response
+    base, copied = json.loads(manifest.read_text(encoding="utf-8"))["session_templates"]
+    assert base == original
+    assert copied == {
+        "name": "agy-copy", "adapter": "agy", "system_prompt": "keep startup rules",
+        "mcp_mode": "optional", "pan_access": {"can_claim_unmanaged": False},
+    }
+    rejected = asyncio.run(srv.api_create_session({
+        "name": "needs-startup", "adapter": "agy", "sessionTemplate": "agy-copy", "prepareAgySettings": True,
+    }))
+    assert "startup prompt" in rejected["error"]
+    created = asyncio.run(srv.api_create_session({
+        "name": "cleared-startup", "adapter": "agy", "sessionTemplate": "agy-copy",
+        "prepareAgySettings": True, "systemPrompt": "",
+    }))
+    assert created["adapter"] == "agy" and not created["systemPrompt"]
+
+
 def test_save_rejects_invalid_mcp_catalog_transport(tmp_path, monkeypatch):
     manifest = _manifest(tmp_path / "plugin", templates=[], mcp_servers=[{
         "name": "bad-transport", "url": "http://example.invalid/mcp", "transport": "ftp",

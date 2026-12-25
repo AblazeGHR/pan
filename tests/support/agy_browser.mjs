@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 
 const require = createRequire(new URL('../../packages/web/package.json', import.meta.url));
@@ -24,7 +24,7 @@ try {
   await page.getByLabel('管理员密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
   password = '';
-  async function createAgy(name, configure = false) {
+  async function createAgy(name, { configure = false, previousCbcDraft = false, newDirectory = false } = {}) {
     const sidebar = page.getByTitle('Toggle sidebar', { exact: true });
     if (page.viewportSize().width < 768) {
       await sidebar.click();
@@ -32,18 +32,53 @@ try {
     await page.getByTitle('New with settings', { exact: true }).click({ timeout: 15000 });
     const modal = page.getByRole('dialog', { name: 'New Session' });
     await expect(modal.getByRole('option', { name: 'AGY (Google Antigravity CLI)' })).toBeAttached();
-    await modal.getByRole('combobox', { name: 'Adapter' }).selectOption('agy');
+    const picker = modal.getByRole('combobox', { name: 'Adapter' });
+    if (configure) await modal.getByRole('tab', { name: 'Advanced' }).click();
+    if (previousCbcDraft) {
+      await picker.selectOption('cbc');
+      const chooseFirst = async (label) => {
+        const select = modal.getByRole('combobox', { name: label, exact: true });
+        const value = await select.locator('option:not([value=""])').first().getAttribute('value');
+        await select.selectOption(value);
+      };
+      await chooseFirst('Model');
+      await chooseFirst('Permission Mode');
+      await chooseFirst('Effort / Thinking Level');
+      await modal.getByRole('combobox', { name: 'Always Thinking', exact: true }).selectOption('false');
+    }
+    await picker.selectOption('agy');
     await modal.getByRole('textbox', { name: 'Session Name', exact: true }).fill(name);
+    const directory = newDirectory ? join(fixtureRoot, 'workdirs', 'new-browser-workdir') : undefined;
+    if (directory) await modal.getByTestId('new-session-workdir-input').fill(directory);
     const creation = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/sessions'
       && r.request().method() === 'POST');
-    if (configure) await modal.getByRole('tab', { name: 'Advanced' }).click();
-    await modal.getByRole('button', { name: configure ? 'Create to configure' : 'Create', exact: true }).click();
-    const created = await (await creation).json();
+    const [response] = await Promise.all([creation, (async () => {
+      await modal.getByRole('button', { name: configure ? 'Create to configure' : 'Create', exact: true }).click();
+      if (directory) {
+        const confirm = page.getByRole('dialog', { name: 'Create Working Directory' });
+        await expect(confirm).toBeVisible();
+        expect(await stat(directory).then(() => false, (error) => error.code === 'ENOENT')).toBe(true);
+        const [made] = await Promise.all([
+          page.waitForResponse((r) => new URL(r.url()).pathname === '/api/directories' && r.request().method() === 'POST'),
+          confirm.getByRole('button', { name: 'Create Directory' }).click(),
+        ]);
+        expect(made.status()).toBe(200);
+      }
+    })()]);
+    const body = response.request().postDataJSON();
+    for (const key of ['model', 'permissionMode', 'effort', 'alwaysThinkingEnabled', 'modelContextWindow',
+      'modelAutoCompactTokenLimit', 'outputMode', 'nativeControl']) expect(body).not.toHaveProperty(key);
+    if (configure) expect(body.prepareAgySettings).toBe(true);
+    if (directory) {
+      expect(body.workdir).toBe(directory);
+      expect((await stat(directory)).isDirectory()).toBe(true);
+    }
+    const created = await response.json();
     expect(created.adapter).toBe('agy');
     if (!configure) await expect(modal).toHaveCount(0);
     return { created, modal };
   }
-  const { created, modal } = await createAgy('agy-browser', true);
+  const { created, modal } = await createAgy('agy-browser', { configure: true, previousCbcDraft: true });
   const path = '/api/sessions/' + created.id;
   const configuration = await page.request.get(base + path + '?view=metadata');
   expect((await configuration.json()).runtimeSettings.status).toBe('unopened');
@@ -216,7 +251,7 @@ try {
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByText('hello after browser branch', { exact: true }).first()).toBeVisible();
   await page.setViewportSize({ width: 390, height: 780 });
-  const narrow = (await createAgy('agy-browser-empty-options', true)).modal;
+  const narrow = (await createAgy('agy-browser-empty-options', { configure: true, newDirectory: true })).modal;
   const needsLogin = join(fixtureRoot, 'needs-login');
   await writeFile(needsLogin, '');
   await narrow.getByRole('button', { name: 'Connect to AGY', exact: true }).click();
@@ -237,6 +272,7 @@ try {
     browser: browser.version(), adapter: created.adapter, createClick: true,
     modelChanged: true, effortShortcut: true, modeDeniedThenConfirmed: true,
     matureSettingsRoundTrip: true, delayedModeReceiptAfterSwitch: true, draftRestored: true,
+    adapterDraftIsolatedInPost: true, narrowDirectoryConfirmed: true,
     sendClick: true, liveTextBeforeApproval: true, approvalClick: true, finalVisible: true,
     recoveredSettings: true, separateTerminalInputAndClose: terminalTest, imageAttached: true,
     contextUsageVisible: true, choiceFormSubmitted: true, forkHistoryAndContinuation: true,

@@ -169,6 +169,33 @@ def methods(runtime):
     return [call["method"] for call in runtime.calls() if call.get("method")]
 
 
+def test_agy_create_to_configure_checks_effective_startup_prompt(runtime):
+    body = {"adapter": "agy", "name": "startup-settings", "mcpServers": []}
+    sessions = "/api/sessions"
+    rejected = runtime.request("POST", sessions, json={
+        **body, "prepareAgySettings": True, "systemPrompt": "synthetic startup rules",
+    })
+    assert "startup prompt" in rejected["error"]
+    assert not any(row["name"] == body["name"] for row in runtime.request("GET", sessions + "?summary=1")["sessions"])
+    ordinary = runtime.request("POST", sessions, json={**body, "systemPrompt": "synthetic startup rules"})
+    assert ordinary["systemPrompt"] == "synthetic startup rules"
+    path = f"/api/sessions/{ordinary['id']}/agy-settings"
+    snapshot = runtime.request("GET", path)
+    assert snapshot["status"] == "unopened" and "startup prompt" in snapshot["openBlockedReason"]
+    assert config_command(runtime, path, "open")["outcome"] == "rejected"
+    assert methods(runtime) == []
+
+    configurable = runtime.request("POST", sessions, json={
+        **body, "name": "empty-startup-settings", "prepareAgySettings": True, "systemPrompt": "",
+    })
+    assert configurable["adapter"] == "agy" and not configurable.get("systemPrompt")
+    path = f"/api/sessions/{configurable['id']}/agy-settings"
+    assert "openBlockedReason" not in runtime.request("GET", path)
+    assert methods(runtime) == []
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    assert methods(runtime) == ["initialize", "session/new"]
+
+
 def test_standard_session_settings_use_live_ownership_and_provider_receipts(runtime):
     sid, private_path = config_path(runtime, "standard-settings")
     other, _ = config_path(runtime, "different-settings")

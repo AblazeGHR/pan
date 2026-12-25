@@ -65,6 +65,9 @@ Pan 端到端验证使用合成 ACP 子进程和临时数据目录。
 官方默认值，或者选 **Create to configure**，以当前名称、工作目录、模板及 MCP 设置创建
 Pan 会话并留在新建页。点击 **Connect to AGY** 后才启动官方连接。这一步不发送推理消息。
 普通会话的输入工具栏及 **Session settings** 使用相同的选项和保存路径。
+新建时切换 adapter 会使用该 adapter 自己的模型、档位、权限、Thinking 和输出模式草稿。
+会话名称、工作目录、启动词及 MCP 等通用输入仍保留。保存为模板时，复制到另一 adapter
+的模板使用新选中的模型和权限，或由新 adapter 选择默认值。
 
 选项来自当前官方会话发布的 `model`、`thought_level`（Effort，推理档位）和 `mode`。
 AGY 1.6.4 的隔离无凭据握手未公告 `sessionCapabilities.options`，因此显式连接后创建或恢复
@@ -74,8 +77,9 @@ AGY 1.6.4 的隔离无凭据握手未公告 `sessionCapabilities.options`，因�
 普通设置 PATCH 每次提交一个值及 Worker、代际、ACP 连接和选项版本。模型切换后，回执或
 `config_option_update` 整体替换选项，可能修改或移除 Effort。打开旧会话会读取当前运行时状态，
 无法确认的更改可重连查询，旧值和未知请求均不会自动重投。Pending 设置与聊天队列保留原顺序，
-显式取消使用 ACP 取消通知。对绑定启动词或积压任务的全新离线会话，应从普通启动入口先处理
-这些任务，设置入口自身不会投递它们。登录由用户在 Pan 主机通过官方 `agy login` 完成。
+显式取消使用 ACP 取消通知。对带启动词或积压任务的全新离线会话，界面提示先从普通启动入口处理
+这些任务。新建时可显式清空继承的启动词，先完成配置。服务器以实际生效的模板再次检查。
+登录由用户在 Pan 主机通过官方 `agy login` 完成。
 
 Pan 自动化走 `session_get(view="metadata")` 和 `session_update`。已连接会话的元数据包含
 `runtimeSettings`，`model_catalog(adapter="agy", session_id=…)` 也返回该运行时快照。目录自身

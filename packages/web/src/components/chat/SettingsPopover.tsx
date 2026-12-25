@@ -399,7 +399,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
       )}
       {/* Model — ModelSelect 支持关键字过滤（opencode 几十上百个模型时可快速检索） */}
       {agySettings && <AgyConnectionStatus state={agySettings} />}
-      {(!agySettings || supportsSetting(config, 'model')) && <div>
+      {(session.adapter !== 'agy' || (agySettings && supportsSetting(config, 'model'))) && <div>
         <label className="block text-xs text-text-secondary mb-1">Model</label>
         <ModelSelect
           value={currentModel}

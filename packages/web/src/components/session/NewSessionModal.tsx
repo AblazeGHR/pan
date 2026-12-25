@@ -22,6 +22,7 @@ import {
   fetchSessionTemplateTargets,
   saveNewSessionDefaults,
   saveSessionTemplate,
+  type CreateSessionSettings,
 } from '@/services/api';
 import { isMissingDirectoryError, parseDirectoryInput } from '@/utils/directoryInput';
 import type { McpServerInfo, PluginBinding, PluginMode, SessionTemplate, SessionTemplateManifestTarget, SessionTemplateSaveInput } from '@/types';
@@ -32,6 +33,27 @@ interface NewSessionModalProps {
   open: boolean;
   onClose: () => void;
 }
+
+type AdapterDraft = {
+  model?: string;
+  permissionMode?: string;
+  effort?: string;
+  outputMode?: string;
+  thinking?: boolean;
+  nativeControl?: boolean;
+  modelContextWindow?: string;
+  modelAutoCompactTokenLimit?: string;
+};
+
+type CreationRequest = {
+  name: string;
+  adapter: string;
+  template: string;
+  settings: CreateSessionSettings;
+  workdir: string | null;
+  saveDefaults: boolean;
+  defaultPluginBindings?: PluginBinding[];
+};
 
 function NewSessionSetting({ label, value, choices, placeholder, onChange, disabled }: {
   label: string;
@@ -58,8 +80,11 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const [workdir, setWorkdir] = useState('');
   const [adapter, setAdapter] = useState('');
   const [adapterExplicit, setAdapterExplicit] = useState(false);
-  // Output mode follows the selected adapter's config.
-  const [outputMode, setOutputMode] = useState('');
+  const [adapterDrafts, setAdapterDrafts] = useState<Record<string, AdapterDraft>>({});
+  const draft = adapterDrafts[adapter] ?? {};
+  const editAdapter = (patch: AdapterDraft) => {
+    setAdapterDrafts((current) => ({ ...current, [adapter]: { ...current[adapter], ...patch } }));
+  };
   const [sessionTemplate, setSessionTemplate] = useState('');
   const [saveAsDefault, setSaveAsDefault] = useState(false);
   const [defaultsReady, setDefaultsReady] = useState(false);
@@ -67,13 +92,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const [manifestTargets, setManifestTargets] = useState<SessionTemplateManifestTarget[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
   const [activeTab, setActiveTab] = useState<'basic' | 'advanced'>('basic');
-  const [model, setModel] = useState('');
-  const [permissionMode, setPermissionMode] = useState('');
-  const [nativeControl, setNativeControl] = useState(false);
-  const [effort, setEffort] = useState('');
-  const [modelContextWindow, setModelContextWindow] = useState('');
-  const [modelAutoCompactTokenLimit, setModelAutoCompactTokenLimit] = useState('');
-  const [thinking, setThinking] = useState<boolean | undefined>(undefined);
   const [systemPromptOverride, setSystemPromptOverride] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState('');
   const [mcpServerOverride, setMcpServerOverride] = useState<string[] | null>(null);
@@ -89,7 +107,8 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     canClaimUnmanaged?: boolean;
     autoClaimCreated?: boolean;
   }>({});
-  const [saveTemplateOpen, setSaveTemplateOpen] = useState(false);
+  const [templateDraft, setTemplateDraft] = useState<Omit<SessionTemplateSaveInput, 'manifestId' | 'name'> | null>(null);
+  const saveTemplateOpen = templateDraft !== null;
   const [saveTemplateName, setSaveTemplateName] = useState('');
   const [saveTemplateTarget, setSaveTemplateTarget] = useState('');
   const [saveTemplateError, setSaveTemplateError] = useState('');
@@ -101,10 +120,8 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const currentSessionId = useSessionStore((state) => state.currentSessionId);
   const configuringSession = open && createdForSettings === currentSessionId ? createdForSettings : undefined;
   const liveSettings = useAgySettings(configuringSession);
-  const [directoryCreationPath, setDirectoryCreationPath] = useState<string | null>(null);
-  const directoryCreationWorkspaceIds = useRef<string[] | null>(null);
-  const directoryCreationIncludesAdvanced = useRef(false);
-  const directoryCreationConfigure = useRef(false);
+  const [directoryCreation, setDirectoryCreation] = useState<CreationRequest | null>(null);
+  const directoryCreationPath = directoryCreation?.workdir ?? null;
   const nameRef = useRef<HTMLInputElement>(null);
 
   const cliStatus = useAdapterStore((s) => s.cliStatus);
@@ -115,7 +132,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   // Config for the *currently selected* adapter (keyed by local state), so the
   // model/permission/effort selects render based on the chosen adapter.
   const staticConfig = useAdapterStore((s) => s.adapterConfigs[adapter] ?? null);
-  const config = adapter === 'agy' ? liveSettings.config : staticConfig;
+  const config = liveSettings.config;
   const createNewSession = useSessionStore((s) => s.createNewSession);
   const sessions = useSessionStore((s) => s.sessions);
   const showToast = useUIStore((s) => s.showToast);
@@ -125,7 +142,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     onClose();
   };
   const closeModal = () => {
-    if (submitInProgress.current) return;
+    if (submitInProgress.current || directoryCreation || templateDraft) return;
     if (createdForSettings) finishCreation();
     else onClose();
   };
@@ -133,6 +150,30 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   // A template may pin its own adapter (manifest `adapter` field). When the
   // selected template carries an adapter, the adapter selector is locked to it.
   const selectedTemplate = templates.find((t) => t.name === sessionTemplate);
+  const execModes = staticConfig?.executionModes?.filter((mode) => mode !== 'oneshot') ?? ['stream'];
+  const showOutputMode = execModes.length > 1;
+  const supported = adapter === 'agy' ? [] : staticConfig?.supportedSettings ?? [];
+  const showModel = supported.includes('model') && !!staticConfig?.models.length;
+  const showPermission = supported.includes('permissionMode') && !!staticConfig?.permissionModes.length;
+  const showEffort = supported.includes('effort') && !!staticConfig?.effortValues.length;
+  const showThinking = supported.includes('thinking');
+  const showContextWindow = supported.includes('modelContextWindow');
+  const showAutoCompactLimit = supported.includes('modelAutoCompactTokenLimit');
+  const model = showModel && staticConfig?.models.includes(draft.model ?? '') ? draft.model : undefined;
+  const permissionMode = showPermission && staticConfig?.permissionModes.some(({ value }) => value === draft.permissionMode)
+    ? draft.permissionMode : undefined;
+  const allowedEfforts = staticConfig?.modelEfforts?.[model ?? selectedTemplate?.model ?? staticConfig.defaultModel]
+    ?? staticConfig?.effortValues ?? [];
+  const effort = showEffort && allowedEfforts.includes(draft.effort ?? '') ? draft.effort : undefined;
+  const outputMode = showOutputMode
+    ? (draft.outputMode && execModes.includes(draft.outputMode) ? draft.outputMode : execModes[0])
+    : undefined;
+  const configureBlocked = adapter === 'agy' && (
+    systemPromptOverride ? !!systemPrompt : !!selectedTemplate?.system_prompt_preview
+  );
+  const configureBlockedReason = 'This Session has a startup prompt. Use Create and start the Session before opening AGY settings, or clear the startup prompt to configure first.';
+  const templateModelBlocked = adapter === 'agy' && !!selectedTemplate?.model;
+  const templateModelBlockedReason = 'This template pins a model. Choose a template without a model, then select one after connecting to AGY.';
   const lockedAdapter = selectedTemplate?.adapter || null;
   const availableAdapters = useMemo(
     () => getAvailableCliAdapters(cliStatus),
@@ -144,7 +185,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   );
   const unavailableAgy = cliStatus?.adapters.find((entry) => entry.name === 'agy' && !entry.available);
   const hasAvailableAdapter = availableAdapters.length > 0;
-  const selectedAdapterAvailable = availableAdapterNames.has(adapter);
+  const selectedAdapterAvailable = availableAdapterNames.has(adapter) && (!lockedAdapter || lockedAdapter === adapter);
   const lockedAdapterUnavailable =
     !!lockedAdapter && !!cliStatus && !availableAdapterNames.has(lockedAdapter);
 
@@ -156,23 +197,16 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       setWorkdir('');
       setAdapter('');
       setAdapterExplicit(false);
-      setOutputMode('');
+      setAdapterDrafts({});
       setSessionTemplate('');
       setActiveTab('basic');
-      setModel('');
-      setPermissionMode('');
-      setNativeControl(false);
-      setEffort('');
-      setModelContextWindow('');
-      setModelAutoCompactTokenLimit('');
-      setThinking(undefined);
       setSystemPromptOverride(false);
       setSystemPrompt('');
       setMcpServerOverride(null);
       setPluginModes({});
       setMcpMode('optional');
       setPanAccess({});
-      setSaveTemplateOpen(false);
+      setTemplateDraft(null);
       setSaveTemplateName('');
       setSaveTemplateTarget('');
       setSaveTemplateError('');
@@ -181,9 +215,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       setDefaultsReady(false);
       setSubmitting(false);
       setCreatedForSettings(undefined);
-      setDirectoryCreationPath(null);
-      directoryCreationWorkspaceIds.current = null;
-      directoryCreationIncludesAdvanced.current = false;
+      setDirectoryCreation(null);
       let cancelled = false;
       Promise.all([
         fetchSessionTemplates().catch(() => [] as SessionTemplate[]),
@@ -213,7 +245,9 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
           showToast(`Saved Session Template “${savedTemplate}” is unavailable. The prefilled value has been cleared.`, 'error');
         }
         setAdapter(defaults?.adapter ?? '');
-        setOutputMode(defaults?.outputMode === 'oneshot' ? '' : defaults?.outputMode ?? '');
+        if (defaults?.adapter && defaults.outputMode && defaults.outputMode !== 'oneshot') {
+          setAdapterDrafts({ [defaults.adapter]: { outputMode: defaults.outputMode } });
+        }
         setWorkdir(defaults?.workdir ?? '');
         if (defaults?.pluginBindings) {
           setMcpServerOverride(defaults.pluginBindings.filter((b) => b.enabled).map((b) => b.plugin_id));
@@ -231,11 +265,11 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   useEffect(() => {
     if (!open || !isMobile) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitInProgress.current) onClose();
+      if (e.key === 'Escape' && !e.isComposing) closeModal();
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [open, isMobile, onClose]);
+  }, [open, isMobile, closeModal]);
 
   // Choose cbc when it is available, otherwise the first available adapter.
   // If a template pins an unavailable adapter, leave the selection empty so
@@ -267,20 +301,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     if (open && selectedAdapterAvailable) void loadConfig(adapter);
   }, [open, adapter, selectedAdapterAvailable, loadConfig]);
 
-  // When the selected adapter's config loads (including right after switching),
-  // seed the linked fields with that adapter's defaults so the selects follow
-  // the adapter switch. User edits that happen before the config arrives are
-  // overwritten, which is acceptable — the config drives the canonical options.
-  useEffect(() => {
-    if (!config) return;
-    // Only pre-select an Output Mode when the adapter exposes multiple modes;
-    // single-mode adapters (kimi/opencode) never offer the switch.
-    const execModes = (config.executionModes || ['stream']).filter(mode => mode !== 'oneshot');
-    setOutputMode((current) => execModes.length > 1
-      ? (current && execModes.includes(current) ? current : (execModes[0] || 'stream'))
-      : '');
-  }, [config]);
-
   const handleAdapterChange = (next: string) => {
     setAdapter(next);
     setAdapterExplicit(true);
@@ -295,17 +315,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     setSessionTemplate(value);
     setMcpMode(value ? '' : 'optional');
     setAdapterExplicit(false);
-    setModel('');
-    setPermissionMode('');
-    setEffort('');
-    setModelContextWindow('');
-    setModelAutoCompactTokenLimit('');
-    setThinking(undefined);
-    setSystemPromptOverride(false);
-    setSystemPrompt('');
-    setMcpServerOverride(null);
-    setPluginModes({});
-    setPanAccess({});
+    setAdapterDrafts({});
     const tpl = templates.find((t) => t.name === value);
     if (tpl?.adapter) {
       if (!cliStatus || cliStatusLoading) {
@@ -326,45 +336,27 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     }
   };
 
-  const createSession = async (
-    requestedWorkdir: string | null,
-    workspaceIds: string[],
-    includeAdvancedSettings: boolean,
-    configure = false,
-  ) => {
-    const finalName = name.trim() || nextSessionDefaultName(sessions);
-    const createSettings = {
-      ...(adapter === 'codex' ? { nativeControl } : {}),
-      outputMode: outputMode || undefined,
-      workspaceIds,
-      ...(includeAdvancedSettings ? {
-        model: model || undefined,
-        permissionMode: permissionMode || undefined,
-        effort: effort || undefined,
-        modelContextWindow: modelContextWindow ? Number(modelContextWindow) : undefined,
-        modelAutoCompactTokenLimit: modelAutoCompactTokenLimit ? Number(modelAutoCompactTokenLimit) : undefined,
-        alwaysThinkingEnabled: thinking,
-        systemPrompt: systemPromptOverride ? systemPrompt : undefined,
-        mcpServers: mcpServerOverride === null || usePluginBindings ? undefined : mcpServerOverride,
-        pluginBindings: mcpServerOverride !== null && usePluginBindings ? explicitPluginBindings() : undefined,
-        panAccess: Object.keys(panAccess).length ? panAccess : undefined,
-      } : {}),
-    };
+  const requireAvailableAdapter = (request: CreationRequest) => {
+    const current = useAdapterStore.getState();
+    if (current.cliStatusLoading || current.cliStatusError ||
+        !getAvailableCliAdapters(current.cliStatus).some((item) => item.name === request.adapter)) {
+      throw new Error('The selected adapter is no longer available. Review the selection and try again.');
+    }
+  };
+
+  const createSession = async (request: CreationRequest) => {
+    requireAvailableAdapter(request);
     const id = await createNewSession(
-      finalName,
-      requestedWorkdir,
-      adapter,
-      sessionTemplate || undefined,
-      createSettings,
+      request.name, request.workdir, request.adapter, request.template || undefined, request.settings,
     );
-    if (saveAsDefault) {
+    if (request.saveDefaults) {
       try {
         await saveNewSessionDefaults({
-          adapter,
-          outputMode,
-          sessionTemplate: sessionTemplate || '',
-          workdir: requestedWorkdir || '',
-          ...(mcpServerOverride !== null && usePluginBindings ? { pluginBindings: explicitPluginBindings() } : {}),
+          adapter: request.adapter,
+          outputMode: request.settings.outputMode ?? '',
+          sessionTemplate: request.template,
+          workdir: request.workdir ?? '',
+          ...(request.defaultPluginBindings !== undefined ? { pluginBindings: request.defaultPluginBindings } : {}),
         });
         showToast('Session created and defaults saved.', 'info');
       } catch (error: unknown) {
@@ -374,7 +366,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         );
       }
     }
-    if (configure && id) {
+    if (request.settings.prepareAgySettings && id) {
       setCreatedForSettings(id);
       setActiveTab('advanced');
     } else finishCreation();
@@ -407,6 +399,14 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       showToast('Select an available adapter.', 'error');
       return;
     }
+    if (templateModelBlocked) {
+      showToast(templateModelBlockedReason, 'error');
+      return;
+    }
+    if (configure && (adapter !== 'agy' || configureBlocked)) {
+      showToast(configureBlockedReason, 'error');
+      return;
+    }
     // Preserve the Workspace active when the user submits, even if a directory
     // check or the missing-directory confirmation takes time.
     const activeWorkspaceId = useUIStore.getState().activeWorkspaceId;
@@ -414,27 +414,47 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     submitInProgress.current = true;
     setSubmitting(true);
 
-    const requestedWorkdir = workdir.trim() ? parseDirectoryInput(workdir).candidate : null;
+    const pluginBindings = mcpServerOverride !== null && usePluginBindings ? explicitPluginBindings() : undefined;
+    const request: CreationRequest = {
+      name: name.trim() || nextSessionDefaultName(sessions),
+      workdir: workdir.trim() ? parseDirectoryInput(workdir).candidate : null,
+      adapter,
+      template: sessionTemplate,
+      saveDefaults: saveAsDefault,
+      defaultPluginBindings: pluginBindings,
+      settings: {
+        ...(adapter === 'codex' ? { nativeControl: draft.nativeControl ?? false } : {}),
+        ...(configure ? { prepareAgySettings: true } : {}),
+        outputMode,
+        ...(includeAdvancedSettings ? {
+          model,
+          permissionMode,
+          effort,
+          modelContextWindow: showContextWindow && draft.modelContextWindow ? Number(draft.modelContextWindow) : undefined,
+          modelAutoCompactTokenLimit: showAutoCompactLimit && draft.modelAutoCompactTokenLimit ? Number(draft.modelAutoCompactTokenLimit) : undefined,
+          alwaysThinkingEnabled: showThinking ? draft.thinking : undefined,
+          systemPrompt: systemPromptOverride ? systemPrompt : undefined,
+          mcpServers: mcpServerOverride === null || usePluginBindings ? undefined : mcpServerOverride,
+          pluginBindings,
+          panAccess: Object.keys(panAccess).length ? panAccess : undefined,
+        } : {}),
+      },
+    };
 
     try {
-      const workspaceIds = await getCreationWorkspaceIds(activeWorkspaceId);
-      if (requestedWorkdir) {
+      request.settings.workspaceIds = await getCreationWorkspaceIds(activeWorkspaceId);
+      if (request.workdir) {
         try {
-          await fetchDirectories(requestedWorkdir);
+          await fetchDirectories(request.workdir);
         } catch (error: unknown) {
           if (!isMissingDirectoryError(error)) throw error;
-          directoryCreationWorkspaceIds.current = workspaceIds;
-          directoryCreationIncludesAdvanced.current = includeAdvancedSettings;
-          directoryCreationConfigure.current = configure;
-          setDirectoryCreationPath(requestedWorkdir);
+          setDirectoryCreation(request);
           return;
         }
       }
-      await createSession(requestedWorkdir, workspaceIds, includeAdvancedSettings, configure);
+      await createSession(request);
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Failed to create session';
-      showToast(message, 'error');
+      showToast(err instanceof Error ? err.message : 'Failed to create session', 'error');
     } finally {
       submitInProgress.current = false;
       setSubmitting(false);
@@ -442,26 +462,21 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   };
 
   const confirmDirectoryCreation = async () => {
-    if (submitInProgress.current) return;
-    const path = directoryCreationPath;
-    if (!path || path !== (workdir.trim() ? parseDirectoryInput(workdir).candidate : '')) {
-      directoryCreationWorkspaceIds.current = null;
-      setDirectoryCreationPath(null);
+    if (submitInProgress.current || !directoryCreation?.workdir) return;
+    const request = directoryCreation;
+    const path = directoryCreation.workdir;
+    setDirectoryCreation(null);
+    if (request.adapter !== adapter || request.template !== sessionTemplate ||
+        path !== (workdir.trim() ? parseDirectoryInput(workdir).candidate : '')) {
+      showToast('The Session selection changed. Review the form before creating it.', 'error');
       return;
     }
     submitInProgress.current = true;
     setSubmitting(true);
-    const activeWorkspaceId = useUIStore.getState().activeWorkspaceId;
-    const pendingWorkspaceIds = directoryCreationWorkspaceIds.current;
-    const includeAdvancedSettings = directoryCreationIncludesAdvanced.current;
-    const configure = directoryCreationConfigure.current;
-    directoryCreationWorkspaceIds.current = null;
-    directoryCreationIncludesAdvanced.current = false;
-    setDirectoryCreationPath(null);
     try {
-      const workspaceIds = pendingWorkspaceIds ?? await getCreationWorkspaceIds(activeWorkspaceId);
+      requireAvailableAdapter(request);
       await createDirectory(path);
-      await createSession(path, workspaceIds, includeAdvancedSettings, configure);
+      await createSession(request);
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Failed to create directory.', 'error');
     } finally {
@@ -474,7 +489,27 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     setSaveTemplateError('');
     setSaveTemplateName('');
     setSaveTemplateTarget(manifestTargets.find((target) => target.writable)?.id ?? '');
-    setSaveTemplateOpen(true);
+    const payload: Omit<SessionTemplateSaveInput, 'manifestId' | 'name'> = {
+      ...(sessionTemplate ? { baseTemplate: sessionTemplate } : {}),
+    };
+    if (!sessionTemplate || adapterExplicit || (!selectedTemplate?.adapter && (model || permissionMode))) {
+      payload.adapter = adapter || null;
+    }
+    if (mcpMode) payload.mcp_mode = mcpMode;
+    else if (!sessionTemplate) payload.mcp_mode = 'optional';
+    if (model) payload.model = model;
+    if (permissionMode) payload.permission_mode = permissionMode;
+    if (systemPromptOverride) payload.system_prompt = systemPrompt;
+    if (mcpServerOverride !== null) {
+      if (usePluginBindings) payload.plugin_bindings = explicitPluginBindings();
+      else payload.mcp_servers = mcpServerOverride;
+    }
+    const definedPanAccess: NonNullable<SessionTemplateSaveInput['pan_access']> = {};
+    if (panAccess.restrictToManaged !== undefined) definedPanAccess.restrict_to_managed = panAccess.restrictToManaged;
+    if (panAccess.canClaimUnmanaged !== undefined) definedPanAccess.can_claim_unmanaged = panAccess.canClaimUnmanaged;
+    if (panAccess.autoClaimCreated !== undefined) definedPanAccess.auto_claim_created = panAccess.autoClaimCreated;
+    if (Object.keys(definedPanAccess).length) payload.pan_access = definedPanAccess;
+    setTemplateDraft(payload);
   };
 
   const handleSaveTemplate = async (event: FormEvent) => {
@@ -495,26 +530,8 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       return;
     }
 
-    const payload: SessionTemplateSaveInput = {
-      manifestId: target.id,
-      name: cleanName,
-      ...(sessionTemplate ? { baseTemplate: sessionTemplate } : {}),
-    };
-    if (!sessionTemplate || adapterExplicit) payload.adapter = adapter || null;
-    if (mcpMode) payload.mcp_mode = mcpMode;
-    else if (!sessionTemplate) payload.mcp_mode = 'optional';
-    if (model) payload.model = model;
-    if (permissionMode) payload.permission_mode = permissionMode;
-    if (systemPromptOverride) payload.system_prompt = systemPrompt;
-    if (mcpServerOverride !== null) {
-      if (usePluginBindings) payload.plugin_bindings = explicitPluginBindings();
-      else payload.mcp_servers = mcpServerOverride;
-    }
-    const definedPanAccess: NonNullable<SessionTemplateSaveInput['pan_access']> = {};
-    if (panAccess.restrictToManaged !== undefined) definedPanAccess.restrict_to_managed = panAccess.restrictToManaged;
-    if (panAccess.canClaimUnmanaged !== undefined) definedPanAccess.can_claim_unmanaged = panAccess.canClaimUnmanaged;
-    if (panAccess.autoClaimCreated !== undefined) definedPanAccess.auto_claim_created = panAccess.autoClaimCreated;
-    if (Object.keys(definedPanAccess).length) payload.pan_access = definedPanAccess;
+    if (!templateDraft) return;
+    const payload: SessionTemplateSaveInput = { ...templateDraft, manifestId: target.id, name: cleanName };
 
     setSavingTemplate(true);
     setSaveTemplateError('');
@@ -526,10 +543,10 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
           throw new Error('The template was saved, but it was not found after refreshing the list.');
         }
         setTemplates(refreshed);
-        setSaveTemplateOpen(false);
+        setTemplateDraft(null);
         showToast(`Session Template “${cleanName}” saved.`, 'info');
       } catch (refreshError) {
-        setSaveTemplateOpen(false);
+        setTemplateDraft(null);
         showToast(`Template saved, but the list could not be refreshed. The new template is not available yet: ${refreshError instanceof Error ? refreshError.message : 'Unknown error'}`, 'error');
       }
     } catch (error) {
@@ -547,15 +564,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   // stays unconditional.
   if (!open) return null;
 
-  const execModes = config?.executionModes?.filter(mode => mode !== 'oneshot') || ['stream'];
-  const showOutputMode = execModes.length > 1;
-  const supportedSettings = config?.supportedSettings ?? [];
-  const showModel = supportedSettings.includes('model') && (config?.models.length ?? 0) > 0;
-  const showPermission = supportedSettings.includes('permissionMode') && (config?.permissionModes.length ?? 0) > 0;
-  const showEffort = supportedSettings.includes('effort') && (config?.effortValues.length ?? 0) > 0;
-  const showThinking = supportedSettings.includes('thinking');
-  const showContextWindow = supportedSettings.includes('modelContextWindow');
-  const showAutoCompactLimit = supportedSettings.includes('modelAutoCompactTokenLimit');
   const createDisabled =
     submitting ||
     !defaultsReady ||
@@ -563,16 +571,17 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     !!cliStatusError ||
     !hasAvailableAdapter ||
     !selectedAdapterAvailable ||
-    lockedAdapterUnavailable;
+    lockedAdapterUnavailable ||
+    templateModelBlocked;
 
   const directoryConfirmation = directoryCreationPath && (
-    <Modal open title="Create Working Directory" onClose={() => setDirectoryCreationPath(null)} size="sm">
+    <Modal open title="Create Working Directory" onClose={() => setDirectoryCreation(null)} size="sm">
       <div className="flex flex-col gap-4">
         <p className="break-all text-sm text-text-primary">
           This directory does not exist. Create it?<br />{directoryCreationPath}
         </p>
         <div className="flex justify-end gap-2">
-          <Button type="button" variant="ghost" onClick={() => setDirectoryCreationPath(null)}>Cancel</Button>
+          <Button type="button" variant="ghost" onClick={() => setDirectoryCreation(null)}>Cancel</Button>
           <Button type="button" variant="primary" onClick={() => void confirmDirectoryCreation()}>Create Directory</Button>
         </div>
       </div>
@@ -580,7 +589,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   );
 
   const saveTemplateDialog = (
-    <Modal open={saveTemplateOpen} title="Save as Template" onClose={() => setSaveTemplateOpen(false)} size="md">
+    <Modal open={saveTemplateOpen} title="Save as Template" onClose={() => setTemplateDraft(null)} size="md">
       <form onSubmit={handleSaveTemplate} className="flex flex-col gap-4">
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-text-secondary">Template Name <span className="text-danger">*</span></span>
@@ -601,7 +610,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         {targetsLoadError && <p className="text-xs text-danger">Failed to load targets: {targetsLoadError}</p>}
         {saveTemplateError && <p role="alert" className="text-sm text-danger">{saveTemplateError}</p>}
         <div className="flex justify-end gap-2">
-          <Button type="button" variant="ghost" onClick={() => setSaveTemplateOpen(false)} disabled={savingTemplate}>Cancel</Button>
+          <Button type="button" variant="ghost" onClick={() => setTemplateDraft(null)} disabled={savingTemplate}>Cancel</Button>
           <Button type="submit" variant="primary" disabled={savingTemplate || !saveTemplateTarget || !manifestTargets.find((item) => item.id === saveTemplateTarget)?.writable}>{savingTemplate ? 'Saving...' : 'Save Template'}</Button>
         </div>
       </form>
@@ -644,7 +653,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
 
         {adapter === 'codex' && (
           <label className="flex items-center gap-2 text-sm text-text-secondary">
-            <input type="checkbox" checked={nativeControl} onChange={(event) => setNativeControl(event.target.checked)} />
+            <input type="checkbox" checked={draft.nativeControl ?? false} onChange={(event) => editAdapter({ nativeControl: event.target.checked })} />
             Enable native Terminal TUI control (same persistent agent)
           </label>
         )}
@@ -668,6 +677,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             The selected template requires adapter <code>{lockedAdapter}</code>, which is unavailable. Choose another template to continue.
           </p>
         )}
+        {templateModelBlocked && <p role="status" className="text-xs text-danger">{templateModelBlockedReason}</p>}
 
         {/* Output Mode — only adapters with >1 execution mode offer the switch */}
         {showOutputMode && selectedAdapterAvailable && (
@@ -677,7 +687,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             </span>
             <select
               value={outputMode || execModes[0] || 'stream'}
-              onChange={(e) => setOutputMode(e.target.value)}
+              onChange={(e) => editAdapter({ outputMode: e.target.value })}
               className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent"
             >
               {execModes.map((m) => (
@@ -702,7 +712,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             value={sessionTemplate}
             onChange={handleTemplateChange}
             labelId="new-session-template-label"
-            disabled={!defaultsReady}
+            disabled={!defaultsReady || submitting || !!directoryCreationPath || saveTemplateOpen}
           />
         </div>
 
@@ -763,31 +773,32 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             <p className="text-xs text-text-secondary">
               AGY publishes Model, Effort and Mode after connecting. You can create with CLI defaults, or create the Session here and connect before sending anything.
             </p>
-            <Button type="button" disabled={createDisabled} onClick={() => void handleSubmit(undefined, true)}>
+            {configureBlocked && <p role="status" className="text-xs text-text-secondary">{configureBlockedReason}</p>}
+            <Button type="button" disabled={createDisabled || configureBlocked} onClick={() => void handleSubmit(undefined, true)}>
               Create to configure
             </Button>
           </>}
-          {showModel && <NewSessionSetting label="Model" value={model} placeholder="Inherit template / default"
-            choices={config!.models.map((value) => ({ value, label: formatModelLabel(value, config!.modelCreditMultipliers) }))}
-            onChange={(value) => { setModel(value); setEffort(''); }} />}
-          {showPermission && <NewSessionSetting label="Permission Mode" value={permissionMode}
-            choices={config!.permissionModes} placeholder="Inherit template / default" onChange={setPermissionMode} />}
-          {showEffort && <NewSessionSetting label="Effort / Thinking Level" value={effort} placeholder="Inherit template / default"
-            choices={(config!.modelEfforts?.[model] ?? config!.effortValues).filter(Boolean).map((value) => ({ value, label: value }))}
-            onChange={setEffort} />}
+          {showModel && <NewSessionSetting label="Model" value={model ?? ''} placeholder="Inherit template / default"
+            choices={staticConfig!.models.map((value) => ({ value, label: formatModelLabel(value, staticConfig!.modelCreditMultipliers) }))}
+            onChange={(value) => editAdapter({ model: value, effort: '' })} />}
+          {showPermission && <NewSessionSetting label="Permission Mode" value={permissionMode ?? ''}
+            choices={staticConfig!.permissionModes} placeholder="Inherit template / default" onChange={(value) => editAdapter({ permissionMode: value })} />}
+          {showEffort && <NewSessionSetting label="Effort / Thinking Level" value={effort ?? ''} placeholder="Inherit template / default"
+            choices={allowedEfforts.filter(Boolean).map((value) => ({ value, label: value }))}
+            onChange={(value) => editAdapter({ effort: value })} />}
           {showThinking && <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-text-secondary">Always Thinking</span>
-            <select value={thinking === undefined ? '' : String(thinking)} onChange={(event) => setThinking(event.target.value === '' ? undefined : event.target.value === 'true')} className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent">
+            <select value={draft.thinking === undefined ? '' : String(draft.thinking)} onChange={(event) => editAdapter({ thinking: event.target.value === '' ? undefined : event.target.value === 'true' })} className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent">
               <option value="">Inherit template / default</option><option value="true">On</option><option value="false">Off</option>
             </select>
           </label>}
           {showContextWindow && <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-text-secondary">Model Context Window</span>
-            <input type="number" min={1} value={modelContextWindow} onChange={(event) => setModelContextWindow(event.target.value)} placeholder="Inherit default" className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent" />
+            <input type="number" min={1} value={draft.modelContextWindow ?? ''} onChange={(event) => editAdapter({ modelContextWindow: event.target.value })} placeholder="Inherit default" className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent" />
           </label>}
           {showAutoCompactLimit && <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-text-secondary">Auto Compact Token Limit</span>
-            <input type="number" min={1} value={modelAutoCompactTokenLimit} onChange={(event) => setModelAutoCompactTokenLimit(event.target.value)} placeholder="Inherit default" className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent" />
+            <input type="number" min={1} value={draft.modelAutoCompactTokenLimit ?? ''} onChange={(event) => editAdapter({ modelAutoCompactTokenLimit: event.target.value })} placeholder="Inherit default" className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent" />
           </label>}
           <label className="flex items-center gap-2 text-sm text-text-secondary">
             <input type="checkbox" checked={systemPromptOverride} onChange={(event) => setSystemPromptOverride(event.target.checked)} className="accent-accent" />
@@ -850,7 +861,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             associated with the form via the HTML `form` attribute. */}
         {!isMobile && (
           <div className="flex justify-end gap-2 pt-2">
-            {activeTab === 'advanced' && <Button type="button" variant="ghost" onClick={openSaveTemplate} disabled={!defaultsReady || submitting}>Save as Template</Button>}
+            {activeTab === 'advanced' && <Button type="button" variant="ghost" onClick={openSaveTemplate} disabled={!defaultsReady || submitting || !!directoryCreationPath}>Save as Template</Button>}
             <Button
               type="button"
               variant="ghost"
@@ -922,7 +933,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{content}</div>
         <footer className="flex shrink-0 justify-end gap-2 border-t border-border-muted bg-bg-primary px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-2">
           {createdForSettings ? <Button onClick={closeModal}>Finish</Button> : <>
-          {activeTab === 'advanced' && <Button type="button" variant="ghost" onClick={openSaveTemplate} disabled={!defaultsReady || submitting}>Save as Template</Button>}
+          {activeTab === 'advanced' && <Button type="button" variant="ghost" onClick={openSaveTemplate} disabled={!defaultsReady || submitting || !!directoryCreationPath}>Save as Template</Button>}
           <Button type="button" variant="ghost" onClick={closeModal} disabled={submitting}>
             Cancel
           </Button>

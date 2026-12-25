@@ -523,6 +523,10 @@ class CharacterManager:
                         effective_payload["pan_access"] = merged_access
 
                 request_payload = dict(payload)
+                if ("adapter" in request_payload
+                        and (request_payload["adapter"] or "cbc") != (effective_payload.get("adapter") or "cbc")):
+                    for field in ("model", "permission_mode"):
+                        effective_payload.pop(field, None)
                 # The v2 logical selection replaces the legacy list, including
                 # when an explicitly empty selection is saved over a base.
                 if "plugin_bindings" in request_payload:

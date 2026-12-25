@@ -722,6 +722,7 @@ export async function fetchRewindJobStatus(
 }
 
 export interface CreateSessionSettings {
+  prepareAgySettings?: boolean;
   nativeControl?: boolean;
   model?: string;
   permissionMode?: string;
@@ -747,6 +748,7 @@ export async function createSession(
   const body: Record<string, unknown> = { name, adapter: adapter || 'cbc' };
   if (workdir) body.workdir = workdir;
   if (sessionTemplate) body.sessionTemplate = sessionTemplate;
+  if (settings?.prepareAgySettings) body.prepareAgySettings = true;
   if (typeof settings?.nativeControl === 'boolean')
     body.nativeControl = settings.nativeControl;
   // Per-adapter settings (backend _create_session applies them). Sent only
