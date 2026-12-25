@@ -169,6 +169,93 @@ def methods(runtime):
     return [call["method"] for call in runtime.calls() if call.get("method")]
 
 
+def test_standard_session_settings_use_live_ownership_and_provider_receipts(runtime):
+    sid, private_path = config_path(runtime, "standard-settings")
+    other, _ = config_path(runtime, "different-settings")
+    path = f"/api/sessions/{sid}"
+    assert runtime.request("GET", path + "?view=metadata")["runtimeSettings"]["status"] == "unopened"
+    assert runtime.request("PATCH", path, json={"model": "fixture-large"})["error"]
+    assert methods(runtime) == []
+    assert config_command(runtime, private_path, "open")["outcome"] == "confirmed"
+
+    def selection(snapshot, **values):
+        identity = {key: snapshot[key] for key in ("workerId", "generation", "connectionId", "revision")}
+        return {"runtimeSettings": {**identity, "requestId": uuid4().hex}, **values}
+
+    first = runtime.request("GET", path + "?view=metadata")["runtimeSettings"]
+    assert runtime.request("PATCH", f"/api/sessions/{other}", json=selection(first, model="fixture-large"))["error"]
+    assert runtime.request("PATCH", path, json=selection(first, model="fixture-large", effort="max"))["error"]
+    assert methods(runtime) == ["initialize", "session/new"]
+    selected = runtime.request("PATCH", path, json=selection(first, model="fixture-large"))
+    assert (selected["outcome"], selected["model"], selected["effort"]) == ("confirmed", "fixture-large", "deep")
+
+    # The old Effort was available when the user opened the picker. Model changes
+    # can remove it before the user's next click.
+    assert runtime.request("PATCH", path, json=selection(first, effort="balanced"))["outcome"] == "rejected"
+    current = selected["runtimeSettings"]
+    assert runtime.request("PATCH", path, json=selection(current, effort="balanced"))["outcome"] == "rejected"
+    assert runtime.request("PATCH", path, json=selection(current, permissionMode="plan"))["error"]
+    assert methods(runtime) == ["initialize", "session/new", "session/set_config_option"]
+    changed = runtime.request("PATCH", path, json=selection(current, effort="max"))
+    assert changed["effort"] == "max"
+    latest = runtime.request("GET", path + "?view=metadata")
+    assert latest["model"] == "fixture-large"
+    assert latest["effort"] == "max"
+    assert latest["permissionMode"] == "default"
+    assert [e["params"]["value"] for e in runtime.calls() if e.get("method") == "session/set_config_option"] == [
+        "fixture-large", "max",
+    ]
+
+
+def test_agy_standard_mcp_settings_read_apply_and_approval_boundary(runtime):
+    import asyncio
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    sid = runtime.request("POST", "/api/sessions", json={
+        "adapter": "agy", "name": "mcp-settings", "mcpServers": ["pan"],
+    })["id"]
+    private_path = f"/api/sessions/{sid}/agy-settings"
+
+    async def exercise():
+        address = json.loads((runtime.data_root / "core-ipc.json").read_text(encoding="utf-8"))["address"]
+        env = {**runtime.isolated_environment(), "PAN_PLUGIN_IPC": address, "PAN_AGENT_SESSION_ID": sid,
+               "PAN_API_URL": runtime.base_url, "PYTHONPATH": str(ROOT), "PYTHONNOUSERSITE": "1"}
+        params = StdioServerParameters(command=sys.executable, args=["-m", "packages.mcp.server"],
+                                      cwd=str(ROOT), env=env)
+        async with stdio_client(params) as streams, ClientSession(*streams) as mcp:
+            async def call(name, args):
+                result = await mcp.call_tool(name, args)
+                assert not result.isError, name
+                return result.structuredContent if result.structuredContent is not None else json.loads(result.content[0].text)
+
+            await mcp.initialize()
+            metadata = {"session_id": sid, "view": "metadata"}
+            initial = await call("session_get", metadata)
+            error = initial.get("error")
+            assert "runtimeSettings" in initial, {
+                "fields": sorted(initial), "code": error.get("code") if isinstance(error, dict) else None,
+            }
+            assert initial["runtimeSettings"]["status"] == "unopened"
+            assert (await call("session_update", {"session_id": sid, "model": "fixture-large"}))["error"]
+            assert methods(runtime) == []
+            assert (await asyncio.to_thread(config_command, runtime, private_path, "open"))["outcome"] == "confirmed"
+            snapshot = (await call("session_get", metadata))["runtimeSettings"]
+            catalog = await call("model_catalog", {"adapter": "agy", "session_id": sid})
+            assert catalog["runtimeSettings"] == snapshot
+            version = {key: snapshot[key] for key in ("workerId", "generation", "connectionId", "revision")}
+            change = {"session_id": sid, "runtime_settings": {**version, "requestId": uuid4().hex}}
+            denied = await call("session_update", {**change, "permission_mode": "plan"})
+            assert "confirmation" in denied["error"]
+            changed = await call("session_update", {**change, "model": "fixture-large"})
+            assert changed["outcome"] == "confirmed" and changed["effort"] == "deep"
+            assert (await call("session_get", metadata))["model"] == "fixture-large"
+            assert (await call("session_update", {**change, "effort": "balanced"}))["outcome"] == "rejected"
+
+    asyncio.run(exercise())
+    assert methods(runtime) == ["initialize", "session/new", "session/set_config_option"]
+
+
 def test_agy_live_config_auth_new_load_and_stale_selection(runtime):
     sid, path = config_path(runtime, "agy-settings")
     assert runtime.request("GET", path)["status"] == "unopened"
@@ -542,10 +629,11 @@ def test_agy_real_browser(runtime):
 
     password = provision(UserAuth(runtime.data_root / "automation"))
     result = subprocess.run(
-        command, env=env, input=password, text=True, capture_output=True, check=False, timeout=75,
+        command, env=env, input=password, text=True, encoding="utf-8", errors="replace",
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=75,
         cwd=ROOT, **command_window_options(),
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0, result.stdout
     print(result.stdout.strip())
     wire = runtime.calls()
     assert [c["method"] for c in wire if c.get("method")] == [

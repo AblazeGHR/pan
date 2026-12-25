@@ -251,6 +251,8 @@ function ModelPill({
   defaultModel,
   models,
   multipliers,
+  labels,
+  disabled,
   show,
   onApply,
 }: {
@@ -258,6 +260,8 @@ function ModelPill({
   defaultModel: string;
   models: string[];
   multipliers?: Record<string, number>;
+  labels?: Record<string, string>;
+  disabled?: boolean;
   show: boolean;
   onApply: (key: string, value: string) => void;
 }) {
@@ -273,6 +277,8 @@ function ModelPill({
         value={current}
         options={models}
         multipliers={multipliers}
+        labels={labels}
+        disabled={disabled}
         onChange={(m) => onApply('model', m)}
         buttonClassName={PILL_CLASS + ' min-w-0 max-w-full font-semibold'}
         menuClassName="absolute left-0 bottom-full mb-1 z-40 min-w-[160px] w-max"
@@ -285,12 +291,14 @@ function PermissionPill({
   sessionMode,
   defaultMode,
   modes,
+  disabled,
   show,
   onApply,
 }: {
   sessionMode: string | null;
   defaultMode: string;
   modes: PermissionMode[];
+  disabled?: boolean;
   show: boolean;
   onApply: (key: string, value: string) => void;
 }) {
@@ -338,13 +346,14 @@ function PermissionPill({
     <div data-perm-pill className="relative min-w-0 max-w-full shrink">
       <button
         ref={buttonRef}
+        disabled={disabled}
         className={PILL_CLASS + ' ' + permBorderClass(current)}
         onClick={() => setOpen(!open)}
       >
         <span className="min-w-0 truncate">{label}</span>
         <ChevronDown size={12} />
       </button>
-      {open &&
+      {open && !disabled &&
         menuPosition &&
         createPortal(
           <div
@@ -876,8 +885,11 @@ export function InputRow() {
   }, [queueEditActive]);
 
   // ── Adapter settings ──
-  const agySettings = useAgySettings(currentSession?.adapter === 'agy' ? currentSessionId ?? undefined : undefined);
-  const config = useAdapterStore((s) => currentSession?.adapter === 'agy' ? null : s.getConfig());
+  const liveSettings = currentSession?.adapter === 'agy';
+  const agySettings = useAgySettings(liveSettings ? currentSessionId ?? undefined : undefined);
+  const staticConfig = useAdapterStore((s) => currentSession ? s.adapterConfigs[currentSession.adapter || 'cbc'] ?? null : null);
+  const config = liveSettings ? agySettings.config : staticConfig;
+  const runtimeBusy = liveSettings && (agySettings.isPending() || !!agySettings.snapshot?.turnBusy);
   const steerCapability = useAdapterStore((s) => s.adapters.find(a => a.name === currentSession?.adapter)?.supportsSteer);
   const loadConfig = useAdapterStore((s) => s.loadConfig);
   const applySettings = useAdapterStore((s) => s.applySettings);
@@ -892,6 +904,10 @@ export function InputRow() {
 
   const applySetting = async (key: string, value: unknown) => {
     if (!currentSession) return;
+    if (liveSettings && (key === 'model' || key === 'permissionMode' || key === 'effort')) {
+      await agySettings.command({ key, value: String(value) }, (error) => showToast(error, 'error'));
+      return;
+    }
     const patch: SessionSettingPatch = { [key]: value } as SessionSettingPatch;
     if (key === 'model' && config?.modelEfforts) {
       const nextEfforts = config.modelEfforts[String(value)];
@@ -1979,34 +1995,24 @@ export function InputRow() {
   // "默认" placeholder instead.
   const validEffortValues = effortValues.filter((v) => v && String(v).trim() !== '');
   const hadEmptyEffort = effortValues.length !== validEffortValues.length;
-  const currentEffort =
+  const currentEffort = config?.currentEffort ?? (
     currentSession?.effort && validEffortValues.includes(currentSession.effort.trim())
       ? currentSession.effort
       : hadEmptyEffort
         ? ''
-        : (validEffortValues[0] ?? '');
+        : (validEffortValues[0] ?? ''));
   const effortSelectRef = useRef<HTMLSelectElement>(null);
 
   useEffect(() => {
     const nextEffort = (sessionId: string, direction: EffortStepDirection): string | null => {
       const store = useSessionStore.getState();
       const select = effortSelectRef.current;
-      if (currentSession?.adapter === 'agy') {
-        const snapshot = agySettings.snapshot;
-        if (sessionId !== currentSessionId || store.currentSessionId !== sessionId ||
-            queueEditActive || agySettings.isPending() || snapshot?.turnBusy ||
-            (snapshot?.status !== 'ready' && snapshot?.status !== 'preview') ||
-            !settingsButtonRef.current?.isConnected ||
-            settingsButtonRef.current.closest('[hidden], [inert]')) return null;
-        const option = snapshot.options.find((entry) => entry.id === 'thought_level');
-        const current = option?.options.findIndex((entry) => entry.value === option.currentValue) ?? -1;
-        return current < 0 ? null : option?.options[current + direction]?.value ?? null;
-      }
       if (
         sessionId !== currentSessionId || store.currentSessionId !== sessionId ||
         !currentSession || store.sessions.find((session) => session.id === sessionId) !== currentSession ||
-        useAdapterStore.getState().getConfig() !== config ||
-        useAdapterStore.getState().currentAdapter !== (currentSession.adapter || 'cbc') ||
+        (liveSettings ? agySettings.isPending() || agySettings.snapshot?.turnBusy :
+          useAdapterStore.getState().getConfig() !== config ||
+          useAdapterStore.getState().currentAdapter !== (currentSession.adapter || 'cbc')) ||
         !showEffort || queueEditActive || !select?.isConnected || select.disabled ||
         select.closest('[hidden], [inert]')
       ) return null;
@@ -2025,11 +2031,7 @@ export function InputRow() {
       step: (sessionId, direction) => {
         const next = nextEffort(sessionId, direction);
         if (next === null) return false;
-        if (currentSession?.adapter === 'agy') {
-          void agySettings.command({ configId: 'thought_level', value: next }, (error) => showToast(error, 'error'));
-        } else {
-          void applySetting('effort', next);
-        }
+        void applySetting('effort', next);
         return true;
       },
     });
@@ -2321,18 +2323,21 @@ export function InputRow() {
                 </div>
               </div>
               <ModelPill
-                sessionModel={currentSession.model || ''}
+                sessionModel={liveSettings ? '' : currentSession.model || ''}
                 defaultModel={config?.defaultModel || ''}
                 models={config?.models || []}
                 multipliers={config?.modelCreditMultipliers}
+                labels={config?.modelLabels}
+                disabled={runtimeBusy}
                 show={showModelPill}
                 onApply={applySetting}
               />
               <div className="hidden md:flex">
                 <PermissionPill
-                  sessionMode={currentSession.permissionMode || null}
+                  sessionMode={liveSettings ? null : currentSession.permissionMode || null}
                   defaultMode={config?.defaultPermissionMode || ''}
                   modes={config?.permissionModes || []}
+                  disabled={runtimeBusy}
                   show={showPermPill}
                   onApply={applySetting}
                 />
@@ -2347,6 +2352,7 @@ export function InputRow() {
               {showEffort && validEffortValues.length > 0 && (
                 <select
                   ref={effortSelectRef}
+                  disabled={runtimeBusy}
                   value={currentEffort}
                   onChange={(e) => applySetting('effort', e.target.value)}
                   className="rounded-md border border-border-default bg-bg-tertiary px-1 py-1 text-xs text-text-primary focus:outline-none focus:border-accent"
@@ -2355,7 +2361,7 @@ export function InputRow() {
                   {hadEmptyEffort && <option value="">默认</option>}
                   {validEffortValues.map((v) => (
                     <option key={v} value={v}>
-                      {v}
+                      {config?.effortLabels?.[v] ?? v}
                     </option>
                   ))}
                 </select>

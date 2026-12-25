@@ -584,6 +584,14 @@ export function SessionDetailsModal({ session, onClose }: SessionDetailsModalPro
                 <FreshnessSkeleton label="Loading usage" />
               )}
               {usageError && !quotaRefreshError && <div className="text-xs text-text-tertiary">{usageError}，当前显示已有数据</div>}
+              {displayedSession.adapter === 'agy' && (
+                <div className="text-xs text-text-secondary">
+                  {usageView.contextWindow
+                    ? `AGY context: ${usageView.contextWindow.used.toLocaleString()} / ${usageView.contextWindow.size.toLocaleString()} tokens`
+                    : 'AGY has not reported context usage for the current connection.'}
+                  {' '}Account quota is shown by the official AGY CLI.
+                </div>
+              )}
               {isCodex ? (
                 <div className="space-y-3" role="region" aria-label="Codex quota">
                   <div className="text-xs text-text-tertiary">

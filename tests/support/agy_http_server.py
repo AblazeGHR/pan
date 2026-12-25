@@ -10,6 +10,7 @@ from tests.support.isolated_http_server import main
 
 fixture = str(Path(__file__).with_name("agy_fake_cli.py").resolve())
 root = Path(os.environ["AGY_FIXTURE_ROOT"])
+os.environ["PAN_E2E_FAKE_CLI"] = str(Path(__file__).with_name("fake_stream_cli.py").resolve())
 
 
 def fake_command(self):

@@ -7744,12 +7744,13 @@ async def api_get_session(session_id: str, view: str = "full",
         # Keep relationship/settings/system-prompt fields while avoiding the
         # expensive and potentially large history/rawUsage/lastResult payloads.
         # The default full view is unchanged for API/MCP compatibility.
-        return _session_to_api(
+        result = _session_to_api(
             s,
             include_history=False,
             include_raw_usage=False,
             include_last_result=False,
         )
+        return _with_session_runtime_settings(s, result)
     if bounded_history:
         result = _session_to_api(s, include_history=False)
         page = await _store_read(
@@ -7767,7 +7768,18 @@ async def api_get_session(session_id: str, view: str = "full",
         result["historyEpoch"] = page.get("historyEpoch")
         result["historyRevision"] = page.get("historyRevision", 0)
         return result
-    return _session_to_api(s)
+    return _with_session_runtime_settings(s, _session_to_api(s))
+
+
+def _with_session_runtime_settings(s, result: dict) -> dict:
+    if s.adapter == "agy":
+        snapshot = worker.agy_settings_snapshot(s.id)
+        result["runtimeSettings"] = snapshot
+        if snapshot["status"] == "ready":
+            values = {item["id"]: item["currentValue"] for item in snapshot["options"]}
+            result.update(model=values.get("model"), effort=values.get("thought_level"),
+                          permissionMode=values.get("mode"))
+    return result
 
 
 @app.post("/api/sessions/{session_id}/legality/mark-safe-offline")
@@ -7839,6 +7851,8 @@ async def api_get_session_usage(session_id: str):
     if s.adapter == "codex":
         quota = await api_codex_quota(session_id=session_id, refresh=False)
         result["codexQuota"] = quota if quota.get("ok") else None
+    elif s.adapter == "agy":
+        result["contextWindow"] = worker.agy_settings_snapshot(session_id).get("usage")
     return result
 
 
@@ -10048,6 +10062,25 @@ async def _update_session_settings(session_id: str, data: dict):
     s = sess.get(session_id)
     if not s:
         return {"error": "Session not found"}
+    if "runtimeSettings" in data and s.adapter != "agy":
+        return {"error": "The Session no longer uses the runtime for this settings request."}
+    if s.adapter == "agy" and ({"model", "effort", "permissionMode", "runtimeSettings"} & data.keys()):
+        fields = {"model": "model", "effort": "thought_level", "permissionMode": "mode"}
+        keys = fields.keys() & data.keys()
+        runtime = data.get("runtimeSettings")
+        if len(keys) != 1 or not isinstance(runtime, dict) or set(data) != keys | {"runtimeSettings"}:
+            return {"error": "Update one live AGY setting with its current runtime revision."}
+        key = next(iter(keys))
+        if key == "permissionMode" and (is_agent() or runtime.get("confirmMode") is not True):
+            return {"error": "Changing AGY mode requires confirmation by the Pan user."}
+        receipt = await worker.agy_settings_command(session_id, {
+            **runtime, "action": "set", "configId": fields[key], "value": data[key],
+            "requireReady": is_agent(),
+        })
+        if receipt["outcome"] != "confirmed":
+            return receipt
+        result = _session_to_api(s, include_history=False, include_raw_usage=False)
+        return {**_with_session_runtime_settings(s, result), "outcome": "confirmed"}
     from packages.core import source_notifications
     previous_error_routes = source_notifications.routes("newError", s.id) if "notificationSettings" in data else None
     require_restart = False
@@ -14630,7 +14663,7 @@ async def api_session_interrupt(session_id: str):
 @app.get("/api/sessions/{session_id}/agy-settings")
 async def api_agy_settings(session_id: str):
     if is_agent():
-        raise HTTPException(403, "AGY settings are available to the Pan user.")
+        raise HTTPException(403, "Use the Session metadata view for AGY settings.")
     s = _summary_session_get(session_id)
     if s is None or s.adapter != "agy":
         raise HTTPException(404, "AGY Session not found.")

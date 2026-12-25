@@ -10281,7 +10281,8 @@ async def agy_settings_command(session_id: str, data: dict) -> dict:
                     or data["generation"] != w.generation or type(data.get("revision")) is not int
                     or data["revision"] != snapshot.get("revision")
                     or data.get("connectionId") != snapshot.get("connectionId")
-                    or snapshot.get("status") not in ("preview", "ready")):
+                    or snapshot.get("status") not in ("preview", "ready")
+                    or (data.get("requireReady") and snapshot.get("status") != "ready")):
                 return reject("AGY settings changed. Choose again from the current options.")
             control.update(connectionId=data["connectionId"], revision=data["revision"])
             if action == "fork":

@@ -82,7 +82,7 @@ describe('sessionStore createNewSession race', () => {
     useAppSettingsStore.setState({ ...DEFAULT_SETTINGS, loaded: false });
     useUIStore.setState({ activeWorkspaceId: 'ws-at-action-start' });
 
-    let promise: Promise<void>;
+    let promise: Promise<string | void>;
     act(() => {
       promise = useSessionStore.getState().createNewSession('Hydrated');
     });
@@ -105,7 +105,7 @@ describe('sessionStore createNewSession race', () => {
   });
 
   it('keeps the new session when loadSessions interleaves during creation', async () => {
-    let promise: Promise<void>;
+    let promise: Promise<string | void>;
     act(() => {
       promise = useSessionStore.getState().createNewSession('X');
     });
@@ -136,7 +136,7 @@ describe('sessionStore createNewSession race', () => {
   });
 
   it('does not duplicate a session a concurrent loadSessions already returned', async () => {
-    let promise: Promise<void>;
+    let promise: Promise<string | void>;
     act(() => {
       promise = useSessionStore.getState().createNewSession('X');
     });
@@ -166,7 +166,7 @@ describe('sessionStore createNewSession race', () => {
 
   it('uses the active Workspace by default for new-session entry points without explicit settings', async () => {
     useUIStore.setState({ activeWorkspaceId: 'ws-current' });
-    let promise: Promise<void>;
+    let promise: Promise<string | void>;
     act(() => {
       promise = useSessionStore.getState().createNewSession('X');
     });
@@ -187,7 +187,7 @@ describe('sessionStore createNewSession race', () => {
   });
 
   it('keeps the create response Workspace when a concurrent list inserted the same Session', async () => {
-    let promise: Promise<void>;
+    let promise: Promise<string | void>;
     act(() => {
       promise = useSessionStore.getState().createNewSession(
         'X', null, 'cbc', undefined, { workspaceIds: ['ws-current'] },
@@ -213,7 +213,7 @@ describe('sessionStore createNewSession race', () => {
   });
 
   it('keeps the requested Workspace on the optimistic placeholder and created Session', async () => {
-    let promise: Promise<void>;
+    let promise: Promise<string | void>;
     act(() => {
       promise = useSessionStore.getState().createNewSession(
         'Scoped', null, 'cbc', undefined, { workspaceIds: ['ws-current'] },

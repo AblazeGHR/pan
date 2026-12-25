@@ -1,28 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { actionRequest } from '@/services/api';
 import { wsClient } from '@/services/ws';
 import { useSessionStore } from '@/stores/sessionStore';
+import type { AdapterConfig, SessionRuntimeSettings } from '@/types';
 
-export interface AgyOption {
-  id: 'model' | 'thought_level' | 'mode';
-  name: string;
-  description?: string;
-  currentValue: string;
-  options: { value: string; name: string; description?: string }[];
-}
+const settingIds = { model: 'model', effort: 'thought_level', permissionMode: 'mode' } as const;
+type RuntimeSetting = keyof typeof settingIds;
 
-interface Snapshot {
-  status: 'unopened' | 'preview' | 'ready' | 'error';
-  options: AgyOption[];
-  pending: boolean;
-  turnBusy: boolean;
-  workerId?: string;
-  generation?: number;
-  connectionId?: string;
-  revision?: number;
-  error?: string;
-  usage?: { used: number; size: number } | null;
-  canFork?: boolean;
+function projectSettings(snapshot?: SessionRuntimeSettings): AdapterConfig | null {
+  if (snapshot?.status !== 'ready' && snapshot?.status !== 'preview') return null;
+  const options = (key: RuntimeSetting) => snapshot.options.find((option) => option.id === settingIds[key]);
+  const model = options('model');
+  const effort = options('effort');
+  const mode = options('permissionMode');
+  return {
+    supportedSettings: (Object.keys(settingIds) as RuntimeSetting[]).filter((key) => !!options(key)),
+    models: model?.options.map((choice) => choice.value) ?? [],
+    defaultModel: model?.currentValue ?? '',
+    modelLabels: Object.fromEntries(model?.options.map((choice) => [choice.value, choice.name]) ?? []),
+    effortValues: effort?.options.map((choice) => choice.value) ?? [],
+    currentEffort: effort?.currentValue,
+    effortLabels: Object.fromEntries(effort?.options.map((choice) => [choice.value, choice.name]) ?? []),
+    permissionModes: mode?.options.map((choice) => ({ value: choice.value, label: choice.name })) ?? [],
+    defaultPermissionMode: mode?.currentValue ?? '',
+    executionModes: ['stream'],
+  };
 }
 
 interface Receipt {
@@ -40,9 +42,9 @@ function newRequestId() {
 }
 
 export function useAgySettings(sessionId?: string) {
-  const [record, setRecord] = useState<{ id: string; snapshot: Snapshot }>();
+  const [record, setRecord] = useState<{ id: string; snapshot: SessionRuntimeSettings }>();
   const [notice, setNotice] = useState<{ id: string; text: string }>();
-  const [localId, setLocalId] = useState('');
+  const [, renderRequests] = useReducer((version: number) => version + 1, 0);
   const reads = useRef<AbortController | undefined>(undefined);
   const requests = useRef(new Map<string, string>());
   const isActive = useCallback(
@@ -55,7 +57,7 @@ export function useAgySettings(sessionId?: string) {
     const current = new AbortController();
     reads.current = current;
     try {
-      const snapshot = await actionRequest<Snapshot>(settingsPath(sessionId), 'GET', undefined, current.signal);
+      const snapshot = await actionRequest<SessionRuntimeSettings>(settingsPath(sessionId), 'GET', undefined, current.signal);
       if (!current.signal.aborted && isActive(sessionId)) setRecord({ id: sessionId, snapshot });
     } catch (error) {
       if (!current.signal.aborted && isActive(sessionId)) {
@@ -79,25 +81,40 @@ export function useAgySettings(sessionId?: string) {
   }, [sessionId, refresh]);
 
   const snapshot = record?.id === sessionId ? record?.snapshot : undefined;
+  const config = useMemo(() => projectSettings(snapshot), [snapshot]);
   const isPending = () => !!sessionId && (requests.current.has(sessionId) || snapshot?.pending === true);
   const command = async (
-    selection?: { configId: AgyOption['id']; value: string },
+    selection?: { key: RuntimeSetting; value: string },
     reportError?: (message: string) => void,
   ) => {
     if (!sessionId || !isActive(sessionId) || isPending() || snapshot?.turnBusy) return false;
     if (selection && snapshot?.status !== 'ready' && snapshot?.status !== 'preview') return false;
+    if (selection) {
+      const option = snapshot?.options.find((entry) => entry.id === settingIds[selection.key]);
+      const choice = option?.options.find((entry) => entry.value === selection.value);
+      if (!choice || option?.currentValue === choice.value) return false;
+      if (selection.key === 'permissionMode' && !window.confirm(
+        `Change AGY mode to ${choice.name}?${choice.description ? `\n\n${choice.description}` : ''}`,
+      )) return false;
+      if (snapshot?.status === 'preview' && !window.confirm('Apply this setting and open the official AGY conversation?')) return false;
+      if (!isActive(sessionId) || isPending()) return false;
+    }
     const requestId = newRequestId();
     const path = settingsPath(sessionId);
     requests.current.set(sessionId, requestId);
-    setLocalId(requestId);
+    renderRequests();
     setNotice(undefined);
     try {
-      const body = selection ? {
-        action: 'set', requestId, ...selection,
-        workerId: snapshot?.workerId, generation: snapshot?.generation,
-        connectionId: snapshot?.connectionId, revision: snapshot?.revision,
-      } : { action: 'open', requestId };
-      const result = await actionRequest<Receipt>(path, 'POST', body);
+      const result = selection
+        ? await actionRequest<Receipt>(`sessions/${encodeURIComponent(sessionId)}`, 'PATCH', {
+          [selection.key]: selection.value,
+          runtimeSettings: {
+            requestId, workerId: snapshot?.workerId, generation: snapshot?.generation,
+            connectionId: snapshot?.connectionId, revision: snapshot?.revision,
+            confirmMode: selection.key === 'permissionMode',
+          },
+          })
+        : await actionRequest<Receipt>(path, 'POST', { action: 'open', requestId });
       if (isActive(sessionId) && result.error) {
         setNotice({ id: sessionId, text: result.error });
         reportError?.(result.error);
@@ -111,9 +128,9 @@ export function useAgySettings(sessionId?: string) {
       }
       return false;
     } finally {
+      await refresh();
       requests.current.delete(sessionId);
-      setLocalId((id) => id === requestId ? '' : id);
-      void refresh();
+      renderRequests();
     }
   };
 
@@ -132,8 +149,8 @@ export function useAgySettings(sessionId?: string) {
   };
 
   return {
-    snapshot, isPending, command, cancel, refresh,
-    canCancel: !!localId && !!sessionId && requests.current.get(sessionId) === localId && snapshot?.pending === true,
+    snapshot, config, isPending, command, cancel, refresh,
+    canCancel: !!sessionId && requests.current.has(sessionId) && snapshot?.pending === true,
     notice: notice?.id === sessionId ? notice?.text : undefined,
   };
 }

@@ -15,8 +15,8 @@ import {
   Circle,
   CheckCheck,
 } from 'lucide-react';
-import type { Session } from '@/types';
-import { ReimportError, sessionUnreadAction } from '@/services/api';
+import type { Session, SessionRuntimeSettings } from '@/types';
+import { fetchSession, ReimportError, sessionUnreadAction } from '@/services/api';
 import { useReimportConfirmationStore } from '@/stores/reimportConfirmationStore';
 
 interface SessionMenuProps {
@@ -41,6 +41,18 @@ export function SessionMenu({ session, position, onClose, onManage, onPostbox, o
   const { reimport, branch, toggleMultiSelect } =
     useSessionStore();
   const { showToast } = useUIStore();
+  const [runtime, setRuntime] = useState<{ id: string; settings?: SessionRuntimeSettings }>();
+  useEffect(() => {
+    if (session.adapter !== 'agy' || !session.cliSessionId) return;
+    let active = true;
+    void fetchSession(session.id).then(
+      (detail) => { if (active) setRuntime({ id: session.id, settings: detail.runtimeSettings }); },
+      () => { if (active) setRuntime({ id: session.id }); },
+    );
+    return () => { active = false; };
+  }, [session.adapter, session.id, session.cliSessionId]);
+  const settings = runtime?.id === session.id ? runtime.settings : undefined;
+  const canFork = !!settings?.canFork && !settings.pending && !settings.turnBusy;
 
   // 保证菜单始终落在视口内：下方放得下就向下展开（锚点即按钮顶边），放不下就
   // 向上翻转（bottom 对齐按钮顶边）；水平方向越界则右对齐/左对齐收敛，两侧都
@@ -114,11 +126,15 @@ export function SessionMenu({ session, position, onClose, onManage, onPostbox, o
   };
 
   const handleBranch = () => {
+    if (session.adapter === 'agy' && !canFork) return;
     onClose();
     const defaultName = session.name ? `${session.name}-branch` : '';
     const newName = (prompt('Branch session name:', defaultName) || '').trim();
     if (!newName) return;
-    branch(session.id, newName).catch((e) =>
+    const result = session.adapter === 'agy'
+      ? branch(session.id, newName, settings)
+      : branch(session.id, newName);
+    result.catch((e) =>
       showToast(e.message || 'Branch failed', 'error'),
     );
   };
@@ -221,8 +237,8 @@ export function SessionMenu({ session, position, onClose, onManage, onPostbox, o
         onClick={() => { onClose(); onHandoff(session.id); }}
         className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 flex items-center gap-2"
       ><GitBranch size={12} />Session Handoff</button>}
-      {session.cliSessionId && session.adapter !== 'agy' && (
-        <>
+      {session.cliSessionId && <>
+          {session.adapter !== 'agy' && (
           <button
             onClick={handleReimport}
             className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 transition-colors flex items-center gap-2"
@@ -230,15 +246,17 @@ export function SessionMenu({ session, position, onClose, onManage, onPostbox, o
             <RotateCcw size={12} className="text-text-tertiary shrink-0" />
             Reimport
           </button>
+          )}
           <button
             onClick={handleBranch}
-            className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 transition-colors flex items-center gap-2"
+            disabled={session.adapter === 'agy' && !canFork}
+            title={session.adapter === 'agy' && !canFork ? 'Branch requires an idle AGY connection that supports it.' : undefined}
+            className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 transition-colors flex items-center gap-2 disabled:opacity-50"
           >
             <GitBranch size={12} className="text-text-tertiary shrink-0" />
             Branch
           </button>
-        </>
-      )}
+      </>}
       <button
         onClick={handleManage}
         className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 transition-colors flex items-center gap-2"

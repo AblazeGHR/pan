@@ -20,7 +20,7 @@ import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useTakeoverReadiness } from '@/hooks/useTakeoverReadiness';
 import { useTerminalTuiEntry, terminalTuiTitle } from '@/hooks/useTerminalTuiEntry';
 import type { useAgySettings } from '@/hooks/useAgySettings';
-import { AgySessionSettings } from '@/components/chat/AgySessionSettings';
+import { AgyStandaloneTerminal, AgyConnectionStatus } from '@/components/chat/AgySessionActions';
 import { ArrowUp, Loader2, TerminalSquare } from 'lucide-react';
 
 interface SettingsPopoverProps {
@@ -87,7 +87,9 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
         .catch((e: Error) => showToast(e.message, 'error'));
     }
   }, [open, session?.id, showToast]);
-  const config = useAdapterStore((s) => session?.adapter === 'agy' ? null : s.getConfig());
+  const staticConfig = useAdapterStore((s) => session ? s.adapterConfigs[session.adapter || 'cbc'] ?? null : null);
+  const config = agySettings ? agySettings.config : staticConfig;
+  const runtimeBusy = agySettings?.isPending() || agySettings?.snapshot?.turnBusy || false;
   const applySettings = useAdapterStore((s) => s.applySettings);
   const loadSessions = useSessionStore((s) => s.loadSessions);
   const patchSessionSettings = useSessionStore((s) => s.patchSessionSettings);
@@ -118,7 +120,11 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
   const updatePopoverPosition = () => {
     const rect = anchorRef?.current?.getBoundingClientRect();
     if (!rect) return;
-    setPopoverPosition({ left: rect.left, bottom: window.innerHeight - rect.top + 4 });
+    const width = Math.min(288, window.innerWidth - 16);
+    setPopoverPosition({
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+      bottom: window.innerHeight - rect.top + 4,
+    });
   };
 
   useLayoutEffect(() => {
@@ -191,6 +197,9 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
   const applySetting = useCallback(
     async (key: string, value: unknown): Promise<boolean> => {
       if (!session) return false;
+      if (agySettings && (key === 'model' || key === 'effort' || key === 'permissionMode')) {
+        return agySettings.command({ key, value: String(value) });
+      }
       const patch: SessionSettingPatch = { [key]: value } as SessionSettingPatch;
       // Codex exposes model-specific reasoning levels. Clear an effort that
       // the newly selected model cannot accept; empty means native default.
@@ -226,7 +235,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
         return false;
       }
     },
-    [session, detailSession, config, effectiveWorkerId, applySettings, patchSessionSettings, loadSessions, showToast],
+    [session, detailSession, config, agySettings, effectiveWorkerId, applySettings, patchSessionSettings, loadSessions, showToast],
   );
 
   const updateCodexNumber = async (
@@ -323,7 +332,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
     : session;
 
   const models = config?.models || [];
-  const currentModel = s.model || config?.defaultModel || '';
+  const currentModel = (agySettings ? config?.defaultModel : s.model || config?.defaultModel) ?? '';
   const modelOptions = models.includes(currentModel) ? models : [currentModel, ...models];
   const modes = config?.permissionModes || [];
   const showMode = supportsSetting(config, 'permissionMode');
@@ -337,12 +346,12 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
   // "默认" placeholder instead.
   const validEffortValues = effortValues.filter((v) => v && String(v).trim() !== '');
   const hadEmpty = effortValues.length !== validEffortValues.length;
-  const currentEffort =
+  const currentEffort = config?.currentEffort ?? (
     s.effort && validEffortValues.includes(s.effort.trim())
       ? s.effort
       : hadEmpty
         ? ''
-        : (validEffortValues[0] ?? '');
+        : (validEffortValues[0] ?? ''));
   // Output Mode selector is shown only when the adapter exposes more than one
   // execution mode (e.g. cbc: ["stream","oneshot"]). Single-mode adapters
   // (kimi/opencode: ["stream"]) never render it — they cannot switch.
@@ -389,15 +398,16 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
         </div>
       )}
       {/* Model — ModelSelect 支持关键字过滤（opencode 几十上百个模型时可快速检索） */}
-      {s.adapter === 'agy' && agySettings && (
-        <AgySessionSettings key={s.id} sessionId={s.id} state={agySettings} onClose={onClose} />
-      )}
-      {s.adapter !== 'agy' && <div>
+      {agySettings && <AgyConnectionStatus state={agySettings} />}
+      {(!agySettings || supportsSetting(config, 'model')) && <div>
         <label className="block text-xs text-text-secondary mb-1">Model</label>
         <ModelSelect
           value={currentModel}
           options={modelOptions}
           multipliers={config?.modelCreditMultipliers}
+          labels={config?.modelLabels}
+          disabled={runtimeBusy}
+          menuClassName="absolute left-0 top-full z-[70] mt-1 w-full"
           onChange={(v) => applySetting('model', v)}
         />
       </div>}
@@ -405,9 +415,11 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
       {/* Permission Mode */}
       {showMode && (
         <div>
-          <label className="block text-xs text-text-secondary mb-1">Permission Mode</label>
+          <label className="block text-xs text-text-secondary mb-1" htmlFor="session-permission-mode">{agySettings ? 'Mode' : 'Permission Mode'}</label>
           <select
-            value={s.permissionMode || config?.defaultPermissionMode}
+            id="session-permission-mode"
+            disabled={runtimeBusy}
+            value={agySettings ? config?.defaultPermissionMode : s.permissionMode || config?.defaultPermissionMode}
             onChange={(e) => applySetting('permissionMode', e.target.value)}
             className="w-full rounded border border-border-default bg-bg-tertiary px-2 py-1 text-xs text-text-primary"
           >
@@ -427,7 +439,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
           Pan Session 设置可能与事实不符；成功重启 Worker 后重新确认。
         </p>
       )}
-      {(showCodexContext || mobileTerminalEntry) && (
+      {(showCodexContext || mobileTerminalEntry || (isMobile && agySettings)) && (
         <div className="border-t border-border-muted pt-2">
           <button
             type="button"
@@ -442,6 +454,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
           </button>
           {moreOpen && (
             <div className="mt-2 space-y-2">
+              {isMobile && agySettings && <AgyStandaloneTerminal key={s.id} sessionId={s.id} />}
               {mobileTerminalEntry && (
                 <div data-testid="settings-terminal-tui-entry">
                   <Button
@@ -559,9 +572,9 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
       )}
 
       {/* Thinking + Effort */}
-      {showThinking && (
+      {(showThinking || showEffort) && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          <label className="flex items-center gap-2 text-xs text-text-secondary cursor-pointer">
+          {showThinking && <label className="flex items-center gap-2 text-xs text-text-secondary cursor-pointer">
             <input
               type="checkbox"
               checked={!!s.alwaysThinkingEnabled}
@@ -569,19 +582,20 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
               className="rounded border-border-default bg-bg-tertiary"
             />
             Always Thinking
-          </label>
+          </label>}
           {showEffort && validEffortValues.length > 0 && (
             <label className="flex items-center gap-1.5 text-xs text-text-secondary">
               <span className="whitespace-nowrap">Effort</span>
               <select
                 value={currentEffort}
+                disabled={runtimeBusy}
                 onChange={(e) => applySetting('effort', e.target.value)}
                 className="rounded border border-border-default bg-bg-tertiary px-2 py-1 text-xs text-text-primary"
               >
                 {hadEmpty && <option value="">默认</option>}
                 {validEffortValues.map((v) => (
                   <option key={v} value={v}>
-                    {v}
+                    {config?.effortLabels?.[v] ?? v}
                   </option>
                 ))}
               </select>

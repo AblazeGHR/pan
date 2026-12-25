@@ -130,7 +130,33 @@ export interface TerminalIdentity {
   historyRevision?: number;
 }
 
+export interface AgyConfigOption {
+  id: 'model' | 'thought_level' | 'mode';
+  name: string;
+  description?: string;
+  currentValue: string;
+  options: { value: string; name: string; description?: string }[];
+}
+
+export interface SessionRuntimeRevision {
+  workerId?: string;
+  generation?: number;
+  connectionId?: string;
+  revision?: number;
+}
+
+export interface SessionRuntimeSettings extends SessionRuntimeRevision {
+  status: 'unopened' | 'preview' | 'ready' | 'error';
+  options: AgyConfigOption[];
+  pending: boolean;
+  turnBusy: boolean;
+  error?: string;
+  usage?: { used: number; size: number } | null;
+  canFork?: boolean;
+}
+
 export interface Session {
+  runtimeSettings?: SessionRuntimeSettings;
   behavior?: { syncWithGlobal: boolean; autoLockIllegalQueue: boolean; globalAutoLockIllegalQueue?: boolean; revision: number };
   nativeControl?: boolean;
   /** Adapter declares a Terminal TUI transport (capability bit from the API). */
@@ -314,6 +340,7 @@ export interface ApiWorkspaceOrderResponse {
 }
 
 export interface SessionUsageView {
+  contextWindow?: { used: number; size: number } | null;
   ok?: boolean;
   sessionId: string;
   adapter: string;
@@ -930,6 +957,9 @@ export interface AdapterConfig {
   /** Per-model credit consumption multipliers (e.g. 0.08) when the adapter
    *  exposes them (cbc). Display-only: the submitted model stays the raw ID. */
   modelCreditMultipliers?: Record<string, number>;
+  modelLabels?: Record<string, string>;
+  effortLabels?: Record<string, string>;
+  currentEffort?: string;
   permissionModes: PermissionMode[];
   defaultPermissionMode: string;
   supportedSettings: string[];
@@ -1490,6 +1520,10 @@ export interface SyncedSettings {
 }
 
 export interface SettingsBody {
+  runtimeSettings?: SessionRuntimeRevision & {
+    requestId: string;
+    confirmMode?: boolean;
+  };
   behavior?: { syncWithGlobal: boolean; autoLockIllegalQueue: boolean; expectedRevision: number };
   nativeControl?: boolean;
   model?: string;

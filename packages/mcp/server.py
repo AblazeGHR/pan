@@ -66,6 +66,7 @@ Environment variables:
 from __future__ import annotations
 from pydantic import StrictBool, StrictStr
 
+from typing import Literal
 import argparse
 import json
 import os
@@ -808,7 +809,8 @@ def manager_chain() -> dict:
 
 @mcp.tool()
 def session_get(session_id: str, limit: int = 0, roles: list[str] | None = None,
-                tool_output: str = "command_only", before: int | None = None) -> dict:
+                tool_output: str = "command_only", before: int | None = None,
+                view: Literal["history", "metadata"] = "history") -> dict:
     """Get session details with a safe filtered history body projection.
 
     Args:
@@ -824,6 +826,7 @@ def session_get(session_id: str, limit: int = 0, roles: list[str] | None = None,
         before: Exclusive canonical index from nextBefore, for older pages.
             Keep the same filters. Null nextBefore means complete. History
             replacement invalidates positions; restart on epoch/revision change.
+        view: metadata returns settings without history or starting an adapter.
 
     Rows keep only existing durable Pan messageId values; legacy rows carry
     identityKind=legacy_unaddressable. historyTotal is canonical row count;
@@ -838,6 +841,8 @@ def session_get(session_id: str, limit: int = 0, roles: list[str] | None = None,
     denied = _check_access(session_id)
     if denied:
         return denied
+    if view == "metadata":
+        return _strip_usage(_api("GET", f"/api/sessions/{quote(session_id, safe='')}?view=metadata"))
     from packages.core.history_read import options
     try:
         selected, _ = options(roles, tool_output)
@@ -1276,6 +1281,7 @@ def session_update(
     workspace_ids: list[str] | None = None,
     plugin_bindings: list[dict] | None = None,
     expected_plugin_revision: int | None = None,
+    runtime_settings: dict | None = None,
 ) -> dict:
     """Update session-level settings without spawning a worker.
 
@@ -1324,6 +1330,11 @@ def session_update(
             changes within an existing gateway connection apply immediately.
         expected_plugin_revision: Optional revision from session_get, rejects a
             stale plugin selection rather than overwriting another editor.
+        runtime_settings: For a connected AGY Session, pass requestId (a fresh
+            32-character lowercase hex ID) and workerId, generation,
+            connectionId and revision from session_get(view="metadata").
+            Change only one of model or effort per call, then read the returned
+            runtimeSettings. This never starts AGY. The Pan user changes mode.
 
     权限边界：_check_access 管理隔离——受限 caller（restrictToManaged）只能
     更新自己管理的 session；workspace 变更复用 Dashboard 使用的同一后端端点
@@ -1351,6 +1362,10 @@ def session_update(
         body["pluginBindings"] = plugin_bindings
     if expected_plugin_revision is not None:
         body["expectedPluginRevision"] = expected_plugin_revision
+    if runtime_settings is not None:
+        if workspace_ids is not None:
+            return {"error": "Update live runtime settings separately from Workspace membership."}
+        body["runtimeSettings"] = runtime_settings
     if game_id is not None:
         body["gameId"] = game_id or None
     if model_context_window is not None:
@@ -3159,7 +3174,12 @@ def model_catalog(adapter: str | None = None, session_id: str | None = None) -> 
     if adapter is not None and not adapter.strip():
         return {"ok": False, "error": {"code": "invalid_params", "message": "adapter must be nonempty when provided"}}
     query = "?" + urlencode({"adapter": adapter.strip()}) if adapter is not None else ""
-    return _api("GET", "/api/model-catalog" + query)
+    result = _api("GET", "/api/model-catalog" + query)
+    if target and adapter and adapter.strip() == "agy" and not result.get("error"):
+        detail = _api("GET", f"/api/sessions/{quote(target, safe='')}?view=metadata")
+        if detail.get("adapter") == "agy" and detail.get("runtimeSettings") is not None:
+            result["runtimeSettings"] = detail["runtimeSettings"]
+    return result
 
 
 @mcp.tool()

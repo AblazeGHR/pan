@@ -20,6 +20,8 @@ interface ModelSelectProps {
    *  追加居右的 `(x0.08)` 后缀；value/onChange 仍是原始模型 ID，提交与
    *  持久化不受影响。缺省或无有效倍率时只显示模型名。 */
   multipliers?: Record<string, number>;
+  labels?: Record<string, string>;
+  disabled?: boolean;
 }
 
 /**
@@ -42,6 +44,8 @@ export function ModelSelect({
   buttonClassName,
   menuClassName,
   multipliers,
+  labels,
+  disabled,
 }: ModelSelectProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -89,7 +93,7 @@ export function ModelSelect({
   // 额外支持按倍率文本（如 "x0.08"）搜索。
   const q = query.trim().toLowerCase();
   const filtered = q
-    ? allOptions.filter((m) => formatModelLabel(m, multipliers).toLowerCase().includes(q))
+    ? allOptions.filter((m) => `${m} ${labels?.[m] ?? formatModelLabel(m, multipliers)}`.toLowerCase().includes(q))
     : allOptions;
   const currentSuffix = modelMultiplierSuffix(value, multipliers);
 
@@ -117,6 +121,7 @@ export function ModelSelect({
   }, [open]);
 
   const select = (m: string) => {
+    if (disabled) return;
     onChange(m);
     setOpen(false);
     setQuery('');
@@ -126,13 +131,14 @@ export function ModelSelect({
     <div ref={rootRef} className={`relative ${className}`}>
       <button
         type="button"
+        disabled={disabled}
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="listbox"
         aria-expanded={open}
         title={value}
         className={buttonClass}
       >
-        <span className="truncate">{value || '…'}</span>
+        <span className="truncate">{(labels?.[value] ?? value) || '…'}</span>
         {currentSuffix && (
           <span className="ml-auto shrink-0 text-text-tertiary">
             {currentSuffix}
@@ -143,7 +149,7 @@ export function ModelSelect({
         </span>
       </button>
 
-      {open && menuPosition && createPortal(
+      {open && !disabled && menuPosition && createPortal(
         <div
           data-model-select-menu
           style={{ position: 'fixed', left: menuPosition.left, top: menuPosition.top, bottom: menuPosition.bottom, width: menuPosition.width }}
@@ -183,7 +189,7 @@ export function ModelSelect({
                       m === value ? 'bg-accent/10 text-accent' : 'text-text-primary'
                     }`}
                   >
-                    <span className="truncate">{m}</span>
+                    <span className="truncate">{labels?.[m] ?? m}</span>
                     {suffix && (
                       <span className="ml-auto shrink-0 text-text-tertiary">
                         {suffix}

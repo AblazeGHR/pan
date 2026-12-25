@@ -8,6 +8,7 @@ import { WorkerDot } from '@/components/worker/WorkerDot';
 import { Button } from '@/components/ui/Button';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useTerminalTuiEntry, terminalTuiTitle } from '@/hooks/useTerminalTuiEntry';
+import { AgyStandaloneTerminal } from '@/components/chat/AgySessionActions';
 import { useTopBarUsageFit } from '@/hooks/useTopBarUsageFit';
 import { useTakeoverReadiness } from '@/hooks/useTakeoverReadiness';
 import { fetchSessionUsage } from '@/services/api';
@@ -392,6 +393,9 @@ export function TopBar({ rightAction }: { rightAction?: ReactNode }) {
           {/* Desktop-only entry: on mobile the same contract (upgrade,
               pending idle, enter TUI, error retry) lives in Session Settings
               → More (SettingsPopover). */}
+          {!isMobile && currentSession.adapter === 'agy' && (
+            <AgyStandaloneTerminal key={currentSession.id} sessionId={currentSession.id} compact />
+          )}
           {!isMobile && (currentSession.nativeControlCapable
             ?? (currentSession.adapter === 'codex' || currentSession.adapter === 'cbc')) && <button type="button"
             className="terminal-tui-entry ml-1 flex shrink-0 items-center justify-center gap-1 rounded border px-2 py-1 text-xs transition-colors md:min-h-0"

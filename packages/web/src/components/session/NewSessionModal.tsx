@@ -4,6 +4,8 @@ import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { DirectoryInput } from '@/components/session/DirectoryInput';
 import { SessionTemplateSelect } from '@/components/session/SessionTemplateSelect';
+import { AgyConnectionStatus } from '@/components/chat/AgySessionActions';
+import { useAgySettings } from '@/hooks/useAgySettings';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useSessionStore } from '@/stores/sessionStore';
 import { getAvailableCliAdapters, useAdapterStore } from '@/stores/adapterStore';
@@ -29,6 +31,26 @@ import { ArrowLeft } from 'lucide-react';
 interface NewSessionModalProps {
   open: boolean;
   onClose: () => void;
+}
+
+function NewSessionSetting({ label, value, choices, placeholder, onChange, disabled }: {
+  label: string;
+  value: string;
+  choices: { value: string; label: string }[];
+  placeholder?: string;
+  onChange?: (value: string) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <label className="flex flex-col gap-1">
+      <span className="text-xs font-medium text-text-secondary">{label}</span>
+      <select value={value} disabled={disabled} onChange={(event) => onChange?.(event.target.value)}
+        className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent disabled:opacity-60">
+        {placeholder && <option value="">{placeholder}</option>}
+        {choices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+      </select>
+    </label>
+  );
 }
 
 export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
@@ -74,9 +96,15 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [targetsLoadError, setTargetsLoadError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submitInProgress = useRef(false);
+  const [createdForSettings, setCreatedForSettings] = useState<string>();
+  const currentSessionId = useSessionStore((state) => state.currentSessionId);
+  const configuringSession = open && createdForSettings === currentSessionId ? createdForSettings : undefined;
+  const liveSettings = useAgySettings(configuringSession);
   const [directoryCreationPath, setDirectoryCreationPath] = useState<string | null>(null);
   const directoryCreationWorkspaceIds = useRef<string[] | null>(null);
   const directoryCreationIncludesAdvanced = useRef(false);
+  const directoryCreationConfigure = useRef(false);
   const nameRef = useRef<HTMLInputElement>(null);
 
   const cliStatus = useAdapterStore((s) => s.cliStatus);
@@ -86,11 +114,21 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const loadConfig = useAdapterStore((s) => s.loadConfig);
   // Config for the *currently selected* adapter (keyed by local state), so the
   // model/permission/effort selects render based on the chosen adapter.
-  const config = useAdapterStore((s) => s.adapterConfigs[adapter] ?? null);
+  const staticConfig = useAdapterStore((s) => s.adapterConfigs[adapter] ?? null);
+  const config = adapter === 'agy' ? liveSettings.config : staticConfig;
   const createNewSession = useSessionStore((s) => s.createNewSession);
   const sessions = useSessionStore((s) => s.sessions);
   const showToast = useUIStore((s) => s.showToast);
   const { isMobile } = useMediaQuery();
+  const finishCreation = () => {
+    if (isMobile) useUIStore.getState().setMobileSidebarOpen(false);
+    onClose();
+  };
+  const closeModal = () => {
+    if (submitInProgress.current) return;
+    if (createdForSettings) finishCreation();
+    else onClose();
+  };
 
   // A template may pin its own adapter (manifest `adapter` field). When the
   // selected template carries an adapter, the adapter selector is locked to it.
@@ -142,6 +180,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       setSaveAsDefault(false);
       setDefaultsReady(false);
       setSubmitting(false);
+      setCreatedForSettings(undefined);
       setDirectoryCreationPath(null);
       directoryCreationWorkspaceIds.current = null;
       directoryCreationIncludesAdvanced.current = false;
@@ -192,7 +231,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   useEffect(() => {
     if (!open || !isMobile) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !submitInProgress.current) onClose();
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
@@ -291,6 +330,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     requestedWorkdir: string | null,
     workspaceIds: string[],
     includeAdvancedSettings: boolean,
+    configure = false,
   ) => {
     const finalName = name.trim() || nextSessionDefaultName(sessions);
     const createSettings = {
@@ -310,7 +350,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         panAccess: Object.keys(panAccess).length ? panAccess : undefined,
       } : {}),
     };
-    await createNewSession(
+    const id = await createNewSession(
       finalName,
       requestedWorkdir,
       adapter,
@@ -334,12 +374,19 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         );
       }
     }
-    onClose();
+    if (configure && id) {
+      setCreatedForSettings(id);
+      setActiveTab('advanced');
+    } else finishCreation();
   };
 
-  const handleSubmit = async (e?: FormEvent) => {
+  const handleSubmit = async (e?: FormEvent, configure = false) => {
     e?.preventDefault();
-    if (submitting) return;
+    if (submitInProgress.current) return;
+    if (createdForSettings) {
+      finishCreation();
+      return;
+    }
     if (cliStatusLoading) {
       showToast('Checking Agent CLI availability. Please wait.', 'error');
       return;
@@ -364,6 +411,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     // check or the missing-directory confirmation takes time.
     const activeWorkspaceId = useUIStore.getState().activeWorkspaceId;
     const includeAdvancedSettings = activeTab === 'advanced';
+    submitInProgress.current = true;
     setSubmitting(true);
 
     const requestedWorkdir = workdir.trim() ? parseDirectoryInput(workdir).candidate : null;
@@ -377,41 +425,47 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
           if (!isMissingDirectoryError(error)) throw error;
           directoryCreationWorkspaceIds.current = workspaceIds;
           directoryCreationIncludesAdvanced.current = includeAdvancedSettings;
+          directoryCreationConfigure.current = configure;
           setDirectoryCreationPath(requestedWorkdir);
           return;
         }
       }
-      await createSession(requestedWorkdir, workspaceIds, includeAdvancedSettings);
+      await createSession(requestedWorkdir, workspaceIds, includeAdvancedSettings, configure);
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : 'Failed to create session';
       showToast(message, 'error');
     } finally {
+      submitInProgress.current = false;
       setSubmitting(false);
     }
   };
 
   const confirmDirectoryCreation = async () => {
+    if (submitInProgress.current) return;
     const path = directoryCreationPath;
     if (!path || path !== (workdir.trim() ? parseDirectoryInput(workdir).candidate : '')) {
       directoryCreationWorkspaceIds.current = null;
       setDirectoryCreationPath(null);
       return;
     }
+    submitInProgress.current = true;
+    setSubmitting(true);
     const activeWorkspaceId = useUIStore.getState().activeWorkspaceId;
-    const workspaceIds = directoryCreationWorkspaceIds.current
-      ?? await getCreationWorkspaceIds(activeWorkspaceId);
+    const pendingWorkspaceIds = directoryCreationWorkspaceIds.current;
     const includeAdvancedSettings = directoryCreationIncludesAdvanced.current;
+    const configure = directoryCreationConfigure.current;
     directoryCreationWorkspaceIds.current = null;
     directoryCreationIncludesAdvanced.current = false;
     setDirectoryCreationPath(null);
-    setSubmitting(true);
     try {
+      const workspaceIds = pendingWorkspaceIds ?? await getCreationWorkspaceIds(activeWorkspaceId);
       await createDirectory(path);
-      await createSession(path, workspaceIds, includeAdvancedSettings);
+      await createSession(path, workspaceIds, includeAdvancedSettings, configure);
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Failed to create directory.', 'error');
     } finally {
+      submitInProgress.current = false;
       setSubmitting(false);
     }
   };
@@ -556,7 +610,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
 
   const formBody = (
       <form id="new-session-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
-        <fieldset disabled={!defaultsReady} className="contents">
+        <fieldset disabled={!defaultsReady || submitting || !!directoryCreationPath} className="contents">
         <div role="tablist" aria-label="New Session settings" className="flex border-b border-border-muted">
           <button type="button" role="tab" aria-selected={activeTab === 'basic'} onClick={() => setActiveTab('basic')} className={`border-b-2 px-3 py-2 text-sm ${activeTab === 'basic' ? 'border-accent text-accent' : 'border-transparent text-text-secondary'}`}>Basic</button>
           <button type="button" role="tab" aria-selected={activeTab === 'advanced'} onClick={() => setActiveTab('advanced')} className={`border-b-2 px-3 py-2 text-sm ${activeTab === 'advanced' ? 'border-accent text-accent' : 'border-transparent text-text-secondary'}`}>Advanced</button>
@@ -593,11 +647,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             <input type="checkbox" checked={nativeControl} onChange={(event) => setNativeControl(event.target.checked)} />
             Enable native Terminal TUI control (same persistent agent)
           </label>
-        )}
-        {adapter === 'agy' && selectedAdapterAvailable && (
-          <p className="-mt-2 text-[11px] leading-snug text-text-secondary">
-            Open Session settings after creating this Session to connect AGY and choose account-available settings.
-          </p>
         )}
         {cliStatusError && (
           <p className="-mt-2 text-[11px] leading-snug text-danger">
@@ -707,24 +756,25 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         </label>
         {activeTab === 'advanced' && <div className="flex flex-col gap-4">
           <p className="text-xs text-text-tertiary">Leave a field blank or choose “Inherit” to use the selected template or backend default. Explicit values apply only to this Session.</p>
-          {showModel && <label className="flex flex-col gap-1">
-            <span className="text-xs font-medium text-text-secondary">Model</span>
-            <select value={model} onChange={(event) => { setModel(event.target.value); setEffort(''); }} className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent">
-              <option value="">Inherit template / default</option>{config!.models.map((item) => <option key={item} value={item}>{formatModelLabel(item, config!.modelCreditMultipliers)}</option>)}
-            </select>
-          </label>}
-          {showPermission && <label className="flex flex-col gap-1">
-            <span className="text-xs font-medium text-text-secondary">Permission Mode</span>
-            <select value={permissionMode} onChange={(event) => setPermissionMode(event.target.value)} className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent">
-              <option value="">Inherit template / default</option>{config!.permissionModes.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-            </select>
-          </label>}
-          {showEffort && <label className="flex flex-col gap-1">
-            <span className="text-xs font-medium text-text-secondary">Effort / Thinking Level</span>
-            <select value={effort} onChange={(event) => setEffort(event.target.value)} className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent">
-              <option value="">Inherit template / default</option>{(config!.modelEfforts?.[model] ?? config!.effortValues).map((item) => <option key={item} value={item}>{item}</option>)}
-            </select>
-          </label>}
+          {adapter === 'agy' && <>
+            {['Model', 'Mode', 'Effort / Thinking Level'].map((label) => (
+              <NewSessionSetting key={label} label={label} value="" choices={[]} placeholder="Connect to see options" disabled />
+            ))}
+            <p className="text-xs text-text-secondary">
+              AGY publishes Model, Effort and Mode after connecting. You can create with CLI defaults, or create the Session here and connect before sending anything.
+            </p>
+            <Button type="button" disabled={createDisabled} onClick={() => void handleSubmit(undefined, true)}>
+              Create to configure
+            </Button>
+          </>}
+          {showModel && <NewSessionSetting label="Model" value={model} placeholder="Inherit template / default"
+            choices={config!.models.map((value) => ({ value, label: formatModelLabel(value, config!.modelCreditMultipliers) }))}
+            onChange={(value) => { setModel(value); setEffort(''); }} />}
+          {showPermission && <NewSessionSetting label="Permission Mode" value={permissionMode}
+            choices={config!.permissionModes} placeholder="Inherit template / default" onChange={setPermissionMode} />}
+          {showEffort && <NewSessionSetting label="Effort / Thinking Level" value={effort} placeholder="Inherit template / default"
+            choices={(config!.modelEfforts?.[model] ?? config!.effortValues).filter(Boolean).map((value) => ({ value, label: value }))}
+            onChange={setEffort} />}
           {showThinking && <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-text-secondary">Always Thinking</span>
             <select value={thinking === undefined ? '' : String(thinking)} onChange={(event) => setThinking(event.target.value === '' ? undefined : event.target.value === 'true')} className="rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary outline-none focus:border-accent">
@@ -822,6 +872,26 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       </form>
   );
 
+  const connectedForm = (
+    <div className="flex flex-col gap-4" aria-label="New Session runtime settings">
+      <p className="text-sm text-text-secondary">{name.trim() || 'Your Session'} has been created. Finish to continue to chat.</p>
+      {configuringSession ? <>
+        <AgyConnectionStatus state={liveSettings} />
+        {([
+          ['model', 'Model', config?.defaultModel, config?.models.map((value) => ({ value, label: config.modelLabels?.[value] ?? value }))],
+          ['permissionMode', 'Mode', config?.defaultPermissionMode, config?.permissionModes],
+          ['effort', 'Effort / Thinking Level', config?.currentEffort, config?.effortValues.map((value) => ({ value, label: config.effortLabels?.[value] ?? value }))],
+        ] as const).map(([key, label, value, choices]) => choices?.length ? (
+          <NewSessionSetting key={key} label={label} value={value ?? ''} choices={choices}
+            disabled={liveSettings.isPending() || liveSettings.snapshot?.turnBusy}
+            onChange={(next) => void liveSettings.command({ key, value: next })} />
+        ) : null)}
+      </> : <p role="status">The selected Session changed. This setup will stay with the Session you created.</p>}
+      {!isMobile && <div className="flex justify-end"><Button onClick={closeModal}>Finish</Button></div>}
+    </div>
+  );
+  const content = createdForSettings ? connectedForm : formBody;
+
   // Mobile: the create-session settings page renders as a full-screen page
   // (not a desktop-style centered dialog). Portal to <body> for the same
   // reason as <Modal>: the mobile sidebar container is transformed, which
@@ -841,7 +911,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         <header className="flex shrink-0 items-center gap-2 border-b border-border-muted px-3 pb-2 pt-[calc(env(safe-area-inset-top)+0.5rem)]">
           <button
             type="button"
-            onClick={onClose}
+            onClick={closeModal}
             aria-label="Back"
             className="rounded p-1.5 text-text-tertiary transition-colors hover:bg-bg-tertiary hover:text-text-primary"
           >
@@ -849,15 +919,17 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
           </button>
           <h2 className="text-base font-semibold text-text-primary">New Session</h2>
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{formBody}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{content}</div>
         <footer className="flex shrink-0 justify-end gap-2 border-t border-border-muted bg-bg-primary px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-2">
+          {createdForSettings ? <Button onClick={closeModal}>Finish</Button> : <>
           {activeTab === 'advanced' && <Button type="button" variant="ghost" onClick={openSaveTemplate} disabled={!defaultsReady || submitting}>Save as Template</Button>}
-          <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
+          <Button type="button" variant="ghost" onClick={closeModal} disabled={submitting}>
             Cancel
           </Button>
           <Button type="submit" form="new-session-form" variant="primary" disabled={createDisabled}>
             {submitting ? 'Creating...' : 'Create'}
           </Button>
+          </>}
         </footer>
         </div>
         {directoryConfirmation}
@@ -869,8 +941,8 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
 
   return (
     <>
-      <Modal open={open} onClose={onClose} title="New Session" size="lg">
-        {formBody}
+      <Modal open={open} onClose={closeModal} title="New Session" size="lg">
+        {content}
       </Modal>
       {directoryConfirmation}
       {saveTemplateDialog}

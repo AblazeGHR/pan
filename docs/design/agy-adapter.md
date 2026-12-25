@@ -61,28 +61,35 @@ Pan 端到端验证使用合成 ACP 子进程和临时数据目录。
 
 ## 会话设置
 
-在聊天输入区打开 **Session settings → Open AGY settings**。连接前的界面只读 Pan 快照。
+在 **New with settings → Advanced** 可以看到 Model、Effort 和 Mode。选 **Create** 使用
+官方默认值，或者选 **Create to configure**，以当前名称、工作目录、模板及 MCP 设置创建
+Pan 会话并留在新建页。点击 **Connect to AGY** 后才启动官方连接。这一步不发送推理消息。
+普通会话的输入工具栏及 **Session settings** 使用相同的选项和保存路径。
+
 选项来自当前官方会话发布的 `model`、`thought_level`（Effort，推理档位）和 `mode`。
-AGY 1.6.4 的无凭据握手未公告 `sessionCapabilities.options`，因此显式连接后创建或恢复
-官方会话并读取选项。公告该能力的版本可先预览选项，用户选择后才用选中的初始值建立会话。
+AGY 1.6.4 的隔离无凭据握手未公告 `sessionCapabilities.options`，因此显式连接后创建或恢复
+官方会话并读取选项。公告该能力的版本可先预览，确认应用首个选项时打开官方会话。
+已连接时，模型与档位的更改在官方回执后显示。切换模式还需确认。后续工具审批仍由 ACP 权限卡处理。
 
-设置面板和 Effort 快捷键使用同一条官方回执路径。设置回执或 `config_option_update`
-以完整快照替换选项。切换模型可以修改或移除 Effort 选项。模式只显示官方实际发布的值，
-切换需用户确认，后续工具审批仍由既有 ACP 权限卡处理。
+普通设置 PATCH 每次提交一个值及 Worker、代际、ACP 连接和选项版本。模型切换后，回执或
+`config_option_update` 整体替换选项，可能修改或移除 Effort。打开旧会话会读取当前运行时状态，
+无法确认的更改可重连查询，旧值和未知请求均不会自动重投。Pending 设置与聊天队列保留原顺序，
+显式取消使用 ACP 取消通知。对绑定启动词或积压任务的全新离线会话，应从普通启动入口先处理
+这些任务，设置入口自身不会投递它们。登录由用户在 Pan 主机通过官方 `agy login` 完成。
 
-待处理请求绑定 Worker、代际、ACP 连接和选项版本。期间聊天继续入队，设置请求收尾后
-按正常顺序投递。取消使用 ACP 请求取消通知，结果由官方回执确认。如果无法确认，用户可重新
-连接并读取实际状态。设置连接过程不发送 prompt。对已有启动词或积压任务的全新离线会话，
-先走普通启动入口，以免打开设置触发原有任务。登录仍通过官方 CLI 的 `agy login` 处理。
-适配器级目录标明选项由 Session 运行时提供，不扫描账号级模型列表。
+Pan 自动化走 `session_get(view="metadata")` 和 `session_update`。已连接会话的元数据包含
+`runtimeSettings`，`model_catalog(adapter="agy", session_id=…)` 也返回该运行时快照。目录自身
+不会启动 CLI。受现有管理授权约束的调用方可在已连接会话中带版本更新一个 Model 或 Effort。
+模式仍由 Pan 用户确认。没有连接、版本已过时或该模型未提供某个 Effort 时会明确拒绝。
+
 [Google Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/) ·
 [ACP v1 会话设置](https://agentclientprotocol.com/protocol/v1/session-config-options) ·
 [ACP v1 请求取消](https://agentclientprotocol.com/protocol/v1/cancellation)
 
 ## 独立的官方终端
 
-在支持 Pan 原生终端的主机，从 **Session settings → Open separate AGY Terminal**
-启动官方终端界面。它以当前工作目录新开独立对话。该入口要求官方 AGY 1.6 或更新版本，
+在支持 Pan 原生终端的主机，从桌面聊天顶部的 **Separate AGY Terminal** 或窄屏
+**Session settings → More** 启动官方终端界面。它以当前工作目录新开独立对话。该入口要求官方 AGY 1.6 或更新版本，
 用 `--no-server` 保留终端进程所有权，避免用户的共享服务设置使工作留在托管进程之外。
 本次启动使用临时 `agentViewOnStart=false`，直接进入单对话界面。
 可以用 Pan 终端的输入控制和关闭操作管理该进程，随后点击 **Back to Chat** 回到原会话。
@@ -111,7 +118,7 @@ AGY 能用 `elicitation/create` 请求回合内的结构化选择。Pan 在聊�
 
 ## 分叉、历史与转向
 
-当当前连接公告 `fork` 和 `close` 且源会话空闲时，**Session settings → Fork AGY Session**
+当当前连接公告 `fork` 和 `close` 且源会话空闲时，**Session actions → Branch**
 会通过官方 `session/fork` 创建独立会话。Pan 等待官方返回不同的 Session ID，再通过
 `session/close` 通知旧 ACP 进程释放新分支，确认后才把新会话交给普通 Pan Worker。
 聊天显示分叉时 Pan 已保存的历史，新分支续聊重新绑定官方 ID 和自身的 MCP 身份。

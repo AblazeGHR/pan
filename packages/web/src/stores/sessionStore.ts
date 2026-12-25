@@ -227,12 +227,12 @@ interface SessionStore {
       panAccess?: import('@/types').PanAccess;
       workspaceIds?: string[];
     },
-  ) => Promise<void>;
+  ) => Promise<string | void>;
   removeSession: (id: string) => Promise<void>;
   removeSessions: (ids: string[], cascadeIds?: string[]) => Promise<void>;
   batchRemoveSessions: () => Promise<void>;
   rename: (id: string, name: string) => Promise<void>;
-  branch: (id: string, name: string) => Promise<void>;
+  branch: (id: string, name: string, runtime?: import('@/types').SessionRuntimeRevision) => Promise<void>;
   reimport: (id: string, activeWorkspaceId?: string, confirmationToken?: string) => Promise<void>;
   setInputDraft: (id: string, draft: string) => void;
   acceptServerEpoch: (epoch: string | null | undefined) => void;
@@ -2961,6 +2961,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           ...(wasCurrent ? { initialLoading: false } : {}),
         };
       });
+      return session.id;
     } catch (e) {
       set((s) => ({
         sessions: s.sessions.filter((se) => se.id !== placeholder.id),
@@ -3091,8 +3092,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }));
   },
 
-  branch: async (id: string, name: string) => {
-    await branchSession(id, name);
+  branch: async (id: string, name: string, runtime) => {
+    if (runtime) await branchSession(id, name, runtime);
+    else await branchSession(id, name);
     await get().loadSessions();
   },
 
