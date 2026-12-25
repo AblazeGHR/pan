@@ -36,6 +36,16 @@ def test_proxy_requires_durable_ack_and_preserves_unknown(monkeypatch, case, ope
                 raise OSError("injected replace failure")
             monkeypatch.setattr(session.os, "replace", fail)
         loop = asyncio.get_running_loop()
+        allow_admission = asyncio.Event()
+        if case in {"ack-lost", "late-ack"}:
+            load_report_context = worker._auto_report.context
+
+            async def load_context_after_timeout():
+                await allow_admission.wait()
+                return await load_report_context()
+
+            monkeypatch.setattr(worker._auto_report, "context", load_context_after_timeout)
+
         async def admit(event):
             try:
                 receipt = await worker._admit_native_turn(w, runtime, request_id=event["requestId"],
@@ -49,13 +59,20 @@ def test_proxy_requires_durable_ack_and_preserves_unknown(monkeypatch, case, ope
                 app.thread_id = "other"
             if case not in {"ack-lost", "late-ack"}:
                 app.native_admission_receipt(ack)
+
+        async def retire(event, admission_future):
+            allow_admission.set()
+            # The Worker stdout reader awaits admission before consuming not-forwarded.
+            await asyncio.wrap_future(admission_future)
+            await worker._retire_native_admission(w, runtime, event)
+
         def emit(event):
             events.append(event)
             if event["type"] == "pan.native_turn_admission":
                 assert sent == []
                 futures.append(asyncio.run_coroutine_threadsafe(admit(event), loop))
             elif event["type"] == "pan.native_turn_not_forwarded":
-                futures.append(asyncio.run_coroutine_threadsafe(worker._retire_native_admission(w, runtime, event), loop))
+                futures.append(asyncio.run_coroutine_threadsafe(retire(event, futures[0]), loop))
         def send(message):
             disk = json.loads(session._path(s.id).read_text(encoding="utf-8"))
             assert disk["legal_offline"] is False
@@ -101,6 +118,9 @@ def test_proxy_requires_durable_ack_and_preserves_unknown(monkeypatch, case, ope
         else:
             assert sent == [] and replies
             assert s.legal_offline
+            if case in {"ack-lost", "late-ack"}:
+                disk = json.loads(session._path(s.id).read_text(encoding="utf-8"))
+                assert disk["legal_offline"] is True
             if case == "replace-failed":
                 assert s.task_seq == w._execution_seq == 0
                 assert s.offline_run is None
