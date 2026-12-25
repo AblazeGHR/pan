@@ -42,8 +42,8 @@ class Runtime:
         self.port = port
         authenticate_user_requests(self)
 
-    def request(self, method, path, **kwargs):
-        response = httpx.request(method, self.base_url + path, timeout=10, trust_env=False, **kwargs)
+    def request(self, method, path, *, timeout=10, **kwargs):
+        response = httpx.request(method, self.base_url + path, timeout=timeout, trust_env=False, **kwargs)
         response.raise_for_status()
         return response.json()
 
@@ -580,7 +580,10 @@ def test_agy_settings_delayed_cancel_queue_and_invalid_receipts(runtime):
     request_id = uuid4().hex
     body = {"action": "set", "requestId": request_id, **config_set(old, "model", "fixture-large")}
     with ThreadPoolExecutor(max_workers=1) as pool, ws_connect(runtime) as ws:
-        pending = pool.submit(runtime.request, "POST", path, json=body)
+        # The fake deliberately holds this request while the test makes other
+        # HTTP calls. Leave room for Core's 40 s receipt deadline, then measure
+        # the required 10 s cancellation response from the explicit cancel.
+        pending = pool.submit(runtime.request, "POST", path, json=body, timeout=httpx.Timeout(10, read=45))
         wait_for(lambda: "session/set_config_option" in methods(runtime))
         assert runtime.request("GET", path)["pending"]
         assert option_snapshot(runtime, path)["model"][0] == "fixture-small"
