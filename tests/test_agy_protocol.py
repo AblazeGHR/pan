@@ -103,7 +103,8 @@ def test_reconnect_gates_and_unconfirmed_prompt(monkeypatch, mode, methods, fail
     class FakeConnection:
         closed = False
 
-        def __init__(self, command: list[str], inbox: Queue):
+        def __init__(self, command: list[str], inbox: Queue, *, cwd=None):
+            assert cwd is None  # The ordinary Worker still opens ACP in its own workdir.
             self.inbox = inbox
 
         def send(self, **frame):
