@@ -9290,7 +9290,7 @@ async def api_session_queue_enqueue(session_id: str, data: dict):
             return {"ok": False, "error": attachment_error}
     elif any(part["type"] == "attachment" for part in normalized_parts):
         target = _summary_session_get(session_id)
-        if target is not None and target.adapter == "agy":
+        if getattr(target, "adapter", None) == "agy":
             from packages.core.adapters.agy.prompt_content import AttachmentError, validate_attachment_metadata
             try:
                 validate_attachment_metadata(normalized_parts)
