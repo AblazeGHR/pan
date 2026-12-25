@@ -20,7 +20,9 @@
 
 CLI adapter 类负责启动参数和事件映射，通过注册表进入普通 Session 流程。
 仅在支持原生会话导入、历史读取或分叉时注册 SessionsProvider。
-[AGY adapter](design/agy-adapter.md) 通过官方协议恢复 Session，并使用 Pan 自己记录的历史。
+[AGY adapter](design/agy-adapter.md) 通过通用会话列表和导入 API 建立短生命周期的官方 ACP 连接。
+发现仅走 `session/list`，导入时从 `session/load` 回放保存历史，随后由普通 Worker 恢复同一个 ID。
+AGY 的列表和回放依赖运行时握手，走连接内的调用路径。已有基于本地存储的 SessionsProvider 仍使用同步函数。
 运行时提供的选项应投影到新建和聊天的共同控件。AGY 通过带版本的普通 Session PATCH 写入，
 以官方确认的完整快照读取当前值。静态 adapter 目录只声明选项来源，不提供猜测的模型或默认值。
 

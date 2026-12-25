@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -167,6 +168,220 @@ def option_snapshot(runtime, path):
 
 def methods(runtime):
     return [call["method"] for call in runtime.calls() if call.get("method")]
+
+
+NATIVE_LIST = "/api/adapters/agy/sessions"
+NATIVE_IMPORT = NATIVE_LIST + "/import"
+
+
+def native_fixture(runtime):
+    directory = runtime.data_root / "native-cwd"
+    directory.mkdir()
+    (runtime.data_root / "native-import").touch()
+    return {"session_id": "native-selected", "cwd": str(directory)}
+
+
+def native_owned_processes_retired(runtime):
+    for pid in {call["pid"] for call in runtime.calls()}:
+        assert not psutil.pid_exists(pid), f"Temporary AGY ACP process {pid} was not retired"
+
+
+def test_agy_native_import_replays_and_reopens_same_official_id(runtime):
+    selection = native_fixture(runtime)
+    (runtime.data_root / "native-request-permissions").touch()
+    (runtime.data_root / "resume").touch()
+    listed = runtime.request("GET", NATIVE_LIST)
+    assert listed["loadSupported"] is True and listed["total"] == 3
+    assert listed["sessions"][0]["session_id"] == selection["session_id"]
+    assert listed["sessions"][0]["workDir"] == selection["cwd"]
+    assert listed["sessions"][-1]["importBlockedReason"]
+    assert methods(runtime) == ["initialize", "session/list", "session/list"]
+    list_calls = [call for call in runtime.calls() if call.get("method") == "session/list"]
+    assert [call["params"] for call in list_calls] == [{}, {"cursor": "page : α"}]
+    assert list_calls[0]["pid"] == list_calls[1]["pid"]
+    native_owned_processes_retired(runtime)
+
+    imported = runtime.request("POST", NATIVE_IMPORT, json=selection)
+    assert imported["adapter"] == "agy" and imported["cliSessionId"] == selection["session_id"]
+    assert imported["workdir"] == selection["cwd"] and imported["omittedHistoryBlocks"] == 1
+    sid = imported["id"]
+    path = f"/api/sessions/{sid}"
+    prior = runtime.request("GET", path)["history"]
+    assert [(row["role"], row["content"]) for row in prior] == [
+        ("user", "Original CLI question"), ("thinking", "Original CLI thought"),
+        ("tool", "Historical tool title"), ("assistant", "Historic CLI answer"),
+    ]
+    assert prior[-1]["nativeItemId"] == "external-answer"
+    assert len({row["messageId"] for row in prior}) == 4
+    assert methods(runtime) == ["initialize", "session/list", "session/list",
+                                "initialize", "session/list", "session/list", "session/load", "session/close"]
+    wire = runtime.calls()
+    assert next(call for call in wire if call.get("id") == "history-permission")["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert next(call for call in wire if call.get("id") == "history-file")["error"]["code"] == -32601
+    import_pid = next(call["pid"] for call in wire if call.get("method") == "session/load")
+    native_owned_processes_retired(runtime)
+
+    with ws_connect(runtime) as ws:
+        start(runtime, sid)
+        enqueue(runtime, sid, "first after import")
+        assert result(ws, sid)["result"] == "hello first after import"
+    wire = runtime.calls()
+    assert methods(runtime)[-3:] == ["initialize", "session/resume", "session/prompt"]
+    resumed, sent = [call for call in wire if call.get("method") in {"session/resume", "session/prompt"}]
+    assert resumed["pid"] == sent["pid"] != import_pid
+    assert resumed["params"] == {"sessionId": selection["session_id"], "cwd": selection["cwd"], "mcpServers": []}
+    assert sent["params"]["sessionId"] == selection["session_id"]
+    assert sent["params"]["prompt"] == [{"type": "text", "text": "first after import"}]
+
+    runtime.request("PATCH", path + "/queue/paused", json={"paused": True})
+    assert runtime.request("POST", path + "/queue", json={"text": "keep the queued draft"})["ok"]
+    before_history = runtime.request("GET", path)["history"]
+    before_queue = runtime.request("GET", path + "/queue")
+    seen = methods(runtime)
+    assert runtime.request("POST", NATIVE_IMPORT, json=selection)["errorCode"] == "already_imported"
+    assert runtime.request("POST", NATIVE_IMPORT, json={**selection, "force": True})["errorCode"] == "agy_reimport_unsupported"
+    assert methods(runtime) == seen
+    assert runtime.request("GET", path)["history"] == before_history
+    assert runtime.request("GET", path + "/queue")["items"] == before_queue["items"]
+
+
+def test_agy_native_import_rechecks_source_and_cleans_up_on_failure(runtime):
+    selection = native_fixture(runtime)
+    root = runtime.data_root
+    elsewhere = root / "elsewhere"
+    elsewhere.mkdir()
+    for cwd in ("native-cwd", str(root.parent)):
+        assert runtime.request("POST", NATIVE_IMPORT, json={**selection, "cwd": cwd})["errorCode"] == "agy_invalid_workdir"
+    assert methods(runtime) == []
+    assert runtime.request("POST", NATIVE_IMPORT, json={**selection, "cwd": str(elsewhere)})["errorCode"] == "agy_source_unavailable"
+    assert runtime.request("POST", NATIVE_IMPORT, json={**selection, "session_id": "native-extra"})["errorCode"] == "agy_additional_directories"
+    assert "session/load" not in methods(runtime)
+
+    assert runtime.request("GET", NATIVE_LIST)["total"] == 3
+    for marker, expected in (
+        ("native-disappeared", "agy_source_unavailable"), ("native-moved", "agy_source_changed"),
+        ("no-load", "agy_load_unsupported"), ("load-fails", "agy_source_unavailable"),
+        ("native-empty-history", "agy_empty_history"), ("native-other-id", "agy_transport_failed"),
+        ("native-close-fails", "agy_request_failed"), ("native-fail-save", "agy_store_failed"),
+    ):
+        flag = root / marker
+        flag.touch()
+        offset = len(methods(runtime))
+        reply = runtime.request("POST", NATIVE_IMPORT, json=selection)
+        assert reply.get("errorCode") == expected, (marker, reply)
+        if marker in {"native-disappeared", "native-moved", "no-load"}:
+            assert "session/load" not in methods(runtime)[offset:]
+        assert runtime.request("GET", "/api/sessions?summary=1")["sessions"] == []
+        assert list((root / "sessions").glob("ses_*")) == []
+        native_owned_processes_retired(runtime)
+        flag.unlink()
+    assert not {"session/prompt", "session/new", "session/resume"} & set(methods(runtime))
+
+
+def test_agy_native_list_capability_errors_and_empty_result(runtime):
+    native_fixture(runtime)
+    unsigned = httpx.get(runtime.base_url + NATIVE_LIST, timeout=5, trust_env=False)
+    assert unsigned.status_code == 401 and methods(runtime) == []
+    for marker, expected in (("missing", "agy_cli_missing"), ("needs-login", "agy_login_required"),
+                             ("no-native-list", "agy_list_unsupported"), ("native-loop", "agy_transport_failed")):
+        flag = runtime.data_root / marker
+        flag.touch()
+        failure = runtime.request("GET", NATIVE_LIST)
+        assert failure["errorCode"] == expected
+        assert "must-stay-in-runtime" not in json.dumps(failure)
+        flag.unlink()
+        native_owned_processes_retired(runtime)
+    (runtime.data_root / "empty-native-list").touch()
+    assert runtime.request("GET", NATIVE_LIST) == {"sessions": [], "total": 0, "loadSupported": True}
+    (runtime.data_root / "no-load").touch()
+    assert runtime.request("GET", NATIVE_LIST)["loadSupported"] is False
+    assert set(methods(runtime)) == {"initialize", "session/list"}
+
+
+def test_agy_native_concurrent_import_commits_once(runtime):
+    selection = native_fixture(runtime)
+    root = runtime.data_root
+    (root / "native-hold-load").touch()
+    with ThreadPoolExecutor(2) as executor:
+        first = executor.submit(runtime.request, "POST", NATIVE_IMPORT, json=selection)
+        try:
+            wait_for((root / "native-load-entered").exists)
+            second = executor.submit(runtime.request, "POST", NATIVE_IMPORT, json=selection)
+            assert runtime.request("GET", "/api/sessions?summary=1")["sessions"] == []
+        finally:
+            (root / "native-release-load").touch()
+        assert first.result()["cliSessionId"] == selection["session_id"]
+        assert second.result()["errorCode"] == "already_imported"
+    assert methods(runtime).count("session/load") == 1
+    assert len(runtime.request("GET", "/api/sessions?summary=1")["sessions"]) == 1
+    native_owned_processes_retired(runtime)
+
+
+def test_agy_native_import_refuses_directory_replaced_during_replay(runtime):
+    selection = native_fixture(runtime)
+    root = runtime.data_root
+    original = Path(selection["cwd"])
+    (root / "native-hold-load").touch()
+    with ThreadPoolExecutor(1) as executor:
+        pending = executor.submit(runtime.request, "POST", NATIVE_IMPORT, json=selection)
+        try:
+            wait_for((root / "native-load-entered").exists)
+            original.rename(root / "previous-directory")
+            original.mkdir()
+        finally:
+            (root / "native-release-load").touch()
+        assert pending.result()["errorCode"] == "agy_source_changed"
+    assert methods(runtime)[-2:] == ["session/load", "session/close"]
+    assert runtime.request("GET", "/api/sessions?summary=1")["sessions"] == []
+    native_owned_processes_retired(runtime)
+
+
+def test_agy_native_import_mcp_uses_local_caller_scope(runtime):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from packages.web.machine_ipc import remote_permit
+
+    selection = native_fixture(runtime)
+    caller = runtime.request("POST", "/api/sessions", json={"name": "mcp-import-caller", "mcpServers": ["pan"]})
+    restricted = runtime.request("POST", "/api/sessions", json={
+        "name": "mcp-restricted-caller", "mcpServers": ["pan"], "panAccess": {"restrictToManaged": True},
+    })
+    address = json.loads((runtime.data_root / "core-ipc.json").read_text())["address"]
+    assert not remote_permit("GET", NATIVE_LIST, {}, lambda _: None)
+    assert not remote_permit("POST", NATIVE_IMPORT, selection, lambda _: None)
+
+    async def call_as(principal, authorized):
+        env = runtime.isolated_environment()
+        env.update(PAN_PLUGIN_IPC=address, PAN_AGENT_SESSION_ID=principal["id"],
+                   PAN_API_URL=runtime.base_url, PYTHONPATH=str(ROOT), PYTHONNOUSERSITE="1")
+        params = StdioServerParameters(command=sys.executable, args=["-m", "packages.mcp.server"], cwd=str(ROOT), env=env)
+        async with stdio_client(params) as streams, ClientSession(*streams) as mcp:
+            await mcp.initialize()
+
+            async def invoke(action, **kwargs):
+                reply = await mcp.call_tool("session_import", {"adapter": "agy", "action": action, **kwargs})
+                assert not reply.isError, reply
+                return reply.structuredContent or json.loads(reply.content[0].text)
+
+            listed = await invoke("list_sessions")
+            if not authorized:
+                assert listed["error"]["code"] == "permission_denied"
+                assert (await invoke("import", **selection))["error"]["code"] == "permission_denied"
+                return
+            assert listed["sessions"][0]["session_id"] == selection["session_id"]
+            imported = await invoke("import", **selection)
+            assert imported["cliSessionId"] == selection["session_id"]
+            assert (await invoke("import", **selection))["errorCode"] == "already_imported"
+            await asyncio.to_thread(runtime.request, "POST", "/api/readonly", json={
+                "sessionId": imported["id"], "readonlySession": True,
+            })
+            assert (await invoke("import", **selection))["error"]["code"] == "readonly_session"
+
+    asyncio.run(call_as(restricted, False))
+    assert methods(runtime) == []
+    asyncio.run(call_as(caller, True))
+    assert methods(runtime).count("session/load") == 1
+    native_owned_processes_retired(runtime)
 
 
 def test_agy_create_to_configure_checks_effective_startup_prompt(runtime):
@@ -625,11 +840,13 @@ def test_agy_mcp_session_create_uses_registered_adapter(runtime, monkeypatch):
     ]
 
 
-@pytest.mark.skipif(
+requires_agy_chromium = pytest.mark.skipif(
     not USE_PLAYWRIGHT_CHROMIUM and not os.environ.get("AGY_E2E_CHROME"),
     reason="requires AGY_E2E_PLAYWRIGHT=1 or a local AGY_E2E_CHROME executable",
 )
-def test_agy_real_browser(runtime):
+
+
+def run_agy_browser(runtime, script):
     from packages.automation.auth import UserAuth
     from tests.support.auth_credentials import provision
 
@@ -644,13 +861,13 @@ def test_agy_real_browser(runtime):
     for key, path in browser_paths.items():
         path.mkdir(parents=True, exist_ok=True)
         env[key] = str(path)
-    command = ["node", str(ROOT / "tests" / "support" / "agy_browser.mjs"), runtime.base_url]
+    command = ["node", str(ROOT / "tests" / "support" / script), runtime.base_url]
     if USE_PLAYWRIGHT_CHROMIUM:
         assert os.environ.get("PLAYWRIGHT_BROWSERS_PATH"), "set PLAYWRIGHT_BROWSERS_PATH to the installed Playwright browsers"
         env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
     else:
         command.append(os.environ["AGY_E2E_CHROME"])
-    if os.name == "nt":
+    if os.name == "nt" and script == "agy_browser.mjs":
         assert (ROOT / "packages/core/terminal/emulator_sidecar/node_modules/@xterm/headless/package.json").is_file()
         env["AGY_BROWSER_TERMINAL"] = "1"
 
@@ -662,6 +879,27 @@ def test_agy_real_browser(runtime):
     )
     assert result.returncode == 0, result.stdout
     print(result.stdout.strip())
+
+
+@requires_agy_chromium
+def test_agy_native_import_real_browser(runtime):
+    selection = native_fixture(runtime)
+    run_agy_browser(runtime, "agy_import_browser.mjs")
+    wire = runtime.calls()
+    replay = [call for call in wire if call.get("method") == "session/load"]
+    assert len(replay) == 2  # Import replay, then the fresh Worker opens the same history-capable ID.
+    assert [call["params"]["sessionId"] for call in replay] == [selection["session_id"]] * 2
+    assert replay[0]["pid"] != replay[1]["pid"]
+    assert not psutil.pid_exists(replay[0]["pid"])
+    prompt = next(call for call in wire if call.get("method") == "session/prompt")
+    assert prompt["pid"] == replay[1]["pid"] and prompt["params"]["sessionId"] == selection["session_id"]
+    assert prompt["params"]["prompt"] == [{"type": "text", "text": "browser continues original ID"}]
+    assert "session/new" not in methods(runtime)
+
+
+@requires_agy_chromium
+def test_agy_real_browser(runtime):
+    run_agy_browser(runtime, "agy_browser.mjs")
     wire = runtime.calls()
     assert [c["method"] for c in wire if c.get("method")] == [
         "initialize", "session/new", *["session/set_config_option"] * 4,

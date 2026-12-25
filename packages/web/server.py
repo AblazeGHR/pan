@@ -14439,9 +14439,167 @@ async def _import_session_locked(provider, adapter: str, data: dict) -> dict:
     return _session_import_api(s)
 
 
+_AGY_IMPORT_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def _agy_import_workdir(value):
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ValueError("AGY import requires the original absolute working directory from the session list.")
+    return _resolve_workdir(value, strict_workdir=True)
+
+
+def _agy_native_call(operation):
+    from packages.core.adapters.agy.sessions import NativeSessionError, native_client
+    from packages.core.adapters.agy.wrapper import ProcessOwnerError, RpcError, TransportError
+
+    try:
+        with native_client(get_adapter("agy").resolved_cli_argv()) as client:
+            return operation(client)
+    except NativeSessionError as exc:
+        return {"ok": False, "errorCode": exc.code, "error": str(exc)}
+    except RpcError as exc:
+        codes = {-32000: "agy_login_required", -32002: "agy_source_unavailable", 403: "agy_access_denied", 429: "agy_rate_limited"}
+        return {"ok": False, "errorCode": codes.get(exc.code, "agy_request_failed"),
+                "error": str(exc).replace("restart this Session", "retry in Import Session")}
+    except TransportError as exc:
+        return {"ok": False, "errorCode": "agy_transport_failed",
+                "error": str(exc).replace("Restart this Session to reconnect.", "Refresh the AGY list before retrying.")}
+    except (OSError, ProcessOwnerError, RuntimeError):
+        return {"ok": False, "errorCode": "agy_transport_failed", "error": "Could not open or retire the local AGY ACP process."}
+
+
+def _list_agy_native_sessions(cwd):
+    from packages.core.adapters.agy.sessions import NativeSessionError
+
+    try:
+        directory = _agy_import_workdir(cwd) if cwd else None
+    except (OSError, ValueError, RuntimeError):
+        return {"ok": False, "errorCode": "agy_invalid_workdir", "error": "Choose an existing absolute working directory allowed by Pan."}
+
+    def discover(client):
+        sessions = []
+        for source in client.list_sessions(str(directory) if directory else None).values():
+            try:
+                original = _agy_import_workdir(source["cwd"])
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if directory and directory != original:
+                continue
+            row = {"session_id": source["sessionId"], "workDir": source["cwd"],
+                   "title": source["title"], "updatedAt": source["updatedAt"]}
+            if source["hasAdditionalDirectories"]:
+                row["importBlockedReason"] = "Pan cannot import this conversation's additional working directories."
+            sessions.append(row)
+        if len(json.dumps(sessions, ensure_ascii=False).encode("utf-8")) > 1_500_000:
+            raise NativeSessionError("agy_list_too_large", "AGY returned too many sessions. Filter by working directory.")
+        return {"sessions": sorted(sessions, key=lambda row: row["updatedAt"], reverse=True),
+                "total": len(sessions), "loadSupported": client.capabilities.get("loadSession") is True}
+
+    return _agy_native_call(discover)
+
+
+def _agy_import_conflict(session_id):
+    for existing in sess.list_all(load_history=False):
+        if existing.adapter != "agy" or existing.cli_session_id != session_id:
+            continue
+        if agent_control_blocked(existing):
+            return {"ok": False, "errorCode": "readonly_session", "error": "Readonly Session cannot be reimported."}
+        return {"ok": False, "errorCode": "already_imported",
+                "error": "This AGY conversation already belongs to a Pan Session. Open the existing Session to keep its history and queue."}
+    return None
+
+
+async def _import_agy_native_session(data):
+    from packages.core.adapters.agy.sessions import NativeSessionError, valid_session_id
+
+    session_id = data.get("session_id")
+    if not valid_session_id(session_id):
+        return {"ok": False, "errorCode": "agy_invalid_session_id", "error": "Select a valid AGY session ID from the session list."}
+    if data.get("force") or data.get("panSessionId") or data.get("confirmationToken"):
+        return {"ok": False, "errorCode": "agy_reimport_unsupported", "error": "AGY import cannot replace an existing Pan Session."}
+
+    supplied_cwd = data.get("cwd", data.get("workdir"))
+    try:
+        directory = _agy_import_workdir(supplied_cwd)
+        if "workdir" in data and _agy_import_workdir(data["workdir"]) != directory:
+            raise ValueError("Conflicting AGY working directories.")
+        identity = directory.stat()
+    except (OSError, ValueError, RuntimeError):
+        return {"ok": False, "errorCode": "agy_invalid_workdir", "error": "Use the original existing absolute working directory allowed by Pan."}
+
+    async with _AGY_IMPORT_LOCKS.setdefault(session_id, asyncio.Lock()):
+        if conflict := await _plugin_io(_agy_import_conflict, session_id):
+            return conflict
+        name = data.get("name")
+        if name is not None:
+            if not isinstance(name, str):
+                return {"ok": False, "error": "Session name must be a string."}
+            if error := await _plugin_io(_check_session_name, name):
+                return {"ok": False, "error": error}
+        try:
+            params = await _plugin_io(_build_session_params, {
+                "name": name or "agy-import", "adapter": "agy", "mcpServers": [],
+                **{key: data[key] for key in ("sessionTemplate", "workspaceIds", "panAccess") if key in data},
+            }, resolve_workdir=False)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        def check_directory(path):
+            try:
+                current = _agy_import_workdir(path)
+                if current == directory and os.path.samestat(identity, current.stat()):
+                    return
+            except (OSError, ValueError, RuntimeError):
+                pass
+            raise NativeSessionError("agy_source_changed", "The AGY working directory changed. Refresh and select the original conversation again.")
+
+        def replay(client):
+            if client.capabilities.get("loadSession") is not True:
+                raise NativeSessionError("agy_load_unsupported", "This AGY CLI does not advertise history replay through ACP session/load.")
+            source = client.list_sessions(supplied_cwd).get(session_id)
+            if source is None:
+                raise NativeSessionError("agy_source_unavailable", "That AGY conversation is no longer available in the selected working directory. Refresh the list.")
+            if source["hasAdditionalDirectories"]:
+                raise NativeSessionError("agy_additional_directories", "Pan cannot import this conversation's additional working directories.")
+            check_directory(supplied_cwd)
+            check_directory(source["cwd"])
+            history, omitted = client.load_history(session_id, source["cwd"])
+            return {"source": source, "history": history, "omitted": omitted}
+
+        capture = await _plugin_io(_agy_native_call, replay)
+        if "error" in capture:
+            return capture
+
+        def publish():
+            check_directory(supplied_cwd)
+            check_directory(capture["source"]["cwd"])
+            base_name = "-".join(capture["source"]["title"].split())[:48]
+            return sess.create_native_import(
+                name or base_name or "agy-import", adapter="agy", cli_session_id=session_id,
+                workdir=str(directory), history=sess.assign_pan_message_ids(capture["history"]),
+                session_template=params.get("session_template"), pan_access=params.get("pan_access"),
+                workspace_ids=params.get("workspace_ids"), adapter_config=params["adapter_config"],
+            )
+
+        try:
+            imported = await _plugin_io(publish)
+        except NativeSessionError as exc:
+            return {"ok": False, "errorCode": exc.code, "error": str(exc)}
+        except OSError:
+            return {"ok": False, "errorCode": "agy_store_failed", "error": "Pan could not save the imported AGY history."}
+        if imported is None:
+            return await _plugin_io(_agy_import_conflict, session_id) or {
+                "ok": False, "errorCode": "already_imported", "error": "Another import already published this AGY conversation."}
+
+        await broadcast({"type": "session.created", "sessionId": imported.id, "name": imported.name})
+        return {**_session_to_api(imported, include_history=False), "omittedHistoryBlocks": capture["omitted"]}
+
+
 @app.get("/api/adapters/{adapter}/sessions")
 async def api_adapter_sessions(adapter: str, cwd: str = ""):
     """List adapter-native sessions available for import (generic)."""
+    if adapter == "agy":
+        return await _plugin_io(_list_agy_native_sessions, cwd)
     provider = _sessions_provider(adapter)
     if provider is None:
         return {"error": f"Unknown adapter: {adapter}"}
@@ -14454,6 +14612,8 @@ async def api_adapter_sessions(adapter: str, cwd: str = ""):
 @app.post("/api/adapters/{adapter}/sessions/import")
 async def api_adapter_sessions_import(adapter: str, data: dict):
     """Import an adapter-native session into Pan (generic)."""
+    if adapter == "agy":
+        return await _import_agy_native_session(data)
     provider = _sessions_provider(adapter)
     if provider is None:
         return {"error": f"Unknown adapter: {adapter}"}

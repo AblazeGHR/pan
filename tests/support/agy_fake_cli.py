@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Event, Lock, Thread
+from time import monotonic, sleep
 
 
 if sys.argv[1:] == ["acp", "--help"]:
@@ -123,6 +124,10 @@ if sys.argv[1:] == ["--no-server", "--settings", '{"agentViewOnStart":false}']:
 assert sys.argv[1:] == ["acp"]
 record(event="started")
 prompt = None
+native = (root / "native-import").exists()
+history_client = False
+native_ids = {"native-first", "native-selected", "native-extra"}
+native_dir = root / "native-cwd"
 for line in sys.stdin:
     msg = json.loads(line)
     assert msg["jsonrpc"] == "2.0"
@@ -130,8 +135,13 @@ for line in sys.stdin:
     record(method=method, id=request, params=params, result=msg.get("result"), error=msg.get("error"))
     if method == "initialize":
         assert params["protocolVersion"] == 1
-        assert params["clientCapabilities"] == {"elicitation": {"form": {}}}
+        history_client = params["clientCapabilities"] == {}
+        assert (native and history_client) or params["clientCapabilities"] == {"elicitation": {"form": {}}}
+        if history_client:
+            assert not Path.cwd().is_relative_to(native_dir)
         caps = {"resume": {}} if (root / "resume").exists() else {}
+        if native and not (root / "no-native-list").exists():
+            caps["list"] = {}
         if (root / "preview-options").exists():
             caps["options"] = {}
         if not (root / "no-fork").exists():
@@ -144,6 +154,56 @@ for line in sys.stdin:
             },
             "sessionCapabilities": caps,
         }})
+    elif method == "session/list":
+        assert native and history_client and set(params) <= {"cwd", "cursor"}
+        if (root / "needs-login").exists():
+            send(id=request, error={"code": -32000, "message": "Authentication required",
+                                   "data": {"syntheticSensitiveValue": "must-stay-in-runtime"}})
+        elif (root / "empty-native-list").exists() or params.get("cwd", str(native_dir)) != str(native_dir):
+            send(id=request, result={"sessions": []})
+        elif "cursor" not in params:
+            send(id=request, result={"sessions": [{"sessionId": "native-first", "cwd": str(native_dir),
+                                                  "title": "First CLI conversation"}], "nextCursor": "page : α"})
+        else:
+            assert params["cursor"] == "page : α"
+            rows = [{"sessionId": "native-extra", "cwd": str(native_dir),
+                     "title": "Extra directories", "additionalDirectories": [str(root)]}]
+            if not (root / "native-disappeared").exists():
+                source = root if (root / "native-moved").exists() else native_dir
+                rows.insert(0, {"sessionId": "native-selected", "cwd": str(source),
+                                "title": "Selected CLI conversation", "updatedAt": "2026-01-02T00:00:00Z"})
+            extra = {"nextCursor": params["cursor"]} if (root / "native-loop").exists() else {}
+            send(id=request, result={"sessions": rows, **extra})
+    elif method == "session/load" and history_client:
+        session_id = params["sessionId"]
+        assert session_id in {"native-first", "native-selected"}
+        assert params == {"sessionId": session_id, "cwd": str(native_dir), "mcpServers": []}
+        if (root / "native-hold-load").exists():
+            (root / "native-load-entered").touch()
+            deadline = monotonic() + 8
+            while not (root / "native-release-load").exists() and monotonic() < deadline:
+                sleep(0.02)
+            assert (root / "native-release-load").exists()
+        if (root / "load-fails").exists():
+            send(id=request, error={"code": -32002, "message": "Session not found"})
+            continue
+        if not (root / "native-empty-history").exists():
+            update("user_message_chunk", messageId="external-user", content={"type": "text", "text": "Original CLI question"})
+            update("user_message_chunk", messageId="external-user", content={"type": "image", "mimeType": "image/png", "data": "synthetic"})
+            update("agent_thought_chunk", content={"type": "text", "text": "Original CLI thought"})
+            update("tool_call", toolCallId="historic-tool", title="Historical tool title", rawInput={"private": "do not copy raw tool payload"})
+            update("agent_message_chunk", messageId="external-answer", content={"type": "text", "text": "Historic "})
+            update("agent_message_chunk", messageId="external-answer", content={"type": "text", "text": "CLI answer"})
+        if (root / "native-other-id").exists():
+            send(id=request, result={"sessionId": "wrong-identity"})
+        elif (root / "native-request-permissions").exists():
+            send(id="history-permission", method="session/request_permission", params={"sessionId": session_id, "options": [
+                {"kind": "allow_once", "name": "Allow", "optionId": "once"},
+            ], "toolCall": {"toolCallId": "historic-tool", "title": "Unexpected import command"}})
+            send(id="history-file", method="fs/read_text_file", params={"sessionId": session_id, "path": str(root / "do-not-read")})
+            send(id=request, result={})
+        else:
+            send(id=request, result={})
     elif method == "session/options":
         assert (root / "preview-options").exists()
         assert "mcpServers" not in params and params["cwd"] == str(Path.cwd())
@@ -153,7 +213,8 @@ for line in sys.stdin:
         assert params["cwd"] == str(Path.cwd())
         if method != "session/new":
             forks = json.loads(forks_file.read_text()) if forks_file.exists() else []
-            assert params["sessionId"] in ["synthetic-provider-session", *forks]
+            assert not history_client
+            assert params["sessionId"] in {"synthetic-provider-session", *forks, *(native_ids if native else [])}
             session_id = params["sessionId"]
         if not (root / "preview-options").exists():
             assert "configOptions" not in params
@@ -179,6 +240,13 @@ for line in sys.stdin:
         forks_file.write_text(json.dumps([*forks, fork]))
         send(id=request, result={"sessionId": fork})
     elif method == "session/close":
+        if history_client:
+            assert params == {"sessionId": session_id}
+            if (root / "native-close-fails").exists():
+                send(id=request, error={"code": -32603, "message": "Synthetic close failure"})
+            else:
+                send(id=request, result={})
+            continue
         assert params["sessionId"] != session_id
         assert params["sessionId"] in json.loads(forks_file.read_text())
         if (root / "fail-fork-close").exists():
@@ -266,6 +334,10 @@ for line in sys.stdin:
         assert "id" not in msg and params == {"sessionId": session_id}
         send(id=prompt, result={"stopReason": "cancelled"})
         prompt = None
+    elif request == "history-permission":
+        assert msg["result"] == {"outcome": {"outcome": "cancelled"}}
+    elif request == "history-file":
+        assert msg["error"]["code"] == -32601
     elif request == "permission" and msg["result"]["outcome"]["outcome"] == "selected":
         option = msg["result"]["outcome"]["optionId"]
         assert option in {"once", "deny"}

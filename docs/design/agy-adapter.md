@@ -41,6 +41,32 @@ Windows 使用 Job Object，POSIX 使用独立进程组。探测、位置解析�
 [ACP v1 规范](https://agentclientprotocol.com/protocol/v1/overview) ·
 [会话建立与恢复](https://agentclientprotocol.com/protocol/v1/session-setup)
 
+## 从 Antigravity 导入对话
+
+从侧栏的 **Import Session → agy** 打开列表。Pan 从官方 CLI 读取可访问的 CLI 对话和旧 ACP
+对话，按需要处理分页。可以按原工作目录筛选。选择一条对话，再点击 **Import selected conversation**。
+列表请求只执行 ACP `initialize` 和 `session/list`。Antigravity App 和 IDE 创建的对话不在此列表内。
+如果 CLI 要求登录，在 Pan 主机运行官方 `agy login`，然后重新加载列表。
+
+确认导入后，Pan 在同一个临时 ACP 连接中重新查询所选 ID 及其原工作目录。目录须存在并符合 Pan 的
+工作目录限制。来源变动、目录被替换、带额外工作目录、无 `loadSession` 能力或官方拒绝访问时，导入停止。
+Google 文档说明，首次对旧 ACP 对话调用 `session/load` 可能触发官方迁移。Pan 只在确认导入之后调用
+`session/load`，不发送 prompt，不添加 MCP 工具，也不会批准导入期间的客户端权限请求。
+
+Pan 保存官方 `session/load` 回放的用户和助手文本、思考文本及工具标题。原始图片、音频、资源、工具参数和工具输出留在 Antigravity。
+双方没有可导入的对话文本时会显示错误。临时进程退出且回放通过检查后，Pan 才写入并打开新 Session。
+首次发送由普通 Worker 启动新连接，使用所选原 ID 执行官方恢复并提交新消息。Pan 已保存的历史不会被恢复回放重复追加。
+同一官方对话只导入一次。如果已经导入，请回到已有 Pan Session，现有历史和排队消息继续保留。
+
+通用 API 使用 `GET /api/adapters/agy/sessions` 和 `POST /api/adapters/agy/sessions/import`。导入请求使用列表
+返回的 `session_id` 和 `workDir`，提交字段为 `session_id` 和 `cwd`。本机未限制为仅管理指定 Session 的 MCP 调用者
+可用 `session_import` 先 `list_sessions` 再 `import`。原生目录不纳入远程 MCP、受限调用者或脚本授权。
+`-32002` 表示官方 CLI 无法访问来源，例如列表后移除或源对话不在该 CLI 的访问范围内。刷新后重新选择，Pan 保留已经导入的会话。
+
+[Google ACP 会话范围与迁移](https://antigravity.google/docs/ide/extensions/acp/#sessions) ·
+[ACP v1 会话列表与分页](https://agentclientprotocol.com/protocol/v1/session-list) ·
+[ACP v1 加载与历史回放](https://agentclientprotocol.com/protocol/v1/session-setup)
+
 ## 权限和能力
 
 - ACP 工具权限使用 Pan 现有的审批卡和 Session 控制入口。审批只在当前运行的回合有效，
@@ -130,8 +156,7 @@ AGY 能用 `elicitation/create` 请求回合内的结构化选择。Pan 在聊�
 
 Google 记录了 AGY 客户端的回合内转向。ACP v1 的 `session/prompt` 未提供绑定既有回合的
 目标参数或转向回执。回合终止与发送相撞时，Pan 无法证明输入仍交给用户选中的回合，
-因此本接入的追加消息沿用普通队列。已绑定的历史随 Pan 会话保留，其他 AGY 对话的官方历史
-仍可在官方终端中查看。
+因此本接入的追加消息沿用普通队列。已绑定的历史随 Pan 会话保留，可访问的 CLI 和旧 ACP 对话可用 **Import Session** 导入。
 [官方 AGY ACP](https://antigravity.google/docs/ide/extensions/acp/) ·
 [ACP v1 分叉草案](https://github.com/agentclientprotocol/agent-client-protocol/blob/4d2733921c2959dc5d22c777af67ee37f394c706/docs/protocol/v1/draft/session-fork.mdx) ·
 [ACP v1 回合](https://agentclientprotocol.com/protocol/v1/prompt-turn)
@@ -157,4 +182,5 @@ Linux 和 macOS 的 `posix-fast` 收集并运行 `tests/test_agy_protocol.py` �
 `AGY_E2E_PLAYWRIGHT=1` 运行真实浏览器场景。它加载已构建的 Web 产物，并通过
 `PLAYWRIGHT_BROWSERS_PATH` 使用 CI 安装的 Playwright Chromium headless shell。
 本地复验也可直接用 `AGY_E2E_CHROME` 指定 Chrome 可执行文件。
+导入测试覆盖真实 HTTP、ACP 分页及回放、浏览器选择、MCP stdio 授权、首条消息的原 ID、并发重复、来源失效和本地保存失败。
 [Playwright 浏览器管理](https://playwright.dev/docs/browsers#managing-browser-binaries)

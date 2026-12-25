@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from packages.core.adapters.agy.adapter import AgyAdapter
+from packages.core import session
 from tests.support.isolated_http_server import main
 
 
@@ -20,4 +21,18 @@ def fake_command(self):
 
 
 AgyAdapter.resolved_cli_argv = fake_command
+
+from packages.web import server
+
+server._ALLOWED_WORKDIR_ROOTS = [root]
+replace_metadata = session._replace_session_metadata
+
+
+def replace_synthetic_metadata(source, target):
+    if (root / "native-fail-save").exists():
+        raise OSError("synthetic metadata publication failure")
+    return replace_metadata(source, target)
+
+
+session._replace_session_metadata = replace_synthetic_metadata
 main()

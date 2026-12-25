@@ -2310,6 +2310,34 @@ export async function importDshSession(sessionId: string, cwd: string, workspace
   return data;
 }
 
+export interface AgyNativeSession {
+  session_id: string;
+  title: string;
+  workDir: string;
+  updatedAt: string;
+  importBlockedReason?: string;
+}
+
+export async function fetchAgySessions(cwd: string, signal: AbortSignal) {
+  const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+  const data = await request<{ sessions: AgyNativeSession[]; loadSupported: boolean; error?: string }>(
+    `${BASE}/adapters/agy/sessions${query}`, { cache: 'no-store', signal },
+  );
+  if (data.error) throw new Error(data.error);
+  return data;
+}
+
+export async function importAgySession(item: AgyNativeSession, workspaceIds: string[]) {
+  const data = await request<ApiSessionResponse & { omittedHistoryBlocks: number }>(
+    `${BASE}/adapters/agy/sessions/import`, {
+      method: 'POST',
+      body: JSON.stringify({ session_id: item.session_id, cwd: item.workDir, workspaceIds }),
+    },
+  );
+  if (data.error) throw new Error(data.error);
+  return data;
+}
+
 // ── Reimport ──
 
 export interface ReimportConflict {

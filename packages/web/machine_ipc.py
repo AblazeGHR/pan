@@ -112,7 +112,7 @@ def control_blocked(method, path, body, get_session):
         w = worker.workers.get(body['workerId'])
         if w:
             ids.append(w.session_id)
-    imported = re.fullmatch(r'/api/(?:adapters/)?(cbc|kimi|codex|claude|opencode)/(?:sessions/)?import', route)
+    imported = re.fullmatch(r'/api/(?:adapters/)?(cbc|kimi|codex|claude|opencode|agy)/(?:sessions/)?import', route)
     if imported:
         from packages.core import session
         adapter = imported[1]
@@ -172,6 +172,9 @@ def permit(caller, method, path, body, get_session):
         return method == 'POST'
     if route in METADATA or route in {'/api/sessions', '/api/list'}:
         return method == 'GET' or route == '/api/sessions' and method == 'POST'
+    if (method, route) in {('GET', '/api/adapters/agy/sessions'), ('POST', '/api/adapters/agy/sessions/import')}:
+        # Native AGY conversations live outside the managed Pan Session graph.
+        return bool(caller.id and not caller.restrict_to_managed)
     if route == '/api/history/search':
         return method == 'GET' and len(query.get('sessionId', [])) == 1
     if re.fullmatch(r'/api/workspaces(?:/[a-zA-Z0-9_-]+)?', route):

@@ -160,7 +160,7 @@ def self_queue_consume(item_id: str) -> dict:
     """
     return _self_queue_api("consume", item_id)
 
-_IMPORT_ADAPTERS = ("cbc", "kimi", "opencode", "claude", "codex")
+_IMPORT_ADAPTERS = ("cbc", "kimi", "opencode", "claude", "codex", "agy")
 
 
 def _api(method: str, path: str, body: dict | None = None, timeout: float = 30.0) -> dict:
@@ -545,11 +545,12 @@ def session_import(
     Args:
         action: "list_projects" (cbc) / "list_workspaces" (kimi) /
             "list_sessions" / "import"
-        adapter: Source adapter ("cbc", "kimi", "opencode", "claude", or
-            "codex")
+        adapter: Source adapter ("cbc", "kimi", "opencode", "claude", "codex", or
+            "agy"). AGY requires an unrestricted local Pan MCP caller.
         project_dir: cbc project dir name (from list_projects)
-        cwd: Absolute path — kimi requires the workspace root; cbc accepts it
-            in place of project_dir
+        cwd: Absolute path. For AGY import, use the exact original working
+            directory returned by list_sessions. Kimi requires the workspace
+            root and cbc accepts it in place of project_dir.
         query: Title filter for cbc list_sessions
         limit: Pagination hint (backend caps at max_sessions_shown)
         session_id: External session id to import (required for action="import")
@@ -565,7 +566,8 @@ def session_import(
     3. session_import(action="import", session_id=..., project_dir=.../cwd=...,
        name?/session_template?/pan_access?) 导入成 Pan session —— 仅建 session 不
        spawn worker；workdir 为外部项目路径。同一 cli_session_id 重复导入 = reimport，
-       覆盖原 Pan session 历史（受限 caller 只能覆盖自己管理的）。
+       覆盖原 Pan session 历史（受限 caller 只能覆盖自己管理的）。AGY 仅允许首次导入，
+       加载旧 ACP 历史时官方 CLI 可能迁移对话。
     4. 接编排主链：report_subscribe（订阅完成报告）→ agent_assign（派发任务，
        兼容别名 worker_assign）→ session_get（查结果）→ session_delete（收尾）。
        完整编排流程见 /pan skill。
@@ -620,13 +622,14 @@ def session_import(
         return {"ok": False, "error": {
             "code": "missing_params",
             "message": "session_id is required for import"}}
-    if adapter == "kimi" and not cwd:
+    if adapter in ("kimi", "agy") and not cwd:
         return {"ok": False, "error": {
             "code": "missing_params",
-            "message": "cwd (workspace root) is required for kimi import"}}
+            "message": ("Original cwd is required for agy import" if adapter == "agy"
+                        else "cwd (workspace root) is required for kimi import")}}
 
     # reimport 预检（§8.2）：受限 caller 只能覆盖自己管理的 session
-    denied = _reimport_precheck(session_id)
+    denied = _reimport_precheck(session_id) if adapter != "agy" else None
     if denied:
         return denied
 

@@ -27,6 +27,9 @@ import {
   importCodexSession,
   fetchDshSessions,
   importDshSession,
+  fetchAgySessions,
+  importAgySession,
+  type AgyNativeSession,
 } from '@/services/api';
 
 interface ImportModalProps {
@@ -35,7 +38,7 @@ interface ImportModalProps {
   initialAdapter?: Adapter;
 }
 
-type Adapter = 'cbc' | 'kimi' | 'opencode' | 'codex' | 'dsh';
+type Adapter = 'cbc' | 'kimi' | 'opencode' | 'codex' | 'dsh' | 'agy';
 
 const IMPORT_ADAPTERS: Array<{ name: Adapter; label: string }> = [
   { name: 'cbc', label: 'cbc' },
@@ -43,6 +46,7 @@ const IMPORT_ADAPTERS: Array<{ name: Adapter; label: string }> = [
   { name: 'opencode', label: 'opencode' },
   { name: 'codex', label: 'codex' },
   { name: 'dsh', label: 'dsh' },
+  { name: 'agy', label: 'agy' },
 ];
 
 // Match native CLI IDs without altering the original item used for import.
@@ -486,6 +490,23 @@ export function ImportModal({ open, onClose, initialAdapter = 'cbc' }: ImportMod
     }
   };
 
+  const handleImportAgy = async (item: AgyNativeSession) => {
+    const activeWorkspaceId = useUIStore.getState().activeWorkspaceId;
+    setImportingId(item.session_id);
+    try {
+      const workspaceIds = await getCreationWorkspaceIds(activeWorkspaceId);
+      const result = await importAgySession(item, workspaceIds);
+      onClose();
+      await loadSessions();
+      selectSession(result.id);
+      showToast(result.omittedHistoryBlocks
+        ? 'Session imported. Original media and resources remain available in Antigravity.'
+        : 'Session imported');
+    } finally {
+      setImportingId(null);
+    }
+  };
+
   // ── CBC helpers ──
   const drives = [...new Set(projects.map((p) => p.drive))].sort();
   const filteredProjects = projects
@@ -503,7 +524,7 @@ export function ImportModal({ open, onClose, initialAdapter = 'cbc' }: ImportMod
     : '当前没有可用的 Agent CLI。请安装对应 CLI 后重试。';
 
   return (
-    <Modal open={open} onClose={onClose} title="Import Session" size="lg">
+    <Modal open={open} onClose={() => { if (!importingId) onClose(); }} title="Import Session" size="lg">
       <div className="flex flex-col gap-4">
         {/* Adapter tabs — only adapters marked available by /api/cli/status. */}
         {cliStatusLoading && (
@@ -522,11 +543,12 @@ export function ImportModal({ open, onClose, initialAdapter = 'cbc' }: ImportMod
           </div>
         )}
         {!cliStatusLoading && !cliStatusError && availableImportAdapters.length > 0 && (
-          <div className="flex gap-1 rounded border border-border-muted bg-bg-tertiary p-0.5">
+          <div className="flex flex-wrap gap-1 rounded border border-border-muted bg-bg-tertiary p-0.5">
             {availableImportAdapters.map((item) => (
               <button
                 key={item.name}
                 type="button"
+                disabled={!!importingId}
                 onClick={() => handleAdapterChange(item.name)}
                 className={`flex-1 rounded px-3 py-1 text-xs font-medium transition-colors ${
                   adapter === item.name
@@ -629,6 +651,10 @@ export function ImportModal({ open, onClose, initialAdapter = 'cbc' }: ImportMod
           />
         )}
 
+        {open && adapter === 'agy' && (
+          <AgySection importing={!!importingId} onImport={handleImportAgy} />
+        )}
+
         {/* Footer */}
         <div className="flex justify-end gap-2 pt-1">
           <Button variant="ghost" onClick={onClose} disabled={!!importingId}>
@@ -637,6 +663,82 @@ export function ImportModal({ open, onClose, initialAdapter = 'cbc' }: ImportMod
         </div>
       </div>
     </Modal>
+  );
+}
+
+function AgySection({ importing, onImport }: {
+  importing: boolean;
+  onImport: (item: AgyNativeSession) => Promise<void>;
+}) {
+  const [directory, setDirectory] = useState('');
+  const [listing, setListing] = useState({ cwd: '' });
+  const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof fetchAgySessions>> | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState<AgyNativeSession | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchAgySessions(listing.cwd, controller.signal)
+      .then((data) => { if (!controller.signal.aborted) setCatalog(data); })
+      .catch((reason: Error) => { if (!controller.signal.aborted) setError(reason.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [listing]);
+
+  function refresh() {
+    setSelected(null);
+    setCatalog(null);
+    setError('');
+    setLoading(true);
+    setListing({ cwd: directory.trim() });
+  }
+
+  const visible = catalog?.sessions.filter((row) => matchesSession(query, row.title, row.session_id, row.workDir)) ?? [];
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-xs text-text-secondary">
+        Browse conversations available to the Antigravity CLI. Antigravity App and IDE conversations are unavailable here.
+      </p>
+      <label className="flex flex-col gap-1 text-xs text-text-secondary">
+        Working Directory (filter, optional)
+        <div className="flex gap-2">
+          <input value={directory} disabled={importing} onChange={(event) => {
+            setDirectory(event.target.value);
+            setSelected(null);
+          }} className="min-w-0 flex-1 rounded border border-border-muted bg-bg-primary px-3 py-1.5 text-sm text-text-primary" />
+          <Button variant="secondary" size="sm" onClick={refresh} disabled={loading || importing}>Load</Button>
+        </div>
+      </label>
+      {loading && <p role="status" className="text-sm text-text-secondary">Loading AGY conversations…</p>}
+      {error && <p role="alert" className="break-words text-sm text-danger">{error}</p>}
+      {catalog && !catalog.loadSupported && <p role="status" className="text-sm text-text-secondary">
+        This AGY CLI can list conversations but does not support replaying history for import.
+      </p>}
+      {catalog?.sessions.length === 0 && <p role="status" className="text-sm text-text-secondary">No AGY CLI conversations available in accessible working directories.</p>}
+      {!!catalog?.sessions.length && <>
+        <SessionSearch value={query} onChange={(value) => { setQuery(value); setSelected(null); }} scope="Searches listed AGY conversations." />
+        {visible.length === 0 && <p className="text-sm text-text-secondary">No matching AGY conversations.</p>}
+        <div className="max-h-64 space-y-1 overflow-y-auto rounded border border-border-muted p-1">
+          {visible.map((item) => <button key={item.session_id} type="button" aria-pressed={item === selected}
+            disabled={importing || directory.trim() !== listing.cwd || !catalog.loadSupported || !!item.importBlockedReason}
+            onClick={() => { setSelected(item); setError(''); }}
+            className={`block w-full rounded px-2.5 py-2 text-left disabled:opacity-60 ${item === selected ? 'bg-accent/15' : 'hover:bg-bg-tertiary'}`}>
+            <span className="block break-words text-sm text-text-primary">{item.title || 'Untitled conversation'}</span>
+            <span className="block break-all text-xs text-text-secondary">{item.session_id} · {item.workDir}{item.updatedAt ? ` · ${formatTime(item.updatedAt)}` : ''}</span>
+            {item.importBlockedReason && <span className="block text-xs text-text-secondary">{item.importBlockedReason}</span>}
+          </button>)}
+        </div>
+        <p className="text-xs text-text-secondary">Import uses the original working directory. Antigravity may migrate older ACP conversations when their history is loaded.</p>
+        <Button onClick={() => {
+          if (selected && !importing) {
+            setError('');
+            onImport(selected).catch((reason: Error) => setError(reason.message));
+          }
+        }} disabled={!selected || importing}>{importing ? 'Importing…' : 'Import selected conversation'}</Button>
+      </>}
+    </div>
   );
 }
 

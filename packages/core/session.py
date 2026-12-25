@@ -2132,7 +2132,8 @@ def create(name: str, model: str | None = None,
            max_thinking_tokens: int | None = None, *,
            workspace_ids: list[str] | None = None,
            original_prompt: str | None | object = _PROMPT_UNSET,
-           handoff_prompt: str | None = None) -> Session:
+           handoff_prompt: str | None = None,
+           cleanup_failed_create: bool = False) -> Session:
     if workspace_ids is not None and len(workspace_ids) > 1:
         raise ValueError("A Session can belong to at most one Workspace")
     # build adapter_config
@@ -2173,7 +2174,19 @@ def create(name: str, model: str | None = None,
         history=history or [],
         workspace_ids=workspace_ids,
     )
-    save(s)
+    try:
+        save(s)
+    except Exception:
+        if cleanup_failed_create and not _path(s.id).exists():
+            main = _path(s.id)
+            history_path = _history_path(s.id)
+            for path in (main.with_suffix(".json.tmp"), history_path):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass  # The metadata publication marker was never written.
+            _newline_terminated_jsonl.discard(str(history_path))
+        raise
     _cache[s.id] = s
     return s
 
@@ -2200,6 +2213,16 @@ def create_with_available_name(name: str, **kwargs) -> Session:
     '''Create a Session after atomically resolving a duplicate-free name.'''
     kwargs['name'] = _available_name(name)
     return create(**kwargs)
+
+
+@_store_serialized
+def create_native_import(name: str, *, adapter: str, cli_session_id: str, **kwargs) -> Session | None:
+    """Publish replayed history and metadata once. An existing binding wins."""
+    if any(s.adapter == adapter and s.cli_session_id == cli_session_id
+           for s in list_all(load_history=False)):
+        return None
+    return create(name=_available_name(name), adapter=adapter, cli_session_id=cli_session_id,
+                  cleanup_failed_create=True, **kwargs)
 
 
 _META_PROJECTION_UNSET = object()

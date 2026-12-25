@@ -9,7 +9,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
 from uuid import uuid4
 
@@ -69,7 +69,19 @@ def emit(event: dict) -> None:
     sys.stdout.buffer.flush()
 
 
-def read_frames(stream, source, inbox: Queue) -> None:
+def read_frames(stream, source, inbox: Queue, stopped: Event | None = None) -> None:
+    def deliver(frame):
+        if stopped is None:
+            inbox.put((source, frame))
+            return True
+        while not stopped.is_set():
+            try:
+                inbox.put((source, frame), timeout=0.1)
+                return True
+            except Full:
+                continue
+        return False
+
     try:
         while raw := stream.readline(FRAME_LIMIT + 1):
             if len(raw) > FRAME_LIMIT or not raw.endswith(b"\n"):
@@ -77,24 +89,26 @@ def read_frames(stream, source, inbox: Queue) -> None:
             frame = json.loads(raw)
             if not isinstance(frame, dict):
                 break
-            inbox.put((source, frame))
+            if not deliver(frame):
+                break
     except (OSError, ValueError):
         pass
     finally:
-        inbox.put((source, None))
+        deliver(None)
 
 
 class Connection:
-    def __init__(self, command: list[str], inbox: Queue):
+    def __init__(self, command: list[str], inbox: Queue, *, cwd=None):
         self.inbox = inbox
         self.outbox: Queue = Queue(maxsize=32)
         self.owner = default_process_owner()
         self.child = self.owner.spawn(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
+        self.stopped = Event()
         self.writer = Thread(target=self._write, daemon=True)
         self.writer.start()
-        self.reader = Thread(target=read_frames, args=(self.child.popen.stdout, self, inbox), daemon=True)
+        self.reader = Thread(target=read_frames, args=(self.child.popen.stdout, self, inbox, self.stopped), daemon=True)
         self.reader.start()
 
     def _write(self) -> None:
@@ -105,7 +119,12 @@ class Connection:
                     stdin.write(frame)
                     stdin.flush()
         except (OSError, ValueError):
-            self.inbox.put((self, None))
+            while not self.stopped.is_set():
+                try:
+                    self.inbox.put((self, None), timeout=0.1)
+                    break
+                except Full:
+                    continue
 
     def send(self, **frame) -> None:
         wire = json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=True).encode() + b"\n"
@@ -118,6 +137,7 @@ class Connection:
             raise TransportError("AGY stopped reading from the local ACP connection.") from exc
 
     def close(self) -> None:
+        self.stopped.set()
         try:
             try:
                 self.outbox.put_nowait(None)
@@ -131,6 +151,7 @@ class Connection:
         except ProcessOwnerError as exc:
             raise TransportError("AGY process cleanup could not be confirmed.") from exc
         finally:
+            self.reader.join(timeout=0.25)
             self.child.close()
 
 
@@ -416,10 +437,12 @@ class Bridge:
                 return frame["result"]
             raise TransportError(f"Invalid AGY ACP response to {method}.")
 
-    def _connect(self) -> None:
-        self.connection = Connection(self.command, self.inbox)
+    def _connect(self, *, cwd=None, client_capabilities=None) -> None:
+        self.connection = Connection(self.command, self.inbox, cwd=cwd)
         self.config_connection = uuid4().hex
-        init = self._rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}},
+        if client_capabilities is None:
+            client_capabilities = {"elicitation": {"form": {}}}
+        init = self._rpc("initialize", {"protocolVersion": 1, "clientCapabilities": client_capabilities,
                                         "clientInfo": {"name": "pan", "version": "1"}})
         if type(init.get("protocolVersion")) is not int or init["protocolVersion"] != 1:
             raise TransportError("AGY did not negotiate ACP v1.")
