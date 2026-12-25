@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 import httpx
 import psutil
@@ -142,6 +144,153 @@ def result(ws, session_id):
 
 def interaction(ws, session_id, event_type):
     return recv(ws, lambda e: e.get("sessionId") == session_id and e.get("event", {}).get("type") == event_type)
+
+
+def config_path(runtime, name):
+    created = runtime.request("POST", "/api/sessions", json={"adapter": "agy", "name": name, "mcpServers": []})
+    return created["id"], f"/api/sessions/{created['id']}/agy-settings"
+
+
+def config_command(runtime, path, action, **params):
+    return runtime.request("POST", path, json={"action": action, "requestId": uuid4().hex, **params})
+
+
+def config_set(snapshot, config_id, value):
+    return {**{key: snapshot[key] for key in ("workerId", "generation", "connectionId", "revision")},
+            "configId": config_id, "value": value}
+
+
+def option_snapshot(runtime, path):
+    return {item["id"]: (item["currentValue"], [choice["value"] for choice in item["options"]])
+            for item in runtime.request("GET", path)["options"]}
+
+
+def methods(runtime):
+    return [call["method"] for call in runtime.calls() if call.get("method")]
+
+
+def test_agy_live_config_auth_new_load_and_stale_selection(runtime):
+    sid, path = config_path(runtime, "agy-settings")
+    assert runtime.request("GET", path)["status"] == "unopened"
+    projection = runtime.request("GET", "/api/model-catalog?adapter=agy")["adapters"][0]
+    assert projection["sessionSettings"]["status"] == "connection_required"
+    assert methods(runtime) == []
+
+    needs_login = runtime.data_root / "needs-login"
+    needs_login.touch()
+    auth = config_command(runtime, path, "open")
+    assert auth["outcome"] == "rejected" and "agy login" in auth["error"]
+    assert "must-stay-in-runtime" not in json.dumps(auth)
+    needs_login.unlink()
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    assert methods(runtime) == ["initialize", "session/new", "initialize", "session/new"]
+    before = runtime.request("GET", path)
+    assert before["status"] == "ready"
+    assert option_snapshot(runtime, path)["thought_level"] == ("quick", ["quick", "balanced"])
+
+    assert config_command(runtime, path, "set", **config_set(before, "model", "fixture-large"))["outcome"] == "confirmed"
+    assert option_snapshot(runtime, path)["thought_level"] == ("deep", ["deep", "max"])
+    assert config_command(runtime, path, "set", **config_set(before, "thought_level", "balanced"))["outcome"] == "rejected"
+    current = runtime.request("GET", path)
+    assert config_command(runtime, path, "set", **config_set(current, "thought_level", "balanced"))["outcome"] == "rejected"
+    denied = config_command(runtime, path, "set", **config_set(current, "mode", "accept-edits"))
+    assert denied["outcome"] == "rejected" and "denied access" in denied["error"]
+    assert "must-stay-in-runtime" not in json.dumps(denied)
+    assert option_snapshot(runtime, path)["mode"][0] == "default"
+
+    # Neither an archived snapshot nor a different Pan Session can authorize a set.
+    other_id, other = config_path(runtime, "agy-settings-other")
+    start(runtime, other_id)
+    assert config_command(runtime, other, "set", **config_set(current, "mode", "plan"))["outcome"] == "rejected"
+    assert "error" not in runtime.request("POST", f"/api/sessions/{sid}/worker/restart", json={})
+    assert config_command(runtime, path, "set", **config_set(current, "mode", "plan"))["outcome"] == "rejected"
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    assert methods(runtime)[-2:] == ["initialize", "session/load"]
+    assert option_snapshot(runtime, path)["model"][0] == "fixture-large"
+    assert "session/prompt" not in methods(runtime)
+    assert methods(runtime).count("session/set_config_option") == 2
+
+    with ws_connect(runtime) as ws:
+        enqueue(runtime, sid, "settings-event")
+        assert result(ws, sid)["result"] == "pushed settings"
+    assert option_snapshot(runtime, path)["mode"][0] == "plan"
+
+
+def test_agy_settings_preview_and_initial_resume(runtime):
+    (runtime.data_root / "preview-options").touch()
+    (runtime.data_root / "resume").touch()
+    sid, path = config_path(runtime, "agy-preview")
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    preview = runtime.request("GET", path)
+    assert preview["status"] == "preview"
+    assert methods(runtime) == ["initialize", "session/options"]
+
+    assert config_command(runtime, path, "set", **config_set(preview, "model", "fixture-large"))["outcome"] == "confirmed"
+    assert methods(runtime)[-1] == "session/new"
+    assert runtime.calls()[-1]["params"]["configOptions"] == [{"configId": "model", "value": "fixture-large"}]
+    assert option_snapshot(runtime, path)["thought_level"] == ("deep", ["deep", "max"])
+    assert "error" not in runtime.request("POST", f"/api/sessions/{sid}/worker/restart", json={})
+
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    assert runtime.calls()[-1]["params"]["sessionId"] == "synthetic-provider-session"
+    assert methods(runtime)[-1] == "session/options"
+    preview = runtime.request("GET", path)
+    assert config_command(runtime, path, "set", **config_set(preview, "thought_level", "max"))["outcome"] == "confirmed"
+    assert methods(runtime)[-1] == "session/resume"
+    assert runtime.calls()[-1]["params"]["configOptions"] == [{"configId": "thought_level", "value": "max"}]
+    assert option_snapshot(runtime, path)["thought_level"][0] == "max"
+    assert "session/prompt" not in methods(runtime)
+
+
+def test_agy_settings_delayed_cancel_queue_and_invalid_receipts(runtime):
+    sid, path = config_path(runtime, "agy-config-cancel")
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    old = runtime.request("GET", path)
+    held = runtime.data_root / "hold-config"
+    held.touch()
+    request_id = uuid4().hex
+    body = {"action": "set", "requestId": request_id, **config_set(old, "model", "fixture-large")}
+    with ThreadPoolExecutor(max_workers=1) as pool, ws_connect(runtime) as ws:
+        pending = pool.submit(runtime.request, "POST", path, json=body)
+        wait_for(lambda: "session/set_config_option" in methods(runtime))
+        assert runtime.request("GET", path)["pending"]
+        assert option_snapshot(runtime, path)["model"][0] == "fixture-small"
+        assert config_command(runtime, path, "cancel")["outcome"] == "rejected"
+        assert config_command(runtime, path, "set", **config_set(old, "mode", "plan"))["outcome"] == "rejected"
+        enqueue(runtime, sid, "queued while configuring")
+        assert "session/prompt" not in methods(runtime)
+        cancelled = runtime.request("POST", path, json={"action": "cancel", "requestId": request_id})
+        assert cancelled["outcome"] == "cancelling"
+        assert pending.result(timeout=10)["outcome"] == "cancelled"
+        assert result(ws, sid)["result"] == "hello queued while configuring"
+    assert methods(runtime)[-3:] == ["session/set_config_option", "$/cancel_request", "session/prompt"]
+    assert option_snapshot(runtime, path)["model"][0] == "fixture-small"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(config_command, runtime, path, "set",
+                              **config_set(runtime.request("GET", path), "model", "fixture-large"))
+        wait_for(lambda: methods(runtime).count("session/set_config_option") == 2)
+        assert runtime.request("GET", path)["pending"]
+        assert option_snapshot(runtime, path)["model"][0] == "fixture-small"
+        (runtime.data_root / "release-config").touch()
+        assert pending.result(timeout=10)["outcome"] == "confirmed"
+    assert option_snapshot(runtime, path)["thought_level"] == ("deep", ["deep", "max"])
+    held.unlink()
+
+    (runtime.data_root / "invalid-config-reply").touch()
+    reply = config_command(runtime, path, "set", **config_set(runtime.request("GET", path), "model", "fixture-small"))
+    assert reply["outcome"] == "unknown" and "not confirmed" in reply["error"]
+    assert runtime.request("GET", path)["status"] == "error"
+    assert option_snapshot(runtime, path) == {}
+
+
+def test_agy_session_can_report_empty_config(runtime):
+    (runtime.data_root / "no-options").touch()
+    _, path = config_path(runtime, "agy-empty-config")
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    snapshot = runtime.request("GET", path)
+    assert snapshot["status"] == "ready" and snapshot["options"] == []
+    assert methods(runtime) == ["initialize", "session/new"]
 
 
 def test_agy_normal_http_approval_cancel_reconnect(runtime):
@@ -296,5 +445,15 @@ def test_agy_real_browser(runtime):
     assert result.returncode == 0, result.stderr
     print(result.stdout.strip())
     wire = runtime.calls()
-    assert any(call.get("method") == "session/prompt" for call in wire)
+    assert [c["method"] for c in wire if c.get("method")] == [
+        "initialize", "session/new", *["session/set_config_option"] * 4,
+        "session/prompt", "session/prompt", "initialize", "session/load",
+    ]
+    assert [(c["params"]["configId"], c["params"]["value"])
+            for c in wire if c.get("method") == "session/set_config_option"] == [
+        ("model", "fixture-large"), ("thought_level", "max"), ("mode", "accept-edits"), ("mode", "plan"),
+    ]
+    assert [c["params"]["prompt"][0]["text"] for c in wire if c.get("method") == "session/prompt"] == [
+        "approve", "disconnect",
+    ]
     assert any(call.get("result") == {"outcome": {"outcome": "selected", "optionId": "once"}} for call in wire)

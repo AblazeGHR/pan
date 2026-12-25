@@ -240,6 +240,9 @@ class Worker:
     # Last native Codex thread status for reconnecting dashboards.  Like the
     # interaction cache, this is only valid while this worker process lives.
     native_status: dict | None = None
+    # AGY session options and receipts belong to this exact wrapper process.
+    _agy_config: dict | None = None
+    _agy_config_request: tuple[str, asyncio.Future] | None = None
     # Separate from status/held and the user's durable queue_paused setting.
     # Switching/unknown ownership blocks only new handoffs and Pan controls.
     native_control_mode: str = "pan"
@@ -3276,6 +3279,10 @@ async def _read_stdout(w: Worker):
             # queue cleanup. Buffered old frames must not reopen that boundary.
             continue
 
+        if (adapter.name == "agy" and event.get("type") in {"agy.config", "agy.config_receipt"}):
+            await _receive_agy_config(w, event)
+            continue
+
         # 活性探测：任何有效输出都刷新 last_activity（watchdog 据此判定卡死）
         w.last_activity = time.monotonic()
         if event.get("type") in {"pan.control_mode", "pan.native_write"}:
@@ -4392,7 +4399,7 @@ async def _consumer(w: Worker):
         if s is None:
             continue
         _maybe_restart_pending(w)
-        if w.status == "restarting":
+        if w.status == "restarting" or w._agy_config_request is not None:
             continue
         unit = _select_queue_unit(s)
         if unit is None:
@@ -8305,7 +8312,7 @@ def _recover_pending_signals(w: Worker, s) -> bool:
     return migrated
 
 
-async def create_worker(session_id: str) -> Worker | str:
+async def create_worker(session_id: str, *, agy_settings_only: bool = False) -> Worker | str:
     """Spawn a CLI process for the given Session UUID.
 
     Returns Worker on success, error string on failure.
@@ -8327,6 +8334,8 @@ async def create_worker(session_id: str) -> Worker | str:
     async with lock:
         if _shutdown_started:
             return "Pan main service is shutting down"
+        if agy_settings_only:
+            return await _create_worker(session_id, agy_settings_only=True)
         return await _create_worker(session_id)
 
 
@@ -8508,17 +8517,21 @@ def _native_transport_adapter(adapter):
 
 
 @_admit_plugin_startup
-async def _create_worker(session_id: str) -> Worker | str:
+async def _create_worker(session_id: str, *, agy_settings_only: bool = False) -> Worker | str:
     """create_worker 的锁内实现（勿直接调用）。"""
     from .workspace_transfer import assert_fresh_session, session_mutation
     with session_mutation(session_id):
+        if agy_settings_only:
+            return await _create_worker_admitted(session_id, agy_settings_only=True)
         return await _create_worker_admitted(session_id)
 
 
-async def _create_worker_admitted(session_id: str) -> Worker | str:
+async def _create_worker_admitted(session_id: str, *, agy_settings_only: bool = False) -> Worker | str:
     s = _sess.get(session_id)
     if not s:
         return f"Session {session_id} not found"
+    if agy_settings_only and s.adapter != "agy":
+        return "This Session does not use AGY."
 
     overrides = getattr(s, "migration_overrides", {}) or {}
     if overrides.get("disabled_model"):
@@ -8534,6 +8547,8 @@ async def _create_worker_admitted(session_id: str) -> Worker | str:
             alive.worker_id, session_id,
         )
         return alive
+    if agy_settings_only and (s.queue_pending or (s.system_prompt and not s.cli_session_id)):
+        return "Start this Session normally to process its startup prompt or queued work, then open AGY settings."
 
     await _prepare_offline_recovery(s)
     old = find_worker_by_session(session_id)
@@ -8676,7 +8691,7 @@ async def _create_worker_admitted(session_id: str) -> Worker | str:
     #   系统提示词。与 stream 路径的 `not s.cli_session_id` 守卫保持一致。
     # - oneshot 模式：system_prompt 由 CbcAdapter.oneshot_args 在每轮任务里
     #   以 --system-prompt 注入（仅首条），此处不再注入，避免重复。
-    if s.system_prompt and not s.cli_session_id:
+    if s.system_prompt and not s.cli_session_id and not agy_settings_only:
         if mode == "oneshot":
             _log.info("[Worker %s] oneshot mode: system_prompt 由 oneshot_args 逐任务注入", worker_id)
         elif not spawn_injected and not any(
@@ -9510,6 +9525,8 @@ async def _restart_tasks(w: Worker):
     w._prompt_ref = None
     w._current_handoff_acked = False
     w._queue_unit_active = False
+    w._agy_config = None
+    w._agy_config_request = None
     w._terminal_finishing = False
     w._task_started_at = 0.0
     w.last_activity = time.monotonic()
@@ -10161,6 +10178,118 @@ def _control_runtime_matches(worker_id: str, runtime) -> bool:
             and getattr(owner, "generation", None) == generation
             and owner.process is process
             and getattr(process, "stdin", None) is stdin)
+
+
+def agy_settings_snapshot(session_id: str) -> dict:
+    w = find_alive_worker_by_session(session_id)
+    if w is None or w.adapter.name != "agy":
+        return {"status": "unopened", "options": [], "pending": False, "turnBusy": False}
+    return {
+        "status": "unopened", "options": [],
+        **(w._agy_config or {}),
+        "workerId": w.worker_id, "generation": w.generation,
+        "pending": w._agy_config_request is not None,
+        "turnBusy": w._queue_unit_active or w.status != "idle",
+    }
+
+
+async def _agy_settings_changed(w: Worker) -> None:
+    await _bcast({"type": "agy.settings", "sessionId": w.session_id,
+                  "workerId": w.worker_id, "generation": w.generation})
+
+
+async def _receive_agy_config(w: Worker, event: dict) -> None:
+    if event["type"] == "agy.config_receipt":
+        pending = w._agy_config_request
+        if not pending or event.get("requestId") != pending[0]:
+            return
+        w._agy_config_request = None
+        pending[1].set_result({"outcome": event["outcome"], "error": event["error"]})
+        if w.pending_signal is not None:
+            w.pending_signal.put_nowait({"type": "queue_signal"})
+    else:
+        s = _session(w)
+        if s is None or s.adapter != "agy" or event.get("session_id") != (s.cli_session_id or None):
+            return
+        w._agy_config = {key: event[key] for key in (
+            "status", "connectionId", "revision", "options", "error",
+        )}
+    await _agy_settings_changed(w)
+
+
+async def agy_settings_command(session_id: str, data: dict) -> dict:
+    """Run one typed control and wait for its receipt from the owning wrapper."""
+    from .adapters.agy.config_options import CONFIG_IDS, find_option
+
+    def reject(message: str) -> dict:
+        return {"outcome": "rejected", "error": message}
+
+    action, request_id = data.get("action"), data.get("requestId")
+    if (action not in ("open", "set", "cancel") or not isinstance(request_id, str)
+            or len(request_id) != 32 or any(c not in "0123456789abcdef" for c in request_id)):
+        return reject("Invalid AGY settings request.")
+    s = _sess.get(session_id)
+    if s is None or s.adapter != "agy":
+        return reject("This Session does not use AGY.")
+    w = find_alive_worker_by_session(session_id)
+    if w is None and action == "open":
+        try:
+            w = await create_worker(session_id, agy_settings_only=True)
+        except (OSError, RuntimeError) as exc:
+            return reject(f"Could not start AGY settings. {exc}")
+        if isinstance(w, str):
+            return reject(w)
+    if w is None or w.adapter.name != "agy":
+        return reject("The AGY Worker changed. Open its settings again.")
+    runtime = (w, w.generation, w.process, getattr(w.process, "stdin", None))
+    if not _control_runtime_matches(w.worker_id, runtime) or not runtime[3] or w.process.returncode is not None:
+        return reject("The AGY Worker is no longer connected.")
+
+    if action == "cancel":
+        if w._agy_config_request is None or w._agy_config_request[0] != request_id:
+            return reject("This AGY settings request is no longer pending.")
+        control = {"type": "agy.settings_cancel", "requestId": request_id}
+    else:
+        if (w._agy_config_request is not None or w._queue_unit_active or w.status != "idle"
+                or w.native_control_mode != "pan" or _offline.is_illegal(s)):
+            return reject("AGY is busy or unavailable. Wait for the current operation or restart the Session.")
+        control = {"type": "agy.settings", "action": action, "requestId": request_id}
+        if action == "set":
+            snapshot = w._agy_config or {}
+            if (data.get("workerId") != w.worker_id or type(data.get("generation")) is not int
+                    or data["generation"] != w.generation or type(data.get("revision")) is not int
+                    or data["revision"] != snapshot.get("revision")
+                    or data.get("connectionId") != snapshot.get("connectionId")
+                    or snapshot.get("status") not in ("preview", "ready")):
+                return reject("AGY settings changed. Choose again from the current options.")
+            key, value = data.get("configId"), data.get("value")
+            option = find_option(snapshot["options"], key) if isinstance(key, str) and key in CONFIG_IDS else None
+            if not isinstance(value, str) or not option or not any(
+                    choice["value"] == value for choice in option["options"]):
+                return reject("That value is unavailable for this AGY Session.")
+            control.update(configId=key, value=value, connectionId=data["connectionId"],
+                           revision=data["revision"])
+        receipt = asyncio.get_running_loop().create_future()
+        w._agy_config_request = (request_id, receipt)
+
+    try:
+        wire = json.dumps(control, ensure_ascii=True).encode() + b"\n"
+        written = runtime[3].write(wire)
+        if isinstance(written, int) and written != len(wire):
+            raise OSError("partial AGY settings write")
+    except (OSError, RuntimeError):
+        return {"outcome": "unknown", "error": "AGY settings handoff was not confirmed. Restart this Session."}
+    if action == "cancel":
+        return {"outcome": "cancelling", "error": ""}
+    await _agy_settings_changed(w)
+    # The wrapper acknowledges the actual RPC, not a successful pipe write.
+    # Also wake on reader retirement, without cancelling the old reader or
+    # releasing a live configuration operation if the HTTP client goes away.
+    waiters = (receipt, w._stdout_task) if w._stdout_task is not None else (receipt,)
+    await asyncio.wait(waiters, timeout=40, return_when=asyncio.FIRST_COMPLETED)
+    if receipt.done() and _control_runtime_matches(w.worker_id, runtime):
+        return receipt.result()
+    return {"outcome": "unknown", "error": "AGY did not confirm the settings request. Check or restart this Session."}
 
 
 async def _send_control_message_unlocked(worker_id: str, control: dict, *, drain: bool = True,

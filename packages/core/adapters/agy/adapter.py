@@ -63,6 +63,7 @@ class AgyAdapter:
     supports_resume = True
     supports_fork = False
     supports_native_interrupt = True
+    session_config_options = True  # Negotiated by the live Worker, scoped to one Session.
     default_model = ""
     supported_models: list[str] = []
     effort_values: list[str] = []

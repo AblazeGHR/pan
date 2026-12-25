@@ -594,6 +594,11 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             Enable native Terminal TUI control (same persistent agent)
           </label>
         )}
+        {adapter === 'agy' && selectedAdapterAvailable && (
+          <p className="-mt-2 text-[11px] leading-snug text-text-secondary">
+            Open Session settings after creating this Session to connect AGY and choose account-available settings.
+          </p>
+        )}
         {cliStatusError && (
           <p className="-mt-2 text-[11px] leading-snug text-danger">
             Unable to check adapter availability: {cliStatusError}. Check the Pan backend connection and try again.

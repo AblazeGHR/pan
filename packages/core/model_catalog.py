@@ -90,7 +90,7 @@ def adapter_catalog(adapter):
     execution_modes = _strings(_literal(adapter, "execution_modes"))
     if execution_modes is not None:
         execution_modes = [mode for mode in execution_modes if mode != "oneshot"]
-    return {
+    catalog = {
         "adapter": name,
         "models": rows,
         "modelList": {"status": "cached" if cached is not None else "declared" if models is not None else "unknown",
@@ -103,3 +103,13 @@ def adapter_catalog(adapter):
         "executionModes": _field(execution_modes, "adapter.execution_modes"),
         "capabilities": capabilities,
     }
+    if _literal(adapter, "session_config_options") is True:
+        catalog["modelList"].update(status="unknown", source="ACP Session settings", origin="session")
+        catalog["defaultModel"] = _field(scope="session")
+        catalog["adapterEffortValues"] = _field(scope="session")
+        catalog["supportedSettings"] = _field(scope="session")
+        catalog["sessionSettings"] = {
+            "status": "connection_required",
+            "hint": "Open Session settings in Pan to read the runtime's options and current values.",
+        }
+    return catalog

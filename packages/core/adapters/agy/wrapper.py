@@ -17,6 +17,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 from packages.core.adapters.agy.adapter import MCP_ENV
+from packages.core.adapters.agy.config_options import config_options, find_option
 from packages.core.platform.process import ProcessOwnerError, default_process_owner
 
 
@@ -44,6 +45,8 @@ class RpcError(Exception):
         message = message.lower() if isinstance(message, str) else ""
         if self.code == -32000 or "authentication required" in message:
             detail = "sign-in required. Run agy login in a terminal on the Pan host, then restart this Session."
+        elif self.code == -32800:
+            detail = "the official CLI confirmed cancellation."
         elif self.code == -32002:
             detail = "the saved session is unavailable in the official CLI."
         elif self.code == 429 or any(
@@ -206,6 +209,41 @@ class Bridge:
         self.failure = ""
         self.permissions: dict[str, tuple[int | str, dict, float]] = {}
         self.permission_ids: set[int | str] = set()
+        self.active = False
+        self.capabilities = {}
+        self.config_connection = ""
+        self.config_revision = 0
+        self.config_phase = "unopened"
+        self.config_options = []
+        self.setup_update = None
+        self.config_request = None
+        self.config_cancelled = False
+        self.cleanup_unconfirmed = False
+
+    def _publish_config(self, phase: str, options: list[dict], error="") -> None:
+        self.config_revision += 1
+        self.config_phase, self.config_options = phase, options
+        emit({"type": "agy.config", "session_id": self.session_id, "status": phase,
+              "connectionId": self.config_connection, "revision": self.config_revision,
+              "options": options, "error": error})
+
+    def _update(self, frame: dict, turn: Turn | None = None) -> None:
+        params = frame.get("params")
+        if not self.session_id or not isinstance(params, dict) or params.get("sessionId") != self.session_id:
+            return
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        if update.get("sessionUpdate") == "config_option_update":
+            if not self.active:
+                self.setup_update = update
+                return
+            try:
+                self._publish_config("ready", config_options(update.get("configOptions")))
+            except ValueError:
+                self._publish_config("error", [], "AGY sent invalid Session settings.")
+        elif turn is not None:
+            turn.update(update)
 
     def _resolve_permission(self, token: str, decision: str) -> None:
         rpc_id, options, _ = self.permissions.pop(token)
@@ -292,11 +330,19 @@ class Bridge:
                             self._resolve_permission(token, "cancel")
                         self.connection.send(method="session/cancel", params={"sessionId": self.session_id})
                         deadline = min(deadline, monotonic() + CANCEL_TIMEOUT)
+                if (frame.get("type") == "agy.settings_cancel" and self.config_request is not None
+                        and frame.get("requestId") == self.config_request and not self.config_cancelled):
+                    self.connection.send(method="$/cancel_request", params={"requestId": request_id})
+                    self.config_cancelled = True
+                    deadline = min(deadline, monotonic() + CANCEL_TIMEOUT)
                 if frame.get("type") == "permission_response":
                     token = frame.get("request_id")
                     decision = frame.get("decision")
                     if isinstance(token, str) and token in self.permissions and decision in ("accept", "decline"):
                         self._resolve_permission(token, decision)
+                if frame.get("type") == "agy.settings":
+                    emit({"type": "agy.config_receipt", "requestId": frame.get("requestId"),
+                          "outcome": "rejected", "error": "AGY is busy."})
                 if "text" in frame:
                     raise TransportError("Pan sent another AGY prompt before the active turn finished.")
                 continue
@@ -307,12 +353,8 @@ class Bridge:
             if isinstance(frame.get("method"), str):
                 if type(frame.get("id")) in (str, int):
                     self._handle_server_call(frame, turn)
-                elif frame["method"] == "session/update" and turn is not None:
-                    params = frame.get("params")
-                    if isinstance(params, dict) and params.get("sessionId") == self.session_id:
-                        update = params.get("update")
-                        if isinstance(update, dict):
-                            turn.update(update)
+                elif frame["method"] == "session/update":
+                    self._update(frame, turn)
                 continue
             if type(frame.get("id")) is not int or frame["id"] != request_id:
                 continue
@@ -322,8 +364,9 @@ class Bridge:
                 return frame["result"]
             raise TransportError(f"Invalid AGY ACP response to {method}.")
 
-    def _open(self) -> None:
+    def _connect(self) -> None:
         self.connection = Connection(self.command, self.inbox)
+        self.config_connection = uuid4().hex
         init = self._rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {},
                                         "clientInfo": {"name": "pan", "version": "1"}})
         if type(init.get("protocolVersion")) is not int or init["protocolVersion"] != 1:
@@ -335,13 +378,29 @@ class Bridge:
         if (any(server.get("type") == "http" for server in self.servers)
                 and (not isinstance(mcp_capabilities, dict) or mcp_capabilities.get("http") is not True)):
             raise TransportError("This AGY runtime does not advertise HTTP MCP support.")
+        self.capabilities = capabilities
+
+    def _advertises(self, name: str) -> bool:
+        capabilities = self.capabilities.get("sessionCapabilities")
+        return isinstance(capabilities, dict) and isinstance(capabilities.get(name), dict)
+
+    def _check_setup_cancelled(self) -> None:
+        if self.config_cancelled:
+            raise RpcError("Session settings", {"code": -32800})
+
+    def _open(self, initial: dict | None = None) -> None:
+        if self.connection is None:
+            self._connect()
+        self._check_setup_cancelled()
+        self.setup_update = None
         params = {"cwd": str(Path.cwd()), "mcpServers": self.servers}
+        if initial is not None and self._advertises("options"):
+            params["configOptions"] = [initial]
         if self.session_id:
             params["sessionId"] = self.session_id
-            session_capabilities = capabilities.get("sessionCapabilities")
-            if isinstance(session_capabilities, dict) and isinstance(session_capabilities.get("resume"), dict):
+            if self._advertises("resume"):
                 result = self._rpc("session/resume", params)
-            elif capabilities.get("loadSession") is True:
+            elif self.capabilities.get("loadSession") is True:
                 result = self._rpc("session/load", params)
             else:
                 raise TransportError("This AGY runtime does not support reopening the saved ACP session.")
@@ -353,13 +412,117 @@ class Bridge:
             if not isinstance(session_id, str) or not session_id.strip():
                 raise TransportError("AGY did not return a valid session ID.")
             self.session_id = session_id
-        if self.session_id:
-            emit({"type": "system", "subtype": "init", "session_id": self.session_id})
+        else:
+            return
+        self.active = True
+        emit({"type": "system", "subtype": "init", "session_id": self.session_id})
+        raw = result.get("configOptions", (self.setup_update or {}).get("configOptions", []))
+        try:
+            self._publish_config("ready", config_options(raw))
+        except ValueError:
+            self._publish_config("error", [], "AGY returned invalid Session settings.")
 
     def _close(self) -> None:
+        self.active = False
+        self.capabilities = {}
         if self.connection is not None:
             connection, self.connection = self.connection, None
-            connection.close()
+            try:
+                connection.close()
+            except TransportError:
+                self.cleanup_unconfirmed = True
+                raise
+
+    def _fail_connection(self, error: str) -> None:
+        self.failure = error
+        self.permissions.clear()
+        try:
+            self._close()
+        except TransportError as exc:
+            self.failure += f" {exc}"
+        self._publish_config("error", [], self.failure)
+
+    def _prepare_config(self) -> None:
+        if self.cleanup_unconfirmed:
+            raise TransportError(self.failure)
+        if self.active and self.config_phase == "ready":
+            return
+        if self.active:
+            self._close()
+        self.failure = ""
+        if self.connection is None:
+            self._connect()
+        self._check_setup_cancelled()
+        if self._advertises("options"):
+            if self.config_phase == "preview":
+                return
+            params = {"cwd": str(Path.cwd())}
+            if self.session_id:
+                if not (self._advertises("resume") or self.capabilities.get("loadSession") is True):
+                    raise TransportError("This AGY runtime does not support reopening the saved ACP session.")
+                params["sessionId"] = self.session_id
+            result = self._rpc("session/options", params)
+            self._publish_config("preview", config_options(result.get("configOptions")))
+        else:
+            self._open()
+            if self.config_phase != "ready":
+                raise TransportError("AGY returned invalid Session settings.")
+
+    def _set_config(self, request: dict) -> tuple[str, str]:
+        if (request.get("connectionId") != self.config_connection
+                or request.get("revision") != self.config_revision
+                or self.config_phase not in ("ready", "preview")):
+            return "rejected", "AGY settings changed. Choose again from the current options."
+        key, value = request.get("configId"), request.get("value")
+        option = find_option(self.config_options, key)
+        if not option or not any(choice["value"] == value for choice in option["options"]):
+            return "rejected", "That value is unavailable for this AGY Session."
+        params = {"configId": key, "value": value}
+        if self.active:
+            result = self._rpc("session/set_config_option", {"sessionId": self.session_id, **params})
+            self._publish_config("ready", config_options(result.get("configOptions")))
+        else:
+            self._open(initial=params)
+            if self.config_phase != "ready":
+                raise TransportError("AGY returned invalid Session settings.")
+        current = find_option(self.config_options, key)
+        if current is None or current["currentValue"] != value:
+            return "rejected", "AGY did not apply the requested value. Showing the values it returned."
+        return "confirmed", ""
+
+    def _configure(self, request: dict) -> None:
+        self.config_request = request.get("requestId")
+        self.config_cancelled = self.cancel_requested = False
+        opening = request.get("action") == "open"
+        outcome, error = "confirmed", ""
+        try:
+            if opening:
+                self._prepare_config()
+            else:
+                outcome, error = self._set_config(request)
+        except RpcError as exc:
+            error = str(exc)
+            outcome = "cancelled" if exc.code == -32800 else "rejected"
+            if exc.code in (-32000, -32002) or (opening and outcome != "cancelled"):
+                self._fail_connection(error)
+            elif outcome == "cancelled" and not self.active and self.config_phase != "preview":
+                try:
+                    self._close()
+                except TransportError as stop_error:
+                    error = self.failure = str(stop_error)
+                    outcome = "unknown"
+                    self._publish_config("error", [], error)
+        except (TransportError, ValueError, OSError, ProcessOwnerError) as exc:
+            outcome = "unknown"
+            error = (str(exc) if isinstance(exc, (TransportError, ValueError))
+                     else "Unable to launch or supervise the official AGY CLI.")
+            self._fail_connection(f"{error} The settings request was not confirmed.")
+            error = self.failure
+        finally:
+            emit({"type": "agy.config_receipt", "requestId": self.config_request,
+                  "outcome": outcome, "error": error})
+            self.config_request = None
+            self.config_cancelled = False
 
     def _turn(self, text: str) -> None:
         turn = Turn()
@@ -370,7 +533,7 @@ class Bridge:
         if not error:
             prompting = False
             try:
-                if self.connection is None:
+                if not self.active:
                     self._open()
                 if self.cancel_requested:
                     reason = "cancelled"
@@ -396,11 +559,8 @@ class Bridge:
                     error = f"{error} The prompt outcome is unconfirmed."
                 self.failure = error
             if self.failure:
-                self.permissions.clear()
-                try:
-                    self._close()
-                except TransportError as exc:
-                    error = self.failure = f"{error} {exc}"
+                self._fail_connection(error)
+                error = self.failure
             else:
                 try:
                     for token in list(self.permissions):
@@ -427,15 +587,15 @@ class Bridge:
                         break
                     if isinstance(frame.get("text"), str):
                         self._turn(frame["text"])
+                    elif frame.get("type") == "agy.settings":
+                        self._configure(frame)
                 elif source is self.connection:
-                    if frame is None:
-                        self.failure = "AGY ACP connection closed. Restart this Session to reconnect."
-                        try:
-                            self._close()
-                        except TransportError as exc:
-                            self.failure += f" {exc}"
+                    if frame is None or frame.get("jsonrpc") != "2.0":
+                        self._fail_connection("AGY ACP connection closed or received invalid data. Reconnect AGY settings or restart this Session.")
                     elif isinstance(frame.get("method"), str) and type(frame.get("id")) in (int, str):
                         self._handle_server_call(frame, None)
+                    elif frame.get("method") == "session/update":
+                        self._update(frame)
         except WorkerClosed:
             pass
         finally:

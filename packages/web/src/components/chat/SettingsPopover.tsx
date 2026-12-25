@@ -19,12 +19,15 @@ import { platformLabel } from '@/utils/platformCapabilities';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useTakeoverReadiness } from '@/hooks/useTakeoverReadiness';
 import { useTerminalTuiEntry, terminalTuiTitle } from '@/hooks/useTerminalTuiEntry';
+import type { useAgySettings } from '@/hooks/useAgySettings';
+import { AgySessionSettings } from '@/components/chat/AgySessionSettings';
 import { ArrowUp, Loader2, TerminalSquare } from 'lucide-react';
 
 interface SettingsPopoverProps {
   open: boolean;
   onClose: () => void;
   anchorRef?: RefObject<HTMLElement | null>;
+  agySettings?: ReturnType<typeof useAgySettings>;
 }
 
 function supportsSetting(config: AdapterConfig | null, name: string): boolean {
@@ -60,7 +63,7 @@ function pickSettings(session: Session): SessionSettingPatch {
  * never covers the textarea). Compact replacement for the old right-side
  * SettingsPanel: model / permission mode / thinking+effort / worker actions.
  */
-export function SettingsPopover({ open, onClose, anchorRef }: SettingsPopoverProps) {
+export function SettingsPopover({ open, onClose, anchorRef, agySettings }: SettingsPopoverProps) {
   const session = useCurrentSession();
   const takeoverReadiness = useTakeoverReadiness(session);
   const { isMobile } = useMediaQuery();
@@ -307,7 +310,7 @@ export function SettingsPopover({ open, onClose, anchorRef }: SettingsPopoverPro
     };
   }, [open, onClose]);
 
-  if (!open || !session || !config) return null;
+  if (!open || !session || (!config && session.adapter !== 'agy')) return null;
 
   // Prefer the on-demand full session when loaded; fall back to the store's
   // (summary) session for id / workerStatus etc.
@@ -319,16 +322,16 @@ export function SettingsPopover({ open, onClose, anchorRef }: SettingsPopoverPro
     ? { ...detailSession, ...pickSettings(session) }
     : session;
 
-  const models = config.models || [];
-  const currentModel = s.model || config.defaultModel;
+  const models = config?.models || [];
+  const currentModel = s.model || config?.defaultModel || '';
   const modelOptions = models.includes(currentModel) ? models : [currentModel, ...models];
-  const modes = config.permissionModes || [];
+  const modes = config?.permissionModes || [];
   const showMode = supportsSetting(config, 'permissionMode');
   const showThinking = supportsSetting(config, 'thinking');
   const showEffort =
     supportsSetting(config, 'effort') && (!showThinking || !!s.alwaysThinkingEnabled);
-  const modelEfforts = config.modelEfforts?.[currentModel];
-  const effortValues = modelEfforts ? ['', ...modelEfforts] : config.effortValues || [];
+  const modelEfforts = config?.modelEfforts?.[currentModel];
+  const effortValues = modelEfforts ? ['', ...modelEfforts] : config?.effortValues || [];
   // opencode's effort list starts with "" (unset sentinel); filter it out so
   // the dropdown never renders a blank <option>, and surface it as a clear
   // "默认" placeholder instead.
@@ -343,7 +346,7 @@ export function SettingsPopover({ open, onClose, anchorRef }: SettingsPopoverPro
   // Output Mode selector is shown only when the adapter exposes more than one
   // execution mode (e.g. cbc: ["stream","oneshot"]). Single-mode adapters
   // (kimi/opencode: ["stream"]) never render it — they cannot switch.
-  const execModes = (config.executionModes || ['stream']).filter(mode => mode !== 'oneshot');
+  const execModes = (config?.executionModes || ['stream']).filter(mode => mode !== 'oneshot');
   const showOutputMode = execModes.length > 1 && !(s.adapter === 'cbc' && s.nativeControl);
   const currentOutputMode =
     s.outputMode ?? (execModes.includes('stream') ? 'stream' : execModes[0]);
@@ -386,22 +389,23 @@ export function SettingsPopover({ open, onClose, anchorRef }: SettingsPopoverPro
         </div>
       )}
       {/* Model — ModelSelect 支持关键字过滤（opencode 几十上百个模型时可快速检索） */}
-      <div>
+      {s.adapter === 'agy' && agySettings && <AgySessionSettings state={agySettings} />}
+      {s.adapter !== 'agy' && <div>
         <label className="block text-xs text-text-secondary mb-1">Model</label>
         <ModelSelect
           value={currentModel}
           options={modelOptions}
-          multipliers={config.modelCreditMultipliers}
+          multipliers={config?.modelCreditMultipliers}
           onChange={(v) => applySetting('model', v)}
         />
-      </div>
+      </div>}
 
       {/* Permission Mode */}
       {showMode && (
         <div>
           <label className="block text-xs text-text-secondary mb-1">Permission Mode</label>
           <select
-            value={s.permissionMode || config.defaultPermissionMode}
+            value={s.permissionMode || config?.defaultPermissionMode}
             onChange={(e) => applySetting('permissionMode', e.target.value)}
             className="w-full rounded border border-border-default bg-bg-tertiary px-2 py-1 text-xs text-text-primary"
           >

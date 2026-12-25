@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from threading import Event, Lock, Thread
 
 
 if sys.argv[1:] == ["acp", "--help"]:
@@ -16,6 +17,10 @@ assert not {"GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"
 assert Path.home() == root / "home"
 assert "PAN_AGY_MCP_SERVERS" not in os.environ
 session_id = "synthetic-provider-session"
+settings_file = root / "settings.json"
+settings_lock = Lock()
+config_pending = None
+output_lock = Lock()
 
 
 def record(**event):
@@ -24,7 +29,8 @@ def record(**event):
 
 
 def send(**wire):
-    print(json.dumps({"jsonrpc": "2.0", **wire}), flush=True)
+    with output_lock:
+        print(json.dumps({"jsonrpc": "2.0", **wire}), flush=True)
 
 
 def update(kind, **fields):
@@ -37,6 +43,70 @@ def chunk(text):
     update("agent_message_chunk", content={"type": "text", "text": text})
 
 
+def settings():
+    return json.loads(settings_file.read_text()) if settings_file.exists() else {
+        "model": "fixture-small", "thought_level": "quick", "mode": "default",
+    }
+
+
+def options():
+    if (root / "no-options").exists():
+        return []
+    current = settings()
+    efforts = {
+        "fixture-small": [("quick", "Quick"), ("balanced", "Balanced")],
+        "fixture-large": [("deep", "Deep"), ("max", "Max")],
+    }
+
+    def selector(key, name, values):
+        return {"id": key, "type": "select", "name": name, "currentValue": current[key],
+                "options": [{"value": value, "name": label} for value, label in values]}
+
+    rows = [selector("model", "Fixture Model", [
+        ("fixture-small", "Fixture Small"), ("fixture-large", "Fixture Large"),
+        ("fixture-fixed", "Fixture Fixed"),
+    ])]
+    if current["model"] in efforts:
+        rows.append(selector("thought_level", "Fixture Effort", efforts[current["model"]]))
+    rows.append(selector("mode", "Fixture Mode", [
+        ("default", "Default"), ("plan", "Plan"), ("accept-edits", "Accept edits"),
+    ]))
+    return rows
+
+
+def apply_choice(choice):
+    current = settings()
+    key, value = choice["configId"], choice["value"]
+    valid = next((entry for entry in options() if entry["id"] == key), None)
+    if valid and value in [entry["value"] for entry in valid["options"]]:
+        current[key] = value
+        if key == "model":
+            current["thought_level"] = "quick" if value == "fixture-small" else "deep"
+        settings_file.write_text(json.dumps(current))
+
+
+def complete_config(request, params):
+    if params["value"] == "accept-edits":
+        send(id=request, error={"code": 403, "message": "Permission denied",
+                               "data": {"syntheticSensitiveValue": "must-stay-in-runtime"}})
+    elif (root / "invalid-config-reply").exists():
+        send(id=request, result={"configOptions": {}})
+    else:
+        apply_choice(params)
+        send(id=request, result={"configOptions": options()})
+
+
+def delayed_config(request, params, cancel):
+    global config_pending
+    while not cancel.wait(0.025):
+        if (root / "release-config").exists():
+            with settings_lock:
+                if config_pending and config_pending[0] == request:
+                    config_pending = None
+                    complete_config(request, params)
+            return
+
+
 record(event="started")
 prompt = None
 for line in sys.stdin:
@@ -47,27 +117,56 @@ for line in sys.stdin:
     if method == "initialize":
         assert params["protocolVersion"] == 1
         assert params["clientCapabilities"] == {}
+        caps = {"resume": {}} if (root / "resume").exists() else {}
+        if (root / "preview-options").exists():
+            caps["options"] = {}
         send(id=request, result={"protocolVersion": 1, "agentCapabilities": {
             "loadSession": not (root / "no-load").exists(),
             "mcpCapabilities": {"http": True},
-            "sessionCapabilities": {"resume": {}} if (root / "resume").exists() else {},
+            "sessionCapabilities": caps,
         }})
-    elif method == "session/new":
+    elif method == "session/options":
+        assert (root / "preview-options").exists()
+        assert "mcpServers" not in params and params["cwd"] == str(Path.cwd())
+        assert params.get("sessionId", session_id) == session_id
+        send(id=request, result={"configOptions": options()})
+    elif method in {"session/new", "session/load", "session/resume"}:
         assert params["cwd"] == str(Path.cwd())
+        assert method == "session/new" or params["sessionId"] == session_id
+        if not (root / "preview-options").exists():
+            assert "configOptions" not in params
         if (root / "needs-login").exists():
             send(id=request, error={"code": -32000, "message": "Authentication required",
                                    "data": {"syntheticSensitiveValue": "must-stay-in-runtime"}})
-        else:
-            send(id=request, result={"sessionId": session_id})
-    elif method in {"session/load", "session/resume"}:
-        assert params["sessionId"] == session_id
-        assert params["cwd"] == str(Path.cwd())
-        if (root / "load-fails").exists():
+        elif method != "session/new" and (root / "load-fails").exists():
             send(id=request, error={"code": -32002, "message": "Session not found"})
         else:
+            for choice in params.get("configOptions", []):
+                apply_choice(choice)
             if method == "session/load":
                 chunk("historical replay")
-            send(id=request, result={})
+            result = {"configOptions": options()}
+            if method == "session/new":
+                result["sessionId"] = session_id
+            send(id=request, result=result)
+    elif method == "session/set_config_option":
+        assert prompt is None
+        assert params["sessionId"] == session_id
+        if (root / "hold-config").exists():
+            with settings_lock:
+                assert config_pending is None
+                cancel = Event()
+                config_pending = (request, cancel)
+                Thread(target=delayed_config, args=(request, params, cancel), daemon=True).start()
+        else:
+            complete_config(request, params)
+    elif method == "$/cancel_request":
+        with settings_lock:
+            assert config_pending and params == {"requestId": config_pending[0]} and request is None
+            request, cancel = config_pending
+            cancel.set()
+            config_pending = None
+        send(id=request, error={"code": -32800, "message": "Request cancelled"})
     elif method == "session/prompt":
         assert prompt is None
         assert params["sessionId"] == session_id
@@ -78,6 +177,11 @@ for line in sys.stdin:
         elif text == "disconnect":
             chunk("partial")
             raise SystemExit(7)
+        elif text == "settings-event":
+            apply_choice({"configId": "mode", "value": "plan"})
+            update("config_option_update", configOptions=options())
+            chunk("pushed settings")
+            send(id=prompt, result={"stopReason": "end_turn"})
         elif text in {"approve", "deny", "cancel"}:
             chunk("live ")
             update("agent_thought_chunk", content={"type": "text", "text": "thinking"})

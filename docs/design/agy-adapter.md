@@ -27,7 +27,7 @@ Windows 使用 Job Object，POSIX 使用独立进程组。探测、位置解析�
 [Google ACP 客户端配置](https://antigravity.google/docs/ide/extensions/acp/) ·
 [Google CLI 命令参考](https://antigravity.google/docs/cli/reference/)
 
-第一次发送时协商 ACP v1，再用 Session 工作目录创建会话。Pan 只绑定官方返回的
+用户打开 AGY 设置或第一次发送时协商 ACP v1，再按 Session 工作目录准备会话。Pan 只绑定官方返回的
 `sessionId`。同一 Worker 后续发送复用该 ID。Worker 重开时，优先使用握手公告的
 `session/resume`，否则在公告支持时使用 `session/load`。加载期间同步回来的原始历史
 不会重复追加到 Pan 历史。恢复被拒绝时保留原 ID，并显示错误。
@@ -35,8 +35,8 @@ Windows 使用 Job Object，POSIX 使用独立进程组。探测、位置解析�
 每个 prompt 有一个独立的 JSON-RPC（JSON Remote Procedure Call）请求。Pan 流式呈现
 文本、思考和工具状态，同一内容块在终态前合并落盘。ACP 的 `end_turn` 映射为成功，
 `cancelled` 映射为取消，拒绝、限额、超时及断连均进入可见的错误终态。部分输出仍可查看。
-如果连接断开或 prompt 结局未确认，当前桥接拒绝继续向 CLI 投递，用户可在 Pan 重启
-Session 后从同一个官方 ID 继续。已交接的 prompt 不会自动重发。Pan 按正式取消接口发
+如果连接断开或 prompt 结局未确认，当前桥接停止向旧连接投递。用户可以在设置中重新连接
+或重启 Session，从同一个官方 ID 继续。已交接的 prompt 不会自动重发。Pan 按正式取消接口发
 `session/cancel`，以 prompt 的正式返回确认取消。
 [ACP v1 规范](https://agentclientprotocol.com/protocol/v1/overview) ·
 [会话建立与恢复](https://agentclientprotocol.com/protocol/v1/session-setup)
@@ -48,8 +48,7 @@ Session 后从同一个官方 ID 继续。已交接的 prompt 不会自动重发
   `reject_once`，缺少该选项时回复 `cancelled`。取消回合、审批到期或请求无法明确呈现时取消权限请求。
 - CLI 可以根据自身已有规则直接允许或拒绝操作。Pan 不声明 ACP 文件系统或终端能力，
   也不会代为读写文件或执行命令。对其它客户端请求返回协议的 method not found。
-- 模型、思考档位和 CLI 默认权限沿用官方运行时。Pan 不显示这些设置的选择器。
-  普通消息和 Pan 的文本路径提示可用。ACP 原生内联媒体、表单、Steer（回合内追加指令）、
+- 普通消息和 Pan 的文本路径提示可用。ACP 原生内联媒体、表单、Steer（回合内追加指令）、
   原生历史导入、分叉、接管和用量统计当前无 Pan 入口。
 - 已配置的 Pan MCP（Model Context Protocol，模型上下文协议）描述符可随建立或恢复发送。
   标准输入输出 MCP 使用 ACP 基础类型，Streamable HTTP 需要握手公告。每个外部
@@ -60,6 +59,26 @@ Session 后从同一个官方 ID 继续。已交接的 prompt 不会自动重发
 的 `4d2733921c2959dc5d22c777af67ee37f394c706`，未引入协议库。
 Windows 的 AGY 1.6.4 可用性验证限于 CLI 版本、帮助和 MA 的无凭据 ACP 初始化。
 Pan 端到端验证使用合成 ACP 子进程和临时数据目录。
+
+## 会话设置
+
+在聊天输入区打开 **Session settings → Open AGY settings**。连接前的界面只读 Pan 快照。
+选项来自当前官方会话发布的 `model`、`thought_level`（Effort，推理档位）和 `mode`。
+AGY 1.6.4 的无凭据握手未公告 `sessionCapabilities.options`，因此显式连接后创建或恢复
+官方会话并读取选项。公告该能力的版本可先预览选项，用户选择后才用选中的初始值建立会话。
+
+设置面板和 Effort 快捷键使用同一条官方回执路径。设置回执或 `config_option_update`
+以完整快照替换选项。切换模型可以修改或移除 Effort 选项。模式只显示官方实际发布的值，
+切换需用户确认，后续工具审批仍由既有 ACP 权限卡处理。
+
+待处理请求绑定 Worker、代际、ACP 连接和选项版本。期间聊天继续入队，设置请求收尾后
+按正常顺序投递。取消使用 ACP 请求取消通知，结果由官方回执确认。如果无法确认，用户可重新
+连接并读取实际状态。设置连接过程不发送 prompt。对已有启动词或积压任务的全新离线会话，
+先走普通启动入口，以免打开设置触发原有任务。登录仍通过官方 CLI 的 `agy login` 处理。
+适配器级目录标明选项由 Session 运行时提供，不扫描账号级模型列表。
+[Google Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/) ·
+[ACP v1 会话设置](https://agentclientprotocol.com/protocol/v1/session-config-options) ·
+[ACP v1 请求取消](https://agentclientprotocol.com/protocol/v1/cancellation)
 
 ## 自动化验证
 

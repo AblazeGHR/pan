@@ -11503,6 +11503,7 @@ async def api_adapter_config(adapter: str = "cbc"):
         "permissionModes": a.permission_modes,
         "defaultPermissionMode": a.default_permission_mode,
         "supportedSettings": getattr(a, "supported_settings", ["model", "permissionMode", "thinking", "effort"]),
+        **({"sessionConfigOptions": True} if getattr(a, "session_config_options", False) else {}),
         "executionModes": [mode for mode in a.execution_modes if mode != "oneshot"],
     }
 
@@ -14604,6 +14605,23 @@ async def api_session_interrupt(session_id: str):
     if result is None:
         return {"workerId": None, "sessionId": session_id, "status": "offline"}
     return {"workerId": result.worker_id, "sessionId": session_id, "status": "interrupted"}
+
+
+@app.get("/api/sessions/{session_id}/agy-settings")
+async def api_agy_settings(session_id: str):
+    if is_agent():
+        raise HTTPException(403, "AGY settings are available to the Pan user.")
+    s = _summary_session_get(session_id)
+    if s is None or s.adapter != "agy":
+        raise HTTPException(404, "AGY Session not found.")
+    return worker.agy_settings_snapshot(session_id)
+
+
+@app.post("/api/sessions/{session_id}/agy-settings")
+async def api_update_agy_settings(session_id: str, data: dict):
+    if is_agent():
+        raise HTTPException(403, "AGY settings are available to the Pan user.")
+    return await worker.agy_settings_command(session_id, data)
 
 
 @app.post("/api/worker/{worker_id}/control")

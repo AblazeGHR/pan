@@ -25,6 +25,7 @@ import { fromDraft, toDraft } from '@/stores/composerDraftCodec';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { SendQueuePanel } from '@/components/chat/SendQueuePanel';
 import { SettingsPopover } from '@/components/chat/SettingsPopover';
+import { useAgySettings } from '@/hooks/useAgySettings';
 import { ModelSelect } from '@/components/ui/ModelSelect';
 import { ServerAttachmentPicker } from './ServerAttachmentPicker';
 import { Modal } from '@/components/ui/Modal';
@@ -875,6 +876,7 @@ export function InputRow() {
   }, [queueEditActive]);
 
   // ── Adapter settings ──
+  const agySettings = useAgySettings(currentSession?.adapter === 'agy' ? currentSessionId ?? undefined : undefined);
   const config = useAdapterStore((s) => s.getConfig());
   const steerCapability = useAdapterStore((s) => s.adapters.find(a => a.name === currentSession?.adapter)?.supportsSteer);
   const loadConfig = useAdapterStore((s) => s.loadConfig);
@@ -1989,6 +1991,17 @@ export function InputRow() {
     const nextEffort = (sessionId: string, direction: EffortStepDirection): string | null => {
       const store = useSessionStore.getState();
       const select = effortSelectRef.current;
+      if (currentSession?.adapter === 'agy') {
+        const snapshot = agySettings.snapshot;
+        if (sessionId !== currentSessionId || store.currentSessionId !== sessionId ||
+            queueEditActive || agySettings.isPending() || snapshot?.turnBusy ||
+            (snapshot?.status !== 'ready' && snapshot?.status !== 'preview') ||
+            !settingsButtonRef.current?.isConnected ||
+            settingsButtonRef.current.closest('[hidden], [inert]')) return null;
+        const option = snapshot.options.find((entry) => entry.id === 'thought_level');
+        const current = option?.options.findIndex((entry) => entry.value === option.currentValue) ?? -1;
+        return current < 0 ? null : option?.options[current + direction]?.value ?? null;
+      }
       if (
         sessionId !== currentSessionId || store.currentSessionId !== sessionId ||
         !currentSession || store.sessions.find((session) => session.id === sessionId) !== currentSession ||
@@ -2012,7 +2025,11 @@ export function InputRow() {
       step: (sessionId, direction) => {
         const next = nextEffort(sessionId, direction);
         if (next === null) return false;
-        void applySetting('effort', next);
+        if (currentSession?.adapter === 'agy') {
+          void agySettings.command({ configId: 'thought_level', value: next }, (error) => showToast(error, 'error'));
+        } else {
+          void applySetting('effort', next);
+        }
         return true;
       },
     });
@@ -2263,6 +2280,7 @@ export function InputRow() {
                     anchorRef={settingsButtonRef}
                     open={settingsOpen}
                     onClose={() => setSettingsOpen(false)}
+                    agySettings={currentSession.adapter === 'agy' ? agySettings : undefined}
                   />
                 </div>
                 <div className="relative">

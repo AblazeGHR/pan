@@ -32,16 +32,51 @@ try {
   expect(created.adapter).toBe('agy');
   const input = page.getByRole('textbox', { name: '消息输入框' });
   await input.fill('approve');
+  const settingsButton = page.getByRole('button', { name: 'Session settings', exact: true });
+  await settingsButton.click();
+  const settings = page.getByRole('region', { name: 'AGY session settings' });
+  await settings.getByRole('button', { name: 'Open AGY settings', exact: true }).click();
+  const model = settings.getByLabel('Model', { exact: true });
+  const effort = settings.getByLabel('Effort', { exact: true });
+  const mode = settings.getByLabel('Mode', { exact: true });
+  await expect(model).toHaveValue('fixture-small');
+  await expect(effort).toHaveValue('quick');
+  await model.selectOption('fixture-large');
+  await expect(model).toHaveValue('fixture-large');
+  await expect(effort).toHaveValue('deep');
+  await expect(effort.getByRole('option', { name: 'Quick', exact: true })).toHaveCount(0);
+  await input.click();
+  await input.press('Alt+Period');
+  await settingsButton.click();
+  await expect(effort).toHaveValue('max');
+  page.once('dialog', (dialog) => void dialog.accept());
+  await mode.selectOption('accept-edits');
+  await expect(settings.getByText(/denied access/)).toBeVisible();
+  await expect(mode).toHaveValue('default');
+  page.once('dialog', (dialog) => void dialog.accept());
+  await mode.selectOption('plan');
+  await expect(mode).toHaveValue('plan');
+  await settingsButton.click();
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByText('AGY requests permission', { exact: true })).toBeVisible({ timeout: 12000 });
   await expect(page.getByText('live', { exact: true }).first()).toBeVisible();
   await page.getByRole('button', { name: 'Allow', exact: true }).click();
   await expect(page.getByText('once', { exact: true }).first()).toBeVisible();
   await expect(page.getByText('AGY requests permission', { exact: true })).toHaveCount(0);
+  await input.fill('disconnect');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText(/prompt outcome is unconfirmed/).first()).toBeVisible();
+  await settingsButton.click();
+  await settings.getByRole('button', { name: 'Reconnect AGY settings', exact: true }).click();
+  await expect(model).toHaveValue('fixture-large');
+  await expect(effort).toHaveValue('max');
+  await expect(mode).toHaveValue('plan');
   console.log(JSON.stringify({
     launch: executablePath ? 'explicit-chrome' : 'playwright-headless-shell',
     browser: browser.version(), adapter: created.adapter, createClick: true,
+    modelChanged: true, effortShortcut: true, modeDeniedThenConfirmed: true,
     sendClick: true, liveTextBeforeApproval: true, approvalClick: true, finalVisible: true,
+    recoveredSettings: true,
   }));
 } finally {
   await browser.close();
