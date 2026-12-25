@@ -145,6 +145,8 @@ class AgyAdapter:
             return b'{"type":"interrupt"}'
         if control.get("type") == "permission_response":
             return json.dumps({key: control[key] for key in ("type", "request_id", "decision")}).encode()
+        if control.get("type") == "elicitation_response":
+            return json.dumps({key: control.get(key) for key in ("type", "request_id", "action", "content")}).encode()
         raise ValueError("Unsupported AGY control")
 
     def parse_event(self, line: str) -> dict | None:

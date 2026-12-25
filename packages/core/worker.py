@@ -243,6 +243,7 @@ class Worker:
     # AGY session options and receipts belong to this exact wrapper process.
     _agy_config: dict | None = None
     _agy_config_request: tuple[str, asyncio.Future] | None = None
+    _agy_usage: dict | None = None
     # Separate from status/held and the user's durable queue_paused setting.
     # Switching/unknown ownership blocks only new handoffs and Pan controls.
     native_control_mode: str = "pan"
@@ -2513,6 +2514,7 @@ _PENDING_INTERACTION_TYPES = frozenset({
     "approval.request",
     "codex.user_input",
     "codex.elicitation",
+    "agy.elicitation",
     "codex.terminal_interaction",
 })
 
@@ -2521,7 +2523,7 @@ def _interaction_key(event: dict) -> str | None:
     """Return a stable key for a native interactive event."""
     event_type = event.get("type")
     if event_type in {
-        "approval.request", "codex.user_input", "codex.elicitation",
+        "approval.request", "codex.user_input", "codex.elicitation", "agy.elicitation",
     }:
         request_id = event.get("request_id")
         return f"request:{request_id}" if request_id is not None else None
@@ -2591,7 +2593,7 @@ def _update_pending_interactions(w: Worker, event: dict) -> dict | None:
         if request_id is not None:
             w.pending_interactions.pop(f"request:{request_id}", None)
         return None
-    if event_type in ("claude.permission_resolved", "approval.resolved"):
+    if event_type in ("claude.permission_resolved", "approval.resolved", "agy.elicitation_resolved"):
         request_id = event.get("request_id")
         if request_id is not None:
             w.pending_interactions.pop(f"request:{request_id}", None)
@@ -3279,7 +3281,7 @@ async def _read_stdout(w: Worker):
             # queue cleanup. Buffered old frames must not reopen that boundary.
             continue
 
-        if (adapter.name == "agy" and event.get("type") in {"agy.config", "agy.config_receipt"}):
+        if adapter.name == "agy" and event.get("type") in {"agy.config", "agy.config_receipt", "agy.usage"}:
             await _receive_agy_config(w, event)
             continue
 
@@ -9531,6 +9533,7 @@ async def _restart_tasks(w: Worker):
     w._queue_unit_active = False
     w._agy_config = None
     w._agy_config_request = None
+    w._agy_usage = None
     w._terminal_finishing = False
     w._task_started_at = 0.0
     w.last_activity = time.monotonic()
@@ -10191,6 +10194,7 @@ def agy_settings_snapshot(session_id: str) -> dict:
     return {
         "status": "unopened", "options": [],
         **(w._agy_config or {}),
+        "usage": w._agy_usage,
         "workerId": w.worker_id, "generation": w.generation,
         "pending": w._agy_config_request is not None,
         "turnBusy": w._queue_unit_active or w.status != "idle",
@@ -10215,9 +10219,19 @@ async def _receive_agy_config(w: Worker, event: dict) -> None:
         s = _session(w)
         if s is None or s.adapter != "agy" or event.get("session_id") != (s.cli_session_id or None):
             return
-        w._agy_config = {key: event[key] for key in (
-            "status", "connectionId", "revision", "options", "error",
-        )}
+        if event["type"] == "agy.usage":
+            w._agy_usage = {"used": event["used"], "size": event["size"]}
+        else:
+            from .adapters.agy.config_options import find_option
+            old = w._agy_config or {}
+            previous_model = find_option(old.get("options", []), "model") or {}
+            next_model = find_option(event["options"], "model") or {}
+            if (event["connectionId"] != old.get("connectionId") or event["status"] != "ready"
+                    or previous_model.get("currentValue") != next_model.get("currentValue")):
+                w._agy_usage = None
+            w._agy_config = {key: event[key] for key in (
+                "status", "connectionId", "revision", "options", "error",
+            )}
     await _agy_settings_changed(w)
 
 
@@ -10323,6 +10337,19 @@ async def _send_control_message_unlocked(worker_id: str, control: dict, *, drain
         "elicitation_response", "terminal_input", "terminal_terminate",
     }:
         return "Unsupported worker control"
+
+    if w.adapter.name == "agy" and control["type"] in {"elicitation_response", "permission_response"}:
+        from .agent_control import is_agent
+        if is_agent():
+            return "AGY approvals and choices require the Pan user"
+        if control["type"] == "elicitation_response":
+            from .adapters.agy.elicitation import valid_response
+            token = control.get("request_id")
+            pending = w.pending_interactions.get(f"request:{token}") if isinstance(token, str) else None
+            if (w.status != "running" or w._terminal_handled
+                    or not pending or pending.get("type") != "agy.elicitation"
+                    or not valid_response(pending["params"]["requestedSchema"], control.get("action"), control.get("content"))):
+                return "AGY form is no longer pending or the response is invalid"
 
     # Claude Code invokes the permission prompt through MCP, so its response
     # resolves the waiting HTTP/MCP future rather than being written to stdin.

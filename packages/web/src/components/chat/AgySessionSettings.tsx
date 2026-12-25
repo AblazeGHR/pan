@@ -112,6 +112,11 @@ export function AgySessionSettings({
               </select>
             </label>
           ))}
+          {snapshot.usage && (
+            <p className="text-text-secondary">
+              AGY context: {snapshot.usage.used.toLocaleString()} / {snapshot.usage.size.toLocaleString()} tokens
+            </p>
+          )}
         </>
       )}
       <AgyStandaloneTerminal sessionId={sessionId} />

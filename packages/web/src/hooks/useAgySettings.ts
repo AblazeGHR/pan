@@ -21,6 +21,7 @@ interface Snapshot {
   connectionId?: string;
   revision?: number;
   error?: string;
+  usage?: { used: number; size: number } | null;
 }
 
 interface Receipt {

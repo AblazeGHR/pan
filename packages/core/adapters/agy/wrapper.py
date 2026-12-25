@@ -18,6 +18,7 @@ if not __package__:
 
 from packages.core.adapters.agy.adapter import MCP_ENV
 from packages.core.adapters.agy.config_options import config_options, find_option
+from packages.core.adapters.agy.elicitation import choice_form, valid_response
 from packages.core.adapters.agy.prompt_content import AttachmentError, PROMPT_FRAME_LIMIT, prompt_content
 from packages.core.platform.process import ProcessOwnerError, default_process_owner
 
@@ -210,7 +211,8 @@ class Bridge:
         self.cancel_requested = False
         self.failure = ""
         self.permissions: dict[str, tuple[int | str, dict, float]] = {}
-        self.permission_ids: set[int | str] = set()
+        self.elicitations: dict[str, tuple[int | str, dict, float]] = {}
+        self.server_request_ids: set[int | str] = set()
         self.active = False
         self.capabilities = {}
         self.config_connection = ""
@@ -244,6 +246,10 @@ class Bridge:
                 self._publish_config("ready", config_options(update.get("configOptions")))
             except ValueError:
                 self._publish_config("error", [], "AGY sent invalid Session settings.")
+        elif update.get("sessionUpdate") == "usage_update" and self.active:
+            used, size = update.get("used"), update.get("size")
+            if type(used) is int and type(size) is int and 0 <= used < 2**53 and 0 < size < 2**53:
+                emit({"type": "agy.usage", "session_id": self.session_id, "used": used, "size": size})
         elif turn is not None:
             turn.update(update)
 
@@ -283,9 +289,9 @@ class Bridge:
                 if raw_input is not None:
                     description += "\n" + json.dumps(raw_input, ensure_ascii=False)
         rpc_id = frame["id"]
-        if rpc_id in self.permission_ids:
+        if rpc_id in self.server_request_ids:
             raise TransportError("AGY reused a permission request ID during the active turn.")
-        self.permission_ids.add(rpc_id)
+        self.server_request_ids.add(rpc_id)
         if (turn is None or params.get("sessionId") != self.session_id or self.cancel_requested
                 or not description or len(description) > 12000 or not choices.get("accept")
                 or len(self.permissions) >= 16):
@@ -296,10 +302,47 @@ class Bridge:
         emit({"type": "approval.request", "method": "agy/permission", "request_id": token,
               "params": {"reason": description, "availableDecisions": ["accept", "decline"]}})
 
+    def _elicitation(self, rpc_id: int | str, params: dict, turn: Turn | None) -> None:
+        if params.get("mode") != "form":
+            self.connection.send(id=rpc_id, error={"code": -32602, "message": "Pan supports AGY choice forms only"})
+            return
+        if rpc_id in self.server_request_ids:
+            raise TransportError("AGY reused a request ID during the active turn.")
+        self.server_request_ids.add(rpc_id)
+        schema, message = choice_form(params.get("requestedSchema")), params.get("message")
+        if (turn is None or params.get("sessionId") != self.session_id or self.cancel_requested
+                or schema is None or not isinstance(message, str) or not 0 < len(message.strip()) <= 4000
+                or len(self.elicitations) >= 8):
+            self.connection.send(id=rpc_id, result={"action": "cancel"})
+            return
+        token = uuid4().hex
+        self.elicitations[token] = (rpc_id, schema, monotonic() + APPROVAL_TIMEOUT)
+        emit({"type": "agy.elicitation", "method": "elicitation/create", "request_id": token,
+              "params": {"mode": "form", "message": message, "requestedSchema": schema}})
+
+    def _resolve_elicitation(self, token: str, action: str, content=None) -> None:
+        rpc_id, schema, _ = self.elicitations[token]
+        if not valid_response(schema, action, content):
+            return
+        response = {"action": action}
+        if action == "accept":
+            response["content"] = content
+        self.connection.send(id=rpc_id, result=response)
+        self.elicitations.pop(token)
+        emit({"type": "agy.elicitation_resolved", "request_id": token})
+
+    def _cancel_interactions(self) -> None:
+        for token in list(self.permissions):
+            self._resolve_permission(token, "cancel")
+        for token in list(self.elicitations):
+            self._resolve_elicitation(token, "cancel")
+
     def _handle_server_call(self, frame: dict, turn: Turn | None) -> None:
         params = frame.get("params")
         if frame["method"] == "session/request_permission" and isinstance(params, dict):
             self._permission(frame, params, turn)
+        elif frame["method"] == "elicitation/create" and isinstance(params, dict):
+            self._elicitation(frame["id"], params, turn)
         else:
             self.connection.send(id=frame["id"], error={"code": -32601, "message": "Client method not supported"})
 
@@ -313,11 +356,15 @@ class Bridge:
             for token, (_, _, expires) in tuple(self.permissions.items()):
                 if expires <= now:
                     self._resolve_permission(token, "cancel")
+            for token, (_, _, expires) in tuple(self.elicitations.items()):
+                if expires <= now:
+                    self._resolve_elicitation(token, "cancel")
             if now >= deadline:
                 if turn is not None:
                     raise TransportError("AGY did not confirm the prompt outcome before timeout. Restart this Session to reconnect.")
                 raise TransportError(f"AGY timed out during {method}. Restart this Session to reconnect.")
-            wake = min([deadline, *(p[2] for p in self.permissions.values())])
+            wake = min([deadline, *(p[2] for p in self.permissions.values()),
+                        *(request[2] for request in self.elicitations.values())])
             try:
                 source, frame = self.inbox.get(timeout=max(0, wake - now))
             except Empty:
@@ -328,8 +375,7 @@ class Bridge:
                 if frame.get("type") == "interrupt" and not self.cancel_requested:
                     self.cancel_requested = True
                     if turn is not None:
-                        for token in list(self.permissions):
-                            self._resolve_permission(token, "cancel")
+                        self._cancel_interactions()
                         self.connection.send(method="session/cancel", params={"sessionId": self.session_id})
                         deadline = min(deadline, monotonic() + CANCEL_TIMEOUT)
                 if (frame.get("type") == "agy.settings_cancel" and self.config_request is not None
@@ -342,6 +388,10 @@ class Bridge:
                     decision = frame.get("decision")
                     if isinstance(token, str) and token in self.permissions and decision in ("accept", "decline"):
                         self._resolve_permission(token, decision)
+                if frame.get("type") == "elicitation_response":
+                    token = frame.get("request_id")
+                    if isinstance(token, str) and token in self.elicitations:
+                        self._resolve_elicitation(token, frame.get("action"), frame.get("content"))
                 if frame.get("type") == "agy.settings":
                     emit({"type": "agy.config_receipt", "requestId": frame.get("requestId"),
                           "outcome": "rejected", "error": "AGY is busy."})
@@ -369,7 +419,7 @@ class Bridge:
     def _connect(self) -> None:
         self.connection = Connection(self.command, self.inbox)
         self.config_connection = uuid4().hex
-        init = self._rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+        init = self._rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}},
                                         "clientInfo": {"name": "pan", "version": "1"}})
         if type(init.get("protocolVersion")) is not int or init["protocolVersion"] != 1:
             raise TransportError("AGY did not negotiate ACP v1.")
@@ -438,6 +488,7 @@ class Bridge:
     def _fail_connection(self, error: str) -> None:
         self.failure = error
         self.permissions.clear()
+        self.elicitations.clear()
         try:
             self._close()
         except TransportError as exc:
@@ -529,7 +580,7 @@ class Bridge:
     def _turn(self, text: str, attachments: list[dict] | None = None) -> None:
         turn = Turn()
         self.cancel_requested = False
-        self.permission_ids.clear()
+        self.server_request_ids.clear()
         error = self.failure
         reason = None
         if not error:
@@ -568,8 +619,7 @@ class Bridge:
                 error = self.failure
             else:
                 try:
-                    for token in list(self.permissions):
-                        self._resolve_permission(token, "cancel")
+                    self._cancel_interactions()
                 except TransportError as exc:
                     error = self.failure = str(exc)
         answer = turn.finish()

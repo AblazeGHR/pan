@@ -105,12 +105,23 @@ try {
   await expect(page.getByLabel('附件 fixture.png', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByText('Fixture received the image', { exact: true }).first()).toBeVisible();
+  await settingsButton.click();
+  await expect(settings.getByText('AGY context: 128 / 4,096 tokens')).toBeVisible();
+  await settingsButton.click();
+  await input.fill('ask-choice');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('AGY needs your input', { exact: true })).toBeVisible();
+  await page.getByLabel('Strategy *').selectOption('careful');
+  await page.getByRole('button', { name: 'Submit', exact: true }).click();
+  await expect(page.getByText('Fixture choice: accept', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('AGY needs your input', { exact: true })).toHaveCount(0);
   console.log(JSON.stringify({
     launch: executablePath ? 'explicit-chrome' : 'playwright-headless-shell',
     browser: browser.version(), adapter: created.adapter, createClick: true,
     modelChanged: true, effortShortcut: true, modeDeniedThenConfirmed: true,
     sendClick: true, liveTextBeforeApproval: true, approvalClick: true, finalVisible: true,
     recoveredSettings: true, separateTerminalInputAndClose: terminalTest, imageAttached: true,
+    contextUsageVisible: true, choiceFormSubmitted: true,
   }));
 } finally {
   await browser.close();

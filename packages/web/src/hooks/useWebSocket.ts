@@ -686,9 +686,9 @@ export function useWebSocket() {
         });
       }
       if (
-        e.event.type === 'codex.elicitation' &&
+        ((e.event.type === 'codex.elicitation' && e.event.method === 'mcpServer/elicitation/request') ||
+          (e.event.type === 'agy.elicitation' && e.event.method === 'elicitation/create')) &&
         e.workerId &&
-        e.event.method === 'mcpServer/elicitation/request' &&
         e.event.request_id !== undefined
       ) {
         useUIStore.getState().addElicitationRequest({
@@ -720,6 +720,9 @@ export function useWebSocket() {
         ui.removeApprovalRequest(e.sessionId, requestId);
         ui.removeUserInputRequest(e.sessionId, requestId);
         ui.removeElicitationRequest(e.sessionId, requestId);
+      }
+      if (e.event.type === 'agy.elicitation_resolved' && e.event.request_id !== undefined) {
+        useUIStore.getState().removeElicitationRequest(e.sessionId, e.event.request_id);
       }
       // Persist a transient live suffix for every session. The store projects
       // it into currentMessages only when that session is selected, so A→B→A

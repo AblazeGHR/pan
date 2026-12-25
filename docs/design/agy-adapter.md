@@ -48,8 +48,7 @@ Windows 使用 Job Object，POSIX 使用独立进程组。探测、位置解析�
   `reject_once`，缺少该选项时回复 `cancelled`。取消回合、审批到期或请求无法明确呈现时取消权限请求。
 - CLI 可以根据自身已有规则直接允许或拒绝操作。Pan 不声明 ACP 文件系统或终端能力，
   也不会代为读写文件或执行命令。对其它客户端请求返回协议的 method not found。
-- 普通消息和 Pan 的结构化附件可用。表单、Steer（回合内追加指令）、
-  原生历史导入、分叉、接管和用量统计当前无 Pan 入口。
+- 普通消息、结构化附件、有限选项的 AGY 提问和官方发布的上下文占用可用。
 - 已配置的 Pan MCP（Model Context Protocol，模型上下文协议）描述符可随建立或恢复发送。
   标准输入输出 MCP 使用 ACP 基础类型，Streamable HTTP 需要握手公告。每个外部
   MCP 自定义工作目录只有与 Session 目录一致时可用。Pan 自带 MCP 使用共享模块入口及
@@ -96,6 +95,19 @@ DPAPI 或 Job Object 所证明的是 Pan 所拥有的终端进程；同一 ACP I
 [官方 CLI 参数](https://antigravity.google/docs/cli/reference/) ·
 [官方会话管理](https://antigravity.google/docs/cli/conversations/) ·
 [共享 CLI 服务器](https://antigravity.google/docs/cli/agent-view/#shared-local-cli-server)
+
+## 提问与上下文占用
+
+AGY 能用 `elicitation/create` 请求回合内的结构化选择。Pan 在聊天中展示来自 AGY 的
+问题、预定义选项和布尔字段，支持提交、拒绝和取消。响应须匹配当前 Worker 的待处理请求，
+并由原 ACP 连接返回。自由填写、凭据字段和 URL 跳转均没有入口。
+
+如果官方运行时发来 `usage_update`，Session 设置显示它发布的上下文 token 已用值和
+窗口大小。切换模型或重连后等待下一份有效报告。账号配额、计费用量和价格继续由官方 CLI
+的 `/usage` 或独立命令 `agy usage --json` 显示。
+[ACP v1 表单](https://agentclientprotocol.com/protocol/v1/elicitation) ·
+[ACP v1 用量通知](https://agentclientprotocol.com/protocol/v1/schema#usageupdate) ·
+[官方 CLI 用量命令](https://antigravity.google/docs/cli/reference/)
 
 ## 附件
 

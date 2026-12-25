@@ -61,6 +61,8 @@ function ElicitationForm({ request }: { request: ElicitationRequest }) {
   const showToast = useUIStore((s) => s.showToast);
   const fields = useMemo(() => fieldsFor(request), [request]);
   const [values, setValues] = useState<Record<string, string>>({});
+  const [responding, setResponding] = useState(false);
+  const agy = request.method === 'elicitation/create';
 
   const respond = async (action: 'accept' | 'decline' | 'cancel', content: Record<string, unknown> | null = null) => {
     const control = {
@@ -69,6 +71,17 @@ function ElicitationForm({ request }: { request: ElicitationRequest }) {
       action,
       content,
     };
+    if (agy) {
+      if (responding) return;
+      setResponding(true);
+      try {
+        await sendSessionWorkerControl(request.sessionId, control);
+      } catch (error) {
+        setResponding(false);
+        showToast((error as Error).message || 'AGY 请求未响应', 'error');
+      }
+      return;
+    }
     const sent = wsClient.send({
       type: 'worker_control',
       sessionId: request.sessionId,
@@ -113,7 +126,9 @@ function ElicitationForm({ request }: { request: ElicitationRequest }) {
       <div className="flex items-start gap-2">
         <MessageCircleQuestion size={17} className="mt-0.5 flex-shrink-0 text-accent" />
         <div className="min-w-0 flex-1">
-          <div className="text-xs font-medium text-text-primary">MCP server needs your input</div>
+          <div className="text-xs font-medium text-text-primary">
+            {agy ? 'AGY needs your input' : 'MCP server needs your input'}
+          </div>
           <div className="mt-1 whitespace-pre-wrap break-words text-xs text-text-secondary">{requestMessage(request)}</div>
           {mode === 'url' && typeof request.params.url === 'string' && (
             <a
@@ -165,17 +180,18 @@ function ElicitationForm({ request }: { request: ElicitationRequest }) {
           )}
           <div className="mt-3 flex gap-1">
             {mode === 'url' || fields.length === 0 ? (
-              <Button size="sm" variant="primary" onClick={() => respond('accept', {})}>Continue</Button>
+              <Button size="sm" variant="primary" disabled={responding} onClick={() => respond('accept', {})}>Continue</Button>
             ) : (
-              <Button size="sm" variant="primary" onClick={submit}>Submit</Button>
+              <Button size="sm" variant="primary" disabled={responding} onClick={submit}>Submit</Button>
             )}
-            <Button size="sm" variant="ghost" onClick={() => respond('decline')}>Decline</Button>
+            <Button size="sm" variant="ghost" disabled={responding} onClick={() => respond('decline')}>Decline</Button>
           </div>
         </div>
         <button
           type="button"
           className="p-1 text-text-tertiary hover:text-text-primary"
           title="Cancel"
+          disabled={responding}
           onClick={() => respond('cancel')}
         >
           <X size={15} />

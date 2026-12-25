@@ -129,7 +129,7 @@ for line in sys.stdin:
     record(method=method, id=request, params=params, result=msg.get("result"), error=msg.get("error"))
     if method == "initialize":
         assert params["protocolVersion"] == 1
-        assert params["clientCapabilities"] == {}
+        assert params["clientCapabilities"] == {"elicitation": {"form": {}}}
         caps = {"resume": {}} if (root / "resume").exists() else {}
         if (root / "preview-options").exists():
             caps["options"] = {}
@@ -202,7 +202,24 @@ for line in sys.stdin:
             assert any(block.get("type") == "image" and block.get("mimeType") == "image/png"
                        for block in params["prompt"])
             chunk("Fixture received the image")
+            update("usage_update", used=128, size=4096)
             send(id=prompt, result={"stopReason": "end_turn"})
+        elif text in {"ask-choice", "ask-decline", "ask-cancel"}:
+            send(id="url-form", method="elicitation/create", params={
+                "sessionId": session_id, "mode": "url", "message": "Synthetic URL request",
+                "url": "https://invalid.invalid/",
+            })
+            send(id="free-form", method="elicitation/create", params={
+                "sessionId": session_id, "mode": "form", "message": "Synthetic unsupported field",
+                "requestedSchema": {"type": "object", "properties": {"secrets": {"type": "string"}}},
+            })
+            send(id="choice", method="elicitation/create", params={
+                "sessionId": session_id, "mode": "form", "message": "Choose a synthetic review method",
+                "requestedSchema": {"type": "object", "properties": {
+                    "strategy": {"type": "string", "enum": ["fast", "careful"], "title": "Strategy"},
+                }, "required": ["strategy"]},
+            })
+            continue
         elif text in {"approve", "deny", "cancel"}:
             chunk("live ")
             update("agent_thought_chunk", content={"type": "text", "text": "thinking"})
@@ -236,4 +253,19 @@ for line in sys.stdin:
         chunk(option)
         send(id=prompt, result={"stopReason": "end_turn"})
         prompt = None
+    elif request == "url-form":
+        assert msg["error"]["code"] == -32602
+    elif request == "free-form":
+        assert msg["result"] == {"action": "cancel"}
+    elif request == "choice":
+        response = msg["result"]
+        action = response["action"]
+        if action == "accept":
+            assert response["content"] == {"strategy": "careful"}
+        else:
+            assert action in {"decline", "cancel"} and "content" not in response
+        if text != "ask-cancel":
+            chunk(f"Fixture choice: {action}")
+            send(id=prompt, result={"stopReason": "end_turn"})
+            prompt = None
 record(event="eof")

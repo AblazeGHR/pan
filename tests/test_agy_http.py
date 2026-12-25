@@ -322,6 +322,42 @@ def test_agy_attachment_authorization_and_text_fallback(runtime):
         assert result(ws, sid)["result"] == "hello text fallback"
 
 
+def test_agy_elicitation_accept_decline_cancel_and_undeclared_modes(runtime):
+    sid, _ = config_path(runtime, "agy-choices")
+    start(runtime, sid)
+    path = f"/api/sessions/{sid}/worker/control"
+    with ws_connect(runtime) as ws:
+        enqueue(runtime, sid, "ask-choice")
+        question = interaction(ws, sid, "agy.elicitation")["event"]
+        assert question["params"]["message"] == "Choose a synthetic review method"
+        assert question["params"]["requestedSchema"]["properties"]["strategy"]["enum"] == ["fast", "careful"]
+        request = {"type": "elicitation_response", "request_id": question["request_id"], "action": "accept"}
+        assert runtime.request("POST", path, json={**request, "content": {"strategy": "invalid"}})["error"]
+        assert runtime.request("POST", path, json={**request, "content": {"strategy": "careful"}})["status"] == "control sent"
+        assert result(ws, sid)["result"] == "Fixture choice: accept"
+        assert runtime.request("POST", path, json={**request, "content": {"strategy": "careful"}})["error"]
+
+        enqueue(runtime, sid, "ask-decline")
+        question = interaction(ws, sid, "agy.elicitation")["event"]
+        declined = runtime.request("POST", path, json={
+            "type": "elicitation_response", "request_id": question["request_id"], "action": "decline",
+        })
+        assert declined["status"] == "control sent"
+        assert result(ws, sid)["result"] == "Fixture choice: decline"
+
+        enqueue(runtime, sid, "ask-cancel")
+        interaction(ws, sid, "agy.elicitation")
+        assert runtime.request("POST", f"/api/sessions/{sid}/worker/interrupt", json={})["status"] == "interrupted"
+        assert result(ws, sid)["status"] == "cancelled"
+
+    calls = runtime.calls()
+    assert [row["result"] for row in calls if row.get("id") == "choice"] == [
+        {"action": "accept", "content": {"strategy": "careful"}}, {"action": "decline"}, {"action": "cancel"},
+    ]
+    assert [row["error"]["code"] for row in calls if row.get("id") == "url-form"] == [-32602] * 3
+    assert [row["result"] for row in calls if row.get("id") == "free-form"] == [{"action": "cancel"}] * 3
+
+
 def test_agy_normal_http_approval_cancel_reconnect(runtime):
     get = lambda path: runtime.request("GET", path)
     post = lambda path, payload: runtime.request("POST", path, json=payload)
@@ -479,7 +515,7 @@ def test_agy_real_browser(runtime):
     wire = runtime.calls()
     assert [c["method"] for c in wire if c.get("method")] == [
         "initialize", "session/new", *["session/set_config_option"] * 4,
-        "session/prompt", "session/prompt", "initialize", "session/load", "session/prompt",
+        "session/prompt", "session/prompt", "initialize", "session/load", "session/prompt", "session/prompt",
     ]
     assert [(c["params"]["configId"], c["params"]["value"])
             for c in wire if c.get("method") == "session/set_config_option"] == [
@@ -487,8 +523,10 @@ def test_agy_real_browser(runtime):
     ]
     prompts = [c["params"]["prompt"] for c in wire if c.get("method") == "session/prompt"]
     assert [p[0]["text"] for p in prompts[:2]] == ["approve", "disconnect"]
-    assert prompts[-1][0]["text"].startswith("with image")
-    assert prompts[-1][-1]["type"] == "image" and prompts[-1][-1]["mimeType"] == "image/png"
+    assert prompts[2][0]["text"].startswith("with image")
+    assert prompts[2][-1]["type"] == "image" and prompts[2][-1]["mimeType"] == "image/png"
+    assert prompts[3][0]["text"] == "ask-choice"
+    assert any(call.get("result") == {"action": "accept", "content": {"strategy": "careful"}} for call in wire)
     assert [c["argv"] for c in wire if c.get("event") == "standalone-started"] == (
         [["--no-server", "--settings", '{"agentViewOnStart":false}']] if os.name == "nt" else []
     )
