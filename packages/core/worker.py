@@ -4290,8 +4290,10 @@ async def _deliver_queue_unit(w: Worker, s, items: list[dict]) -> None:
     history_added = False
     w._queue_unit_active = True
     try:
+        parts = items[0].get("parts")
+        structured_prompt = getattr(w.adapter, "encode_user_message_with_parts", None)
         projected_text = (
-            project_message_parts(items[0].get("parts"), history_text)
+            project_message_parts(public_message_parts(parts) if structured_prompt else parts, history_text)
             if kind == "task" else history_text
         )
         text = await _maybe_inject_memory(s, projected_text)
@@ -7761,7 +7763,9 @@ async def _consumer_stream(w: Worker, text: str, source: str, s, *, on_handoff=N
     if ev is not None:
         ev.clear()
     try:
-        data = w.adapter.encode_user_message(text)
+        encode_parts = getattr(w.adapter, "encode_user_message_with_parts", None)
+        parts = (w._current_queue_item or {}).get("parts") if encode_parts else None
+        data = encode_parts(text, parts) if parts else w.adapter.encode_user_message(text)
         w._current_serialized = data + b"\n"
         # Keep the previous terminal latched while task-start persistence and
         # broadcasts yield control. Clear it only at the provider hand-off

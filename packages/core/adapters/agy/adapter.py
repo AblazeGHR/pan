@@ -136,6 +136,10 @@ class AgyAdapter:
     def encode_user_message(self, text: str) -> bytes:
         return json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
 
+    def encode_user_message_with_parts(self, text: str, parts: list[dict]) -> bytes:
+        attachments = [part for part in parts if isinstance(part, dict) and part.get("type") == "attachment"]
+        return json.dumps({"text": text, "attachments": attachments}, ensure_ascii=False).encode("utf-8")
+
     def encode_control_message(self, control: dict) -> bytes:
         if control.get("type") == "interrupt":
             return b'{"type":"interrupt"}'

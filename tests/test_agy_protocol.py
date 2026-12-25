@@ -43,6 +43,34 @@ def test_standalone_terminal_uses_supported_no_server_flag(monkeypatch, version,
     assert seen == [(["agy.exe"], ("--version",))]
 
 
+def test_agy_attachment_content_checks_capability_path_mime_and_bounds(tmp_path):
+    from packages.core.adapters.agy.prompt_content import (
+        AttachmentError, PER_ATTACHMENT, prompt_content, validate_attachment_metadata,
+    )
+
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"private first line\nselected second line\n")
+    text = {"type": "attachment", "__serverPath": str(path), "mimeType": "text/plain; charset=utf-8",
+            "displayName": "notes.txt", "line": 2, "size": path.stat().st_size}
+    with pytest.raises(AttachmentError, match="cannot include"):
+        prompt_content("Review the attachment", [text], {})
+    blocks = prompt_content("Review the attachment", [text], {"embeddedContext": True})
+    assert blocks[-1]["resource"] == {
+        "uri": path.as_uri(), "mimeType": "text/plain", "text": "selected second line\n",
+    }
+    with pytest.raises(AttachmentError, match="registered media type"):
+        prompt_content("Review", [{**text, "mimeType": "image/png", "line": None}], {"image": True})
+    with pytest.raises(AttachmentError, match="30 MiB"):
+        validate_attachment_metadata([{**text, "size": PER_ATTACHMENT}] * 2)
+    with path.open("r+b") as stream:
+        stream.truncate(PER_ATTACHMENT + 1)
+    with pytest.raises(AttachmentError, match="20 MiB"):
+        prompt_content("Review", [text], {"embeddedContext": True})
+    path.unlink()
+    with pytest.raises(AttachmentError, match="no longer readable"):
+        prompt_content("Review", [text], {"embeddedContext": True})
+
+
 def test_mcp_projection_is_session_scoped_and_keeps_headers_off_the_command(tmp_path, monkeypatch):
     monkeypatch.setattr(AgyAdapter, "probe_cli", staticmethod(lambda _: None))
     session = Session(id="synthetic", name="test", adapter="agy", workdir=str(tmp_path))

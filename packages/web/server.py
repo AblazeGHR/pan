@@ -9288,6 +9288,14 @@ async def api_session_queue_enqueue(session_id: str, data: dict):
         attachment_error = _validate_message_attachment_references(session_id, text)
         if attachment_error is not None:
             return {"ok": False, "error": attachment_error}
+    elif any(part["type"] == "attachment" for part in normalized_parts):
+        target = _summary_session_get(session_id)
+        if target is not None and target.adapter == "agy":
+            from packages.core.adapters.agy.prompt_content import AttachmentError, validate_attachment_metadata
+            try:
+                validate_attachment_metadata(normalized_parts)
+            except AttachmentError as exc:
+                return {"ok": False, "error": {"code": "agy_attachment_unavailable", "message": str(exc)}}
     client_id = data.get("clientMessageId")
     if client_id is not None and (not isinstance(client_id, str) or len(client_id) > 512):
         return {"ok": False, "error": {"code": "invalid_client_message_id",

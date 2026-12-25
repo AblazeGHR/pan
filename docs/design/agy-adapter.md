@@ -48,7 +48,7 @@ Windows 使用 Job Object，POSIX 使用独立进程组。探测、位置解析�
   `reject_once`，缺少该选项时回复 `cancelled`。取消回合、审批到期或请求无法明确呈现时取消权限请求。
 - CLI 可以根据自身已有规则直接允许或拒绝操作。Pan 不声明 ACP 文件系统或终端能力，
   也不会代为读写文件或执行命令。对其它客户端请求返回协议的 method not found。
-- 普通消息和 Pan 的文本路径提示可用。ACP 原生内联媒体、表单、Steer（回合内追加指令）、
+- 普通消息和 Pan 的结构化附件可用。表单、Steer（回合内追加指令）、
   原生历史导入、分叉、接管和用量统计当前无 Pan 入口。
 - 已配置的 Pan MCP（Model Context Protocol，模型上下文协议）描述符可随建立或恢复发送。
   标准输入输出 MCP 使用 ACP 基础类型，Streamable HTTP 需要握手公告。每个外部
@@ -96,6 +96,20 @@ DPAPI 或 Job Object 所证明的是 Pan 所拥有的终端进程；同一 ACP I
 [官方 CLI 参数](https://antigravity.google/docs/cli/reference/) ·
 [官方会话管理](https://antigravity.google/docs/cli/conversations/) ·
 [共享 CLI 服务器](https://antigravity.google/docs/cli/agent-view/#shared-local-cli-server)
+
+## 附件
+
+使用聊天输入区现有的客户端上传或服务端选取入口。Pan 在正常队列准入中验证附件引用；
+交付时只读取已登记的本地文件，按官方 ACP 的 `image`、`audio` 或 `embeddedContext`
+能力构造内联内容。当前支持 PNG、JPEG、WebP、WAV、MP3、Ogg、PDF，以及 UTF-8 的纯文本、
+Markdown、CSV 和 JSON。UTF-8 文件可按已选取的行范围发送。每个附件最多 20 MiB，
+每条消息的附件合计最多 30 MiB。
+
+未允许的跨 Session 上传引用、未支持的类型和已知超限在接受队列前拒绝，保留草稿。
+文件后来失效，或连接没有公告所需能力时，会话显示附件失败并且不发送该 prompt。
+用户可以移除附件或粘贴文本后再提交。Pan 不会自动发送删过附件的替代消息。
+[官方 AGY ACP 附件](https://antigravity.google/docs/ide/extensions/acp/) ·
+[ACP v1 内容块](https://agentclientprotocol.com/protocol/v1/content)
 
 ## 自动化验证
 

@@ -96,12 +96,21 @@ try {
     await settingsButton.click();
     await expect(model).toHaveValue('fixture-large');
   }
+  await settingsButton.click();
+  await input.fill('with image');
+  await page.getByLabel('选择客户端附件（系统文件选择器）').setInputFiles({
+    name: 'fixture.png', mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aDioAAAAASUVORK5CYII=', 'base64'),
+  });
+  await expect(page.getByLabel('附件 fixture.png', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('Fixture received the image', { exact: true }).first()).toBeVisible();
   console.log(JSON.stringify({
     launch: executablePath ? 'explicit-chrome' : 'playwright-headless-shell',
     browser: browser.version(), adapter: created.adapter, createClick: true,
     modelChanged: true, effortShortcut: true, modeDeniedThenConfirmed: true,
     sendClick: true, liveTextBeforeApproval: true, approvalClick: true, finalVisible: true,
-    recoveredSettings: true, separateTerminalInputAndClose: terminalTest,
+    recoveredSettings: true, separateTerminalInputAndClose: terminalTest, imageAttached: true,
   }));
 } finally {
   await browser.close();

@@ -293,6 +293,35 @@ def test_agy_session_can_report_empty_config(runtime):
     assert methods(runtime) == ["initialize", "session/new"]
 
 
+def test_agy_attachment_authorization_and_text_fallback(runtime):
+    (runtime.data_root / "no-media").touch()
+    sid, path = config_path(runtime, "agy-attachment")
+    other, _ = config_path(runtime, "agy-other-attachment")
+
+    def upload(name, mime, body):
+        return runtime.request("POST", f"/api/sessions/{sid}/attachments?filename={name}", content=body,
+                               headers={**runtime.user_headers(), "Content-Type": mime})["attachmentId"]
+
+    def queue(target, attachment):
+        return runtime.request("POST", f"/api/sessions/{target}/queue", json={"parts": [
+            {"type": "text", "text": "review this"},
+            {"type": "attachment", "attachmentId": attachment, "__serverPath": "ignored-client-path"},
+        ]})
+
+    text_attachment = upload("owned.txt", "text/plain", b"fixture file only")
+    assert queue(other, text_attachment)["ok"] is False
+    unsupported = upload("unsupported.svg", "image/svg+xml", b"<svg/>")
+    assert queue(sid, unsupported)["error"]["code"] == "agy_attachment_unavailable"
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    with ws_connect(runtime) as ws:
+        assert queue(sid, text_attachment)["ok"] is True
+        failed = result(ws, sid)
+        assert "The prompt was not sent" in failed["result"]
+        assert methods(runtime) == ["initialize", "session/new"]
+        enqueue(runtime, sid, "text fallback")
+        assert result(ws, sid)["result"] == "hello text fallback"
+
+
 def test_agy_normal_http_approval_cancel_reconnect(runtime):
     get = lambda path: runtime.request("GET", path)
     post = lambda path, payload: runtime.request("POST", path, json=payload)
@@ -450,15 +479,16 @@ def test_agy_real_browser(runtime):
     wire = runtime.calls()
     assert [c["method"] for c in wire if c.get("method")] == [
         "initialize", "session/new", *["session/set_config_option"] * 4,
-        "session/prompt", "session/prompt", "initialize", "session/load",
+        "session/prompt", "session/prompt", "initialize", "session/load", "session/prompt",
     ]
     assert [(c["params"]["configId"], c["params"]["value"])
             for c in wire if c.get("method") == "session/set_config_option"] == [
         ("model", "fixture-large"), ("thought_level", "max"), ("mode", "accept-edits"), ("mode", "plan"),
     ]
-    assert [c["params"]["prompt"][0]["text"] for c in wire if c.get("method") == "session/prompt"] == [
-        "approve", "disconnect",
-    ]
+    prompts = [c["params"]["prompt"] for c in wire if c.get("method") == "session/prompt"]
+    assert [p[0]["text"] for p in prompts[:2]] == ["approve", "disconnect"]
+    assert prompts[-1][0]["text"].startswith("with image")
+    assert prompts[-1][-1]["type"] == "image" and prompts[-1][-1]["mimeType"] == "image/png"
     assert [c["argv"] for c in wire if c.get("event") == "standalone-started"] == (
         [["--no-server", "--settings", '{"agentViewOnStart":false}']] if os.name == "nt" else []
     )

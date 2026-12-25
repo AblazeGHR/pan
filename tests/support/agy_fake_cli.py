@@ -136,6 +136,9 @@ for line in sys.stdin:
         send(id=request, result={"protocolVersion": 1, "agentCapabilities": {
             "loadSession": not (root / "no-load").exists(),
             "mcpCapabilities": {"http": True},
+            "promptCapabilities": {} if (root / "no-media").exists() else {
+                "image": True, "audio": True, "embeddedContext": True,
+            },
             "sessionCapabilities": caps,
         }})
     elif method == "session/options":
@@ -194,6 +197,11 @@ for line in sys.stdin:
             apply_choice({"configId": "mode", "value": "plan"})
             update("config_option_update", configOptions=options())
             chunk("pushed settings")
+            send(id=prompt, result={"stopReason": "end_turn"})
+        elif text.startswith("with image"):
+            assert any(block.get("type") == "image" and block.get("mimeType") == "image/png"
+                       for block in params["prompt"])
+            chunk("Fixture received the image")
             send(id=prompt, result={"stopReason": "end_turn"})
         elif text in {"approve", "deny", "cancel"}:
             chunk("live ")

@@ -18,6 +18,7 @@ if not __package__:
 
 from packages.core.adapters.agy.adapter import MCP_ENV
 from packages.core.adapters.agy.config_options import config_options, find_option
+from packages.core.adapters.agy.prompt_content import AttachmentError, PROMPT_FRAME_LIMIT, prompt_content
 from packages.core.platform.process import ProcessOwnerError, default_process_owner
 
 
@@ -107,7 +108,8 @@ class Connection:
 
     def send(self, **frame) -> None:
         wire = json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=True).encode() + b"\n"
-        if len(wire) > FRAME_LIMIT:
+        limit = PROMPT_FRAME_LIMIT if frame.get("method") == "session/prompt" else FRAME_LIMIT
+        if len(wire) > limit:
             raise TransportError("AGY ACP frame exceeded the local transport size limit.")
         try:
             self.outbox.put_nowait(wire)
@@ -524,7 +526,7 @@ class Bridge:
             self.config_request = None
             self.config_cancelled = False
 
-    def _turn(self, text: str) -> None:
+    def _turn(self, text: str, attachments: list[dict] | None = None) -> None:
         turn = Turn()
         self.cancel_requested = False
         self.permission_ids.clear()
@@ -540,15 +542,18 @@ class Bridge:
                     if not self.session_id:
                         self._close()
                 else:
+                    caps = self.capabilities.get("promptCapabilities")
+                    blocks = prompt_content(text, attachments or [], caps if isinstance(caps, dict) else {})
                     prompting = True
-                    result = self._rpc("session/prompt", {"sessionId": self.session_id,
-                                                        "prompt": [{"type": "text", "text": text}]},
+                    result = self._rpc("session/prompt", {"sessionId": self.session_id, "prompt": blocks},
                                        timeout=TURN_TIMEOUT, turn=turn)
                     reason = result.get("stopReason")
                     if reason not in ("end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal"):
                         raise TransportError("AGY returned an unrecognized prompt outcome. Restart this Session to reconnect.")
                     if self.cancel_requested and reason != "cancelled":
                         raise TransportError("AGY did not confirm cancellation. Restart this Session to reconnect.")
+            except AttachmentError as exc:
+                error = f"{exc} The prompt was not sent."
             except RpcError as exc:
                 error = str(exc)
                 if not prompting or self.cancel_requested or exc.code == -32002:
@@ -586,7 +591,7 @@ class Bridge:
                     if frame is None:
                         break
                     if isinstance(frame.get("text"), str):
-                        self._turn(frame["text"])
+                        self._turn(frame["text"], frame.get("attachments"))
                     elif frame.get("type") == "agy.settings":
                         self._configure(frame)
                 elif source is self.connection:
