@@ -4,8 +4,6 @@ import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { DirectoryInput } from '@/components/session/DirectoryInput';
 import { SessionTemplateSelect } from '@/components/session/SessionTemplateSelect';
-import { AgyConnectionStatus } from '@/components/chat/AgySessionActions';
-import { useAgySettings } from '@/hooks/useAgySettings';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useSessionStore } from '@/stores/sessionStore';
 import { getAvailableCliAdapters, useAdapterStore } from '@/stores/adapterStore';
@@ -116,10 +114,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const [targetsLoadError, setTargetsLoadError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const submitInProgress = useRef(false);
-  const [createdForSettings, setCreatedForSettings] = useState<string>();
-  const currentSessionId = useSessionStore((state) => state.currentSessionId);
-  const configuringSession = open && createdForSettings === currentSessionId ? createdForSettings : undefined;
-  const liveSettings = useAgySettings(configuringSession);
   const [directoryCreation, setDirectoryCreation] = useState<CreationRequest | null>(null);
   const directoryCreationPath = directoryCreation?.workdir ?? null;
   const nameRef = useRef<HTMLInputElement>(null);
@@ -132,7 +126,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   // Config for the *currently selected* adapter (keyed by local state), so the
   // model/permission/effort selects render based on the chosen adapter.
   const staticConfig = useAdapterStore((s) => s.adapterConfigs[adapter] ?? null);
-  const config = liveSettings.config;
   const createNewSession = useSessionStore((s) => s.createNewSession);
   const sessions = useSessionStore((s) => s.sessions);
   const showToast = useUIStore((s) => s.showToast);
@@ -143,8 +136,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   };
   const closeModal = () => {
     if (submitInProgress.current || directoryCreation || templateDraft) return;
-    if (createdForSettings) finishCreation();
-    else onClose();
+    onClose();
   };
 
   // A template may pin its own adapter (manifest `adapter` field). When the
@@ -152,7 +144,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const selectedTemplate = templates.find((t) => t.name === sessionTemplate);
   const execModes = staticConfig?.executionModes?.filter((mode) => mode !== 'oneshot') ?? ['stream'];
   const showOutputMode = execModes.length > 1;
-  const supported = adapter === 'agy' ? [] : staticConfig?.supportedSettings ?? [];
+  const supported = staticConfig?.supportedSettings ?? [];
   const showModel = supported.includes('model') && !!staticConfig?.models.length;
   const showPermission = supported.includes('permissionMode') && !!staticConfig?.permissionModes.length;
   const showEffort = supported.includes('effort') && !!staticConfig?.effortValues.length;
@@ -162,18 +154,12 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const model = showModel && staticConfig?.models.includes(draft.model ?? '') ? draft.model : undefined;
   const permissionMode = showPermission && staticConfig?.permissionModes.some(({ value }) => value === draft.permissionMode)
     ? draft.permissionMode : undefined;
-  const allowedEfforts = staticConfig?.modelEfforts?.[model ?? selectedTemplate?.model ?? staticConfig.defaultModel]
-    ?? staticConfig?.effortValues ?? [];
+  const modelEfforts = staticConfig?.modelEfforts?.[model ?? selectedTemplate?.model ?? staticConfig.defaultModel];
+  const allowedEfforts = modelEfforts ?? (adapter === 'agy' ? [] : staticConfig?.effortValues ?? []);
   const effort = showEffort && allowedEfforts.includes(draft.effort ?? '') ? draft.effort : undefined;
   const outputMode = showOutputMode
     ? (draft.outputMode && execModes.includes(draft.outputMode) ? draft.outputMode : execModes[0])
     : undefined;
-  const configureBlocked = adapter === 'agy' && (
-    systemPromptOverride ? !!systemPrompt : !!selectedTemplate?.system_prompt_preview
-  );
-  const configureBlockedReason = 'This Session has a startup prompt. Use Create and start the Session before opening AGY settings, or clear the startup prompt to configure first.';
-  const templateModelBlocked = adapter === 'agy' && !!selectedTemplate?.model;
-  const templateModelBlockedReason = 'This template pins a model. Choose a template without a model, then select one after connecting to AGY.';
   const lockedAdapter = selectedTemplate?.adapter || null;
   const availableAdapters = useMemo(
     () => getAvailableCliAdapters(cliStatus),
@@ -214,7 +200,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       setSaveAsDefault(false);
       setDefaultsReady(false);
       setSubmitting(false);
-      setCreatedForSettings(undefined);
       setDirectoryCreation(null);
       let cancelled = false;
       Promise.all([
@@ -346,7 +331,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
 
   const createSession = async (request: CreationRequest) => {
     requireAvailableAdapter(request);
-    const id = await createNewSession(
+    await createNewSession(
       request.name, request.workdir, request.adapter, request.template || undefined, request.settings,
     );
     if (request.saveDefaults) {
@@ -366,19 +351,12 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         );
       }
     }
-    if (request.settings.prepareAgySettings && id) {
-      setCreatedForSettings(id);
-      setActiveTab('advanced');
-    } else finishCreation();
+    finishCreation();
   };
 
-  const handleSubmit = async (e?: FormEvent, configure = false) => {
+  const handleSubmit = async (e?: FormEvent) => {
     e?.preventDefault();
     if (submitInProgress.current) return;
-    if (createdForSettings) {
-      finishCreation();
-      return;
-    }
     if (cliStatusLoading) {
       showToast('Checking Agent CLI availability. Please wait.', 'error');
       return;
@@ -399,18 +377,10 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       showToast('Select an available adapter.', 'error');
       return;
     }
-    if (templateModelBlocked) {
-      showToast(templateModelBlockedReason, 'error');
-      return;
-    }
-    if (configure && (adapter !== 'agy' || configureBlocked)) {
-      showToast(configureBlockedReason, 'error');
-      return;
-    }
     // Preserve the Workspace active when the user submits, even if a directory
     // check or the missing-directory confirmation takes time.
     const activeWorkspaceId = useUIStore.getState().activeWorkspaceId;
-    const includeAdvancedSettings = activeTab === 'advanced';
+    const includeAdvancedSettings = activeTab === 'advanced' || adapter === 'agy';
     submitInProgress.current = true;
     setSubmitting(true);
 
@@ -424,12 +394,11 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       defaultPluginBindings: pluginBindings,
       settings: {
         ...(adapter === 'codex' ? { nativeControl: draft.nativeControl ?? false } : {}),
-        ...(configure ? { prepareAgySettings: true } : {}),
         outputMode,
         ...(includeAdvancedSettings ? {
-          model,
-          permissionMode,
-          effort,
+          model: adapter === 'agy' ? draft.model || undefined : model,
+          permissionMode: adapter === 'agy' ? draft.permissionMode || undefined : permissionMode,
+          effort: adapter === 'agy' ? draft.effort || undefined : effort,
           modelContextWindow: showContextWindow && draft.modelContextWindow ? Number(draft.modelContextWindow) : undefined,
           modelAutoCompactTokenLimit: showAutoCompactLimit && draft.modelAutoCompactTokenLimit ? Number(draft.modelAutoCompactTokenLimit) : undefined,
           alwaysThinkingEnabled: showThinking ? draft.thinking : undefined,
@@ -571,8 +540,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
     !!cliStatusError ||
     !hasAvailableAdapter ||
     !selectedAdapterAvailable ||
-    lockedAdapterUnavailable ||
-    templateModelBlocked;
+    lockedAdapterUnavailable;
 
   const directoryConfirmation = directoryCreationPath && (
     <Modal open title="Create Working Directory" onClose={() => setDirectoryCreation(null)} size="sm">
@@ -677,7 +645,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             The selected template requires adapter <code>{lockedAdapter}</code>, which is unavailable. Choose another template to continue.
           </p>
         )}
-        {templateModelBlocked && <p role="status" className="text-xs text-danger">{templateModelBlockedReason}</p>}
 
         {/* Output Mode — only adapters with >1 execution mode offer the switch */}
         {showOutputMode && selectedAdapterAvailable && (
@@ -766,24 +733,25 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
         </label>
         {activeTab === 'advanced' && <div className="flex flex-col gap-4">
           <p className="text-xs text-text-tertiary">Leave a field blank or choose “Inherit” to use the selected template or backend default. Explicit values apply only to this Session.</p>
-          {adapter === 'agy' && <>
-            {['Model', 'Mode', 'Effort / Thinking Level'].map((label) => (
-              <NewSessionSetting key={label} label={label} value="" choices={[]} placeholder="Connect to see options" disabled />
-            ))}
-            <p className="text-xs text-text-secondary">
-              AGY publishes Model, Effort and Mode after connecting. You can create with CLI defaults, or create the Session here and connect before sending anything.
-            </p>
-            {configureBlocked && <p role="status" className="text-xs text-text-secondary">{configureBlockedReason}</p>}
-            <Button type="button" disabled={createDisabled || configureBlocked} onClick={() => void handleSubmit(undefined, true)}>
-              Create to configure
-            </Button>
-          </>}
+          {adapter === 'agy' && !staticConfig && <p role="status">Reading AGY options…</p>}
+          {adapter === 'agy' && staticConfig?.catalogError && (
+            <div role="status">
+              <p>{staticConfig.catalogError}</p>
+              <Button type="button" onClick={() => void loadConfig(adapter, true)}>Refresh options</Button>
+            </div>
+          )}
+          {adapter === 'agy' && staticConfig && !staticConfig.catalogError && !supported.length && (
+            <p role="status">AGY did not publish any settings. The Session will use CLI defaults.</p>
+          )}
           {showModel && <NewSessionSetting label="Model" value={model ?? ''} placeholder="Inherit template / default"
-            choices={staticConfig!.models.map((value) => ({ value, label: formatModelLabel(value, staticConfig!.modelCreditMultipliers) }))}
+            choices={staticConfig!.models.map((value) => ({ value, label: staticConfig?.modelLabels?.[value] ?? formatModelLabel(value, staticConfig!.modelCreditMultipliers) }))}
             onChange={(value) => editAdapter({ model: value, effort: '' })} />}
-          {showPermission && <NewSessionSetting label="Permission Mode" value={permissionMode ?? ''}
-            choices={staticConfig!.permissionModes} placeholder="Inherit template / default" onChange={(value) => editAdapter({ permissionMode: value })} />}
-          {showEffort && <NewSessionSetting label="Effort / Thinking Level" value={effort ?? ''} placeholder="Inherit template / default"
+          {showPermission && <NewSessionSetting label={adapter === 'agy' ? 'Mode' : 'Permission Mode'} value={permissionMode ?? ''}
+            choices={staticConfig!.permissionModes} placeholder="Inherit template / default" onChange={(value) => {
+              if (adapter === 'agy' && value && !window.confirm('Apply this AGY permission mode to the new Session?')) return;
+              editAdapter({ permissionMode: value });
+            }} />}
+          {showEffort && (adapter !== 'agy' || allowedEfforts.length > 0) && <NewSessionSetting label="Effort / Thinking Level" value={effort ?? ''} placeholder="Inherit template / default"
             choices={allowedEfforts.filter(Boolean).map((value) => ({ value, label: value }))}
             onChange={(value) => editAdapter({ effort: value })} />}
           {showThinking && <label className="flex flex-col gap-1">
@@ -883,26 +851,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
       </form>
   );
 
-  const connectedForm = (
-    <div className="flex flex-col gap-4" aria-label="New Session runtime settings">
-      <p className="text-sm text-text-secondary">{name.trim() || 'Your Session'} has been created. Finish to continue to chat.</p>
-      {configuringSession ? <>
-        <AgyConnectionStatus state={liveSettings} />
-        {([
-          ['model', 'Model', config?.defaultModel, config?.models.map((value) => ({ value, label: config.modelLabels?.[value] ?? value }))],
-          ['permissionMode', 'Mode', config?.defaultPermissionMode, config?.permissionModes],
-          ['effort', 'Effort / Thinking Level', config?.currentEffort, config?.effortValues.map((value) => ({ value, label: config.effortLabels?.[value] ?? value }))],
-        ] as const).map(([key, label, value, choices]) => choices?.length ? (
-          <NewSessionSetting key={key} label={label} value={value ?? ''} choices={choices}
-            disabled={liveSettings.isPending() || liveSettings.snapshot?.turnBusy}
-            onChange={(next) => void liveSettings.command({ key, value: next })} />
-        ) : null)}
-      </> : <p role="status">The selected Session changed. This setup will stay with the Session you created.</p>}
-      {!isMobile && <div className="flex justify-end"><Button onClick={closeModal}>Finish</Button></div>}
-    </div>
-  );
-  const content = createdForSettings ? connectedForm : formBody;
-
   // Mobile: the create-session settings page renders as a full-screen page
   // (not a desktop-style centered dialog). Portal to <body> for the same
   // reason as <Modal>: the mobile sidebar container is transformed, which
@@ -930,9 +878,9 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
           </button>
           <h2 className="text-base font-semibold text-text-primary">New Session</h2>
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{content}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{formBody}</div>
         <footer className="flex shrink-0 justify-end gap-2 border-t border-border-muted bg-bg-primary px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-2">
-          {createdForSettings ? <Button onClick={closeModal}>Finish</Button> : <>
+
           {activeTab === 'advanced' && <Button type="button" variant="ghost" onClick={openSaveTemplate} disabled={!defaultsReady || submitting || !!directoryCreationPath}>Save as Template</Button>}
           <Button type="button" variant="ghost" onClick={closeModal} disabled={submitting}>
             Cancel
@@ -940,7 +888,6 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
           <Button type="submit" form="new-session-form" variant="primary" disabled={createDisabled}>
             {submitting ? 'Creating...' : 'Create'}
           </Button>
-          </>}
         </footer>
         </div>
         {directoryConfirmation}
@@ -953,7 +900,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   return (
     <>
       <Modal open={open} onClose={closeModal} title="New Session" size="lg">
-        {content}
+        {formBody}
       </Modal>
       {directoryConfirmation}
       {saveTemplateDialog}

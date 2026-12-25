@@ -20,7 +20,10 @@ assert not {"GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"
 assert Path.home() == root / "home"
 assert "PAN_AGY_MCP_SERVERS" not in os.environ
 session_id = "synthetic-provider-session"
-settings_file = root / "settings.json"
+catalog_client = Path.cwd().name.startswith("pan-agy-catalog-")
+if catalog_client:
+    session_id = "synthetic-settings-catalog"
+settings_file = root / ("catalog-settings.json" if catalog_client else "settings.json")
 forks_file = root / "forked-sessions.json"
 settings_lock = Lock()
 config_pending = None
@@ -29,7 +32,7 @@ output_lock = Lock()
 
 def record(**event):
     with (root / "wire.jsonl").open("a", encoding="utf-8") as out:
-        out.write(json.dumps({"pid": os.getpid(), **event}) + "\n")
+        out.write(json.dumps({"pid": os.getpid(), "catalog": catalog_client, **event}) + "\n")
 
 
 def send(**wire):
@@ -136,7 +139,7 @@ for line in sys.stdin:
     if method == "initialize":
         assert params["protocolVersion"] == 1
         history_client = params["clientCapabilities"] == {}
-        assert (native and history_client) or params["clientCapabilities"] == {"elicitation": {"form": {}}}
+        assert ((native or catalog_client) and history_client) or params["clientCapabilities"] == {"elicitation": {"form": {}}}
         if history_client:
             assert not Path.cwd().is_relative_to(native_dir)
         caps = {"resume": {}} if (root / "resume").exists() else {}
@@ -174,7 +177,7 @@ for line in sys.stdin:
                                 "title": "Selected CLI conversation", "updatedAt": "2026-01-02T00:00:00Z"})
             extra = {"nextCursor": params["cursor"]} if (root / "native-loop").exists() else {}
             send(id=request, result={"sessions": rows, **extra})
-    elif method == "session/load" and history_client:
+    elif method == "session/load" and history_client and not catalog_client:
         session_id = params["sessionId"]
         assert session_id in {"native-first", "native-selected"}
         assert params == {"sessionId": session_id, "cwd": str(native_dir), "mcpServers": []}
@@ -213,8 +216,8 @@ for line in sys.stdin:
         assert params["cwd"] == str(Path.cwd())
         if method != "session/new":
             forks = json.loads(forks_file.read_text()) if forks_file.exists() else []
-            assert not history_client
-            assert params["sessionId"] in {"synthetic-provider-session", *forks, *(native_ids if native else [])}
+            assert not history_client or catalog_client
+            assert params["sessionId"] in {"synthetic-provider-session", "synthetic-settings-catalog", *forks, *(native_ids if native else [])}
             session_id = params["sessionId"]
         if not (root / "preview-options").exists():
             assert "configOptions" not in params

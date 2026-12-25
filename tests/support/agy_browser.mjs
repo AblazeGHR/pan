@@ -24,6 +24,10 @@ try {
   await page.getByLabel('管理员密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
   password = '';
+  const terminalLaunches = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.endsWith('/agy-standalone')) terminalLaunches.push(request.method());
+  });
   async function createAgy(name, { configure = false, previousCbcDraft = false, newDirectory = false } = {}) {
     const sidebar = page.getByTitle('Toggle sidebar', { exact: true });
     if (page.viewportSize().width < 768) {
@@ -48,12 +52,21 @@ try {
     }
     await picker.selectOption('agy');
     await modal.getByRole('textbox', { name: 'Session Name', exact: true }).fill(name);
+    if (configure) {
+      const model = modal.getByRole('combobox', { name: 'Model', exact: true });
+      const effort = modal.getByRole('combobox', { name: 'Effort / Thinking Level', exact: true });
+      await expect(model.getByRole('option', { name: 'Fixture Small' })).toBeAttached();
+      await expect(model).toHaveValue('');
+      await model.selectOption('fixture-large');
+      await expect(effort.getByRole('option', { name: 'Quick', exact: true })).toHaveCount(0);
+      await effort.selectOption('deep');
+    }
     const directory = newDirectory ? join(fixtureRoot, 'workdirs', 'new-browser-workdir') : undefined;
     if (directory) await modal.getByTestId('new-session-workdir-input').fill(directory);
     const creation = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/sessions'
       && r.request().method() === 'POST');
     const [response] = await Promise.all([creation, (async () => {
-      await modal.getByRole('button', { name: configure ? 'Create to configure' : 'Create', exact: true }).click();
+      await modal.getByRole('button', { name: 'Create', exact: true }).click();
       if (directory) {
         const confirm = page.getByRole('dialog', { name: 'Create Working Directory' });
         await expect(confirm).toBeVisible();
@@ -66,37 +79,42 @@ try {
       }
     })()]);
     const body = response.request().postDataJSON();
-    for (const key of ['model', 'permissionMode', 'effort', 'alwaysThinkingEnabled', 'modelContextWindow',
+    for (const key of ['permissionMode', 'alwaysThinkingEnabled', 'modelContextWindow',
       'modelAutoCompactTokenLimit', 'outputMode', 'nativeControl']) expect(body).not.toHaveProperty(key);
-    if (configure) expect(body.prepareAgySettings).toBe(true);
+    expect(body).not.toHaveProperty('prepareAgySettings');
+    if (configure) {
+      expect(body.model).toBe('fixture-large');
+      expect(body.effort).toBe('deep');
+    } else {
+      expect(body).not.toHaveProperty('model');
+      expect(body).not.toHaveProperty('effort');
+    }
     if (directory) {
       expect(body.workdir).toBe(directory);
       expect((await stat(directory)).isDirectory()).toBe(true);
     }
     const created = await response.json();
     expect(created.adapter).toBe('agy');
-    if (!configure) await expect(modal).toHaveCount(0);
+    await expect(modal).toHaveCount(0);
     return { created, modal };
   }
-  const { created, modal } = await createAgy('agy-browser', { configure: true, previousCbcDraft: true });
+  const { created } = await createAgy('agy-browser', { configure: true, previousCbcDraft: true });
   const path = '/api/sessions/' + created.id;
   const configuration = await page.request.get(base + path + '?view=metadata');
-  expect((await configuration.json()).runtimeSettings.status).toBe('unopened');
-  const priorWire = await readFile(join(fixtureRoot, 'wire.jsonl'), 'utf8').catch((error) => {
-    if (error.code === 'ENOENT') return '';
-    throw error;
-  });
-  expect(priorWire.trim()).toBe('');
-  await modal.getByRole('button', { name: 'Connect to AGY', exact: true }).click();
-  const initialModel = modal.getByRole('combobox', { name: 'Model', exact: true });
-  const initialEffort = modal.getByRole('combobox', { name: 'Effort / Thinking Level', exact: true });
-  await expect(initialModel).toHaveValue('fixture-small');
-  await expect(initialEffort).toHaveValue('quick');
-  await initialModel.selectOption('fixture-large');
-  await expect(initialModel).toHaveValue('fixture-large');
-  await expect(initialEffort).toHaveValue('deep');
-  await expect(initialEffort.getByRole('option', { name: 'Quick', exact: true })).toHaveCount(0);
-  await modal.getByRole('button', { name: 'Finish', exact: true }).click();
+  const savedConfiguration = await configuration.json();
+  expect(savedConfiguration.runtimeSettings.status).toBe('unopened');
+  expect(savedConfiguration.model).toBe('fixture-large');
+  expect(savedConfiguration.effort).toBe('deep');
+  async function wire() {
+    const text = await readFile(join(fixtureRoot, 'wire.jsonl'), 'utf8').catch((error) => {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    });
+    return text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  }
+  const priorWire = await wire();
+  expect(priorWire.some((entry) => entry.catalog && entry.method === 'session/new')).toBe(true);
+  expect(priorWire.filter((entry) => entry.method === 'session/prompt')).toEqual([]);
   const input = page.getByRole('textbox', { name: '消息输入框' });
   await input.fill('approve');
   const card = page.locator('[data-session-card-id="' + created.id + '"]');
@@ -134,19 +152,37 @@ try {
   await expect(effort).toHaveValue('max');
   await expect(input).toHaveText('approve');
   page.once('dialog', (dialog) => void dialog.accept());
+  await mode.selectOption('plan');
+  await expect(mode).toHaveValue('plan');
+  await expect(settings.getByRole('button', { name: 'Connect to AGY' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Separate AGY Terminal/ })).toHaveCount(0);
+  expect((await wire()).filter((entry) => entry.method === 'session/prompt')).toEqual([]);
+  await settingsButton.click();
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('AGY requests permission', { exact: true })).toBeVisible({ timeout: 12000 });
+  await expect(page.getByText('live', { exact: true }).first()).toBeVisible();
+  const beforeFirstPrompt = (await wire()).filter((entry) => !entry.catalog && entry.method)
+    .map((entry) => [entry.method, entry.params?.configId, entry.params?.value]);
+  expect(beforeFirstPrompt.slice(0, 6)).toEqual([
+    ['initialize', undefined, undefined], ['session/new', undefined, undefined],
+    ['session/set_config_option', 'model', 'fixture-large'], ['session/set_config_option', 'mode', 'plan'],
+    ['session/set_config_option', 'thought_level', 'max'], ['session/prompt', undefined, undefined],
+  ]);
+  await page.getByRole('button', { name: 'Allow', exact: true }).click();
+  await expect(page.getByText('once', { exact: true }).first()).toBeVisible();
+  await settingsButton.click();
+  await expect(mode).toHaveValue('plan');
+  page.once('dialog', (dialog) => void dialog.accept());
   await mode.selectOption('accept-edits');
   await expect(settings.getByText(/denied access/)).toBeVisible();
-  await expect(mode).toHaveValue('default');
-  page.once('dialog', (dialog) => void dialog.dismiss());
-  await mode.selectOption('plan');
-  await expect(mode).toHaveValue('default');
+  await expect(mode).toHaveValue('plan');
   const hold = join(fixtureRoot, 'hold-config');
   const release = join(fixtureRoot, 'release-config');
   await writeFile(hold, '');
   page.once('dialog', (dialog) => void dialog.accept());
   const sentMode = page.waitForRequest((r) => new URL(r.url()).pathname === path && r.method() === 'PATCH');
   const modeReceipt = page.waitForResponse((r) => new URL(r.url()).pathname === path && r.request().method() === 'PATCH');
-  await mode.selectOption('plan');
+  await mode.selectOption('default');
   await sentMode;
   await expect.poll(async () => {
     const response = await page.request.get(base + path + '?view=metadata');
@@ -154,6 +190,7 @@ try {
   }).toBe(true);
   await matureCard.click();
   await expect(page.getByTestId('topbar-session-name')).toHaveText('cbc-browser-reference');
+  await expect(page.getByRole('button', { name: 'Terminal TUI', exact: true })).toBeVisible();
   await writeFile(release, '');
   expect((await (await modeReceipt).json()).outcome).toBe('confirmed');
   await unlink(hold);
@@ -161,52 +198,14 @@ try {
   const matureAfter = await page.request.get(base + '/api/sessions/' + matureSession.id + '?view=metadata');
   expect((await matureAfter.json()).model).toBe(selectedMatureModel);
   await card.click();
-  await expect(input).toHaveText('approve');
-  await settingsButton.click();
-  await expect(mode).toHaveValue('plan');
-  await settingsButton.click();
-  await page.getByRole('button', { name: 'Send', exact: true }).click();
-  await expect(page.getByText('AGY requests permission', { exact: true })).toBeVisible({ timeout: 12000 });
-  await expect(page.getByText('live', { exact: true }).first()).toBeVisible();
-  await page.getByRole('button', { name: 'Allow', exact: true }).click();
-  await expect(page.getByText('once', { exact: true }).first()).toBeVisible();
-  await expect(page.getByText('AGY requests permission', { exact: true })).toHaveCount(0);
   await input.fill('disconnect');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByText(/prompt outcome is unconfirmed/).first()).toBeVisible();
   await settingsButton.click();
-  await settings.getByRole('button', { name: 'Reconnect AGY', exact: true }).click();
+  await settings.getByRole('button', { name: 'Refresh session settings', exact: true }).click();
   await expect(model).toBeVisible();
   await expect(effort).toHaveValue('max');
-  await expect(mode).toHaveValue('plan');
-  const terminalTest = process.env.AGY_BROWSER_TERMINAL === '1';
-  if (terminalTest) {
-    await settingsButton.click();
-    page.once('dialog', (dialog) => void dialog.accept());
-    await page.getByRole('button', { name: 'Separate AGY Terminal', exact: true }).click();
-    await expect(page.getByText('Separate AGY conversation', { exact: true })).toBeVisible({ timeout: 15000 });
-    const screen = page.getByTestId('terminal-screen');
-    await expect(screen.locator('.xterm-rows')).toContainText('AGY_STANDALONE_READY', { timeout: 15000 });
-    await page.getByRole('button', { name: '取得输入控制权', exact: true }).click();
-    await expect(page.getByText(/控制模式/)).toBeVisible();
-    await screen.click();
-    await page.keyboard.type('fixture-echo');
-    await page.keyboard.press('Enter');
-    await expect(screen.locator('.xterm-rows')).toContainText('AGY_STANDALONE_INPUT_CONFIRMED');
-    page.once('dialog', (dialog) => void dialog.accept());
-    const terminalClosed = page.waitForResponse((response) => (
-      /\/api\/terminals\/[^/]+\/close$/.test(new URL(response.url()).pathname) &&
-      response.request().method() === 'POST'
-    ));
-    await page.getByRole('button', { name: '终止终端', exact: true }).click();
-    expect((await (await terminalClosed).json()).result.status).toBe('exited');
-    const backToChat = page.getByRole('link', { name: 'Back to Chat', exact: true });
-    expect(new URL(await backToChat.getAttribute('href'), base).searchParams.get('session')).toBe(created.id);
-    await backToChat.click();
-    await expect(input).toBeVisible();
-    await settingsButton.click();
-    await expect(model).toBeVisible();
-  }
+  await expect(mode).toHaveValue('default');
   await settingsButton.click();
   await input.fill('with image');
   await page.getByLabel('选择客户端附件（系统文件选择器）').setInputFiles({
@@ -251,22 +250,12 @@ try {
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByText('hello after browser branch', { exact: true }).first()).toBeVisible();
   await page.setViewportSize({ width: 390, height: 780 });
-  const narrow = (await createAgy('agy-browser-empty-options', { configure: true, newDirectory: true })).modal;
-  const needsLogin = join(fixtureRoot, 'needs-login');
-  await writeFile(needsLogin, '');
-  await narrow.getByRole('button', { name: 'Connect to AGY', exact: true }).click();
-  await expect(narrow.getByText(/sign-in required\. Run agy login/)).toBeVisible();
-  await expect(narrow.getByText(/must-stay-in-runtime/)).toHaveCount(0);
-  await unlink(needsLogin);
-  await writeFile(join(fixtureRoot, 'no-options'), '');
-  await narrow.getByRole('button', { name: 'Reconnect AGY', exact: true }).click();
-  await expect(narrow.getByText('AGY did not publish any settings for this Session.')).toBeVisible();
-  await expect(toolbarModel).toHaveCount(0);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await narrow.getByRole('button', { name: 'Finish', exact: true }).click();
-  await expect(narrow).toHaveCount(0);
+  await createAgy('agy-browser-narrow', { configure: true, newDirectory: true });
   await settingsButton.click();
-  await expect(settings.getByText('AGY did not publish any settings for this Session.')).toBeVisible();
+  await expect(settings.getByRole('combobox', { name: 'Mode', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Separate AGY Terminal/ })).toHaveCount(0);
+  expect(terminalLaunches).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   console.log(JSON.stringify({
     launch: executablePath ? 'explicit-chrome' : 'playwright-headless-shell',
     browser: browser.version(), adapter: created.adapter, createClick: true,
@@ -274,9 +263,9 @@ try {
     matureSettingsRoundTrip: true, delayedModeReceiptAfterSwitch: true, draftRestored: true,
     adapterDraftIsolatedInPost: true, narrowDirectoryConfirmed: true,
     sendClick: true, liveTextBeforeApproval: true, approvalClick: true, finalVisible: true,
-    recoveredSettings: true, separateTerminalInputAndClose: terminalTest, imageAttached: true,
+    recoveredSettings: true, separateTerminalAbsent: true, imageAttached: true,
     contextUsageVisible: true, choiceFormSubmitted: true, forkHistoryAndContinuation: true,
-    loginHintAndEmptyConfig: true,
+    narrowSettings: true,
   }));
 } finally {
   await browser.close();

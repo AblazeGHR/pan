@@ -104,12 +104,25 @@ def adapter_catalog(adapter):
         "capabilities": capabilities,
     }
     if _literal(adapter, "session_config_options") is True:
-        catalog["modelList"].update(status="unknown", source="ACP Session settings", origin="session")
+        from .adapters.agy.adapter import AgyAdapter
+        directory = adapter.cached_catalog() if isinstance(adapter, AgyAdapter) else None
+        if directory:
+            catalog["models"] = [{
+                "id": model,
+                "effort": _field(directory["modelEfforts"].get(model), "AGY ACP catalog", "model"),
+                "creditMultiplier": {**_field(scope="model"), "freshness": "unknown"},
+            } for model in directory["models"]]
+            catalog["modelList"].update(status="cached", source="AGY ACP catalog", origin="adapter")
+            catalog["modelList"]["freshness"].update(status="fresh", ttlSeconds=adapter._catalog.TTL)
+            catalog["adapterEffortValues"] = _field(directory["effortValues"], "AGY ACP catalog")
+            catalog["supportedSettings"] = _field(directory["supportedSettings"], "AGY ACP catalog")
+        else:
+            catalog["modelList"].update(status="unknown", source="AGY ACP catalog", origin="adapter")
+            catalog["adapterEffortValues"] = _field(scope="adapter")
+            catalog["supportedSettings"] = _field(scope="adapter")
         catalog["defaultModel"] = _field(scope="session")
-        catalog["adapterEffortValues"] = _field(scope="session")
-        catalog["supportedSettings"] = _field(scope="session")
         catalog["sessionSettings"] = {
-            "status": "connection_required",
-            "hint": "Open Session settings in Pan to read the runtime's options and current values.",
+            "status": "runtime_values",
+            "hint": "Open Session settings in Pan to refresh the catalog. Runtime settings report provider-confirmed values when available.",
         }
     return catalog

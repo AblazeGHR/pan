@@ -3143,6 +3143,8 @@ def _build_session_params(
             )
 
     adapter_name = data.get("adapter") or (template.adapter if template else "") or "cbc"
+    if adapter_name == "agy" and data.get("permissionMode") and is_agent():
+        raise ValueError("Changing AGY mode requires confirmation by the Pan user.")
     a = resolve_adapter(adapter_name)
     config = load_config().get(adapter_name, {})
 
@@ -3157,7 +3159,7 @@ def _build_session_params(
             model=(config.get("model")
                    if config.get("model") in a.supported_models else None)
             or a.default_model,
-            permission_mode=config.get("permission_mode"),
+            permission_mode=config.get("permission_mode") if adapter_name != "agy" else None,
             system_prompt="",
             mcp_mode="always",
             mcp_servers=["pan"],
@@ -3170,8 +3172,6 @@ def _build_session_params(
             raise ValueError("prepareAgySettings must be a boolean")
         if data["prepareAgySettings"] and adapter_name != "agy":
             raise ValueError("Preparing AGY settings requires the AGY adapter")
-        if data["prepareAgySettings"] and (original_prompt or (data.get("handoffPrompt") or "").strip()):
-            raise ValueError("This Session has a startup prompt. Use Create and start the Session before opening AGY settings, or clear the startup prompt to configure first.")
 
     # Capability flags: template values are the baseline; an explicit request
     # ``panAccess`` (or legacy flat body fields) overrides them.
@@ -3226,6 +3226,10 @@ def _build_session_params(
     else:
         _final_model = _guarded_model(a, config.get("model")) or a.default_model
     explicit_settings: dict = {}
+    if adapter_name == "agy" and template_name and template.model and not data.get("model"):
+        explicit_settings["model"] = template.model
+    if adapter_name == "agy" and template_name and template.permission_mode and not data.get("permissionMode"):
+        explicit_settings["permissionMode"] = template.permission_mode
     if data.get("model"):
         explicit_settings["model"] = data["model"]
     if data.get("permissionMode"):
@@ -3253,7 +3257,7 @@ def _build_session_params(
         _thinking = _config_thinking if (_declared is None or "thinking" in _declared) else False
 
     _effort = data.get("effort") or ""
-    if not _effort:
+    if not _effort and adapter_name != "agy":
         _effort = config.get("effort", "") or ""
         if _effort:
             try:
@@ -3273,10 +3277,10 @@ def _build_session_params(
         # Priority: explicit request > template > config.json > adapter
         # default. Explicit values are hard-validated above; template/config
         # fallbacks are guard-dropped (stale/invalid → adapter default).
-        "model": _final_model,
+        "model": _final_model if adapter_name != "agy" or "model" in explicit_settings else None,
         "permission_mode": data.get("permissionMode")
         or _guarded_permission_mode(a, template.permission_mode)
-        or _guarded_permission_mode(a, config.get("permission_mode"))
+        or (_guarded_permission_mode(a, config.get("permission_mode")) if adapter_name != "agy" else None)
         or None,
         "workdir": str(_resolve_workdir(workdir_name, strict_workdir=bool(explicit_workdir))) if resolve_workdir else "",
         "adapter_config": {
@@ -10065,6 +10069,11 @@ async def _api_update_session_admitted(session_id: str, data: dict):
             return result
         requested = {b.get('plugin_id', '') for b in data.get('pluginBindings', []) if isinstance(b, dict)}
         requested.update(n for n in data.get('mcpServers', []) if isinstance(n, str))
+        if s.adapter == "agy" and "runtimeSettings" not in data and (
+                {"model", "effort", "permissionMode"} & data.keys()):
+            async with await worker._session_spawn_lock(session_id):
+                async with _plugin_session_claim(s, {p for p in requested if p.startswith('action-group-')}):
+                    return await _update_session_settings(session_id, data)
         async with _plugin_session_claim(s, {p for p in requested if p.startswith('action-group-')}):
             return await _update_session_settings(session_id, data)
 
@@ -10076,7 +10085,7 @@ async def _update_session_settings(session_id: str, data: dict):
         return {"error": "Session not found"}
     if "runtimeSettings" in data and s.adapter != "agy":
         return {"error": "The Session no longer uses the runtime for this settings request."}
-    if s.adapter == "agy" and ({"model", "effort", "permissionMode", "runtimeSettings"} & data.keys()):
+    if s.adapter == "agy" and "runtimeSettings" in data:
         fields = {"model": "model", "effort": "thought_level", "permissionMode": "mode"}
         keys = fields.keys() & data.keys()
         runtime = data.get("runtimeSettings")
@@ -10093,6 +10102,17 @@ async def _update_session_settings(session_id: str, data: dict):
             return receipt
         result = _session_to_api(s, include_history=False, include_raw_usage=False)
         return {**_with_session_runtime_settings(s, result), "outcome": "confirmed"}
+    if s.adapter == "agy" and ({"model", "effort", "permissionMode"} & data.keys()):
+        if "permissionMode" in data and is_agent():
+            return {"error": "Changing AGY mode requires confirmation by the Pan user."}
+        # Directory discovery can perform supervised ACP IO. Never block the ASGI loop.
+        if any(data.get(key) for key in ("model", "effort", "permissionMode")):
+            directory = await _plugin_io(get_adapter("agy").catalog)
+            if directory.get("catalogError"):
+                return {"error": directory["catalogError"]}
+        snapshot = worker.agy_settings_snapshot(session_id)
+        if snapshot.get("pending") or snapshot["status"] in ("ready", "preview"):
+            return {"error": "Use the current AGY runtime revision to change active settings."}
     from packages.core import source_notifications
     previous_error_routes = source_notifications.routes("newError", s.id) if "notificationSettings" in data else None
     require_restart = False
@@ -10112,7 +10132,7 @@ async def _update_session_settings(session_id: str, data: dict):
             prepared = await _plugin_io(prepare_plugins)
             _apply_session_updates(s, data, plugin_config=prepared)
         else:
-            _apply_session_updates(s, data)
+                _apply_session_updates(s, data)
     except ValueError as e:
         if previous_config is not None:
             s.adapter_config = previous_config
@@ -11555,9 +11575,16 @@ async def _model_credit_multipliers(a) -> dict:
 
 
 @app.get("/api/adapter/config")
-async def api_adapter_config(adapter: str = "cbc"):
+async def api_adapter_config(adapter: str = "cbc", refresh: bool = False):
     """Return adapter configuration for frontend selects (per-adapter dynamic)."""
     a = _safe_adapter(adapter)
+    if a.name == "agy":
+        return {
+            "adapter": a.name, "models": [], "defaultModel": "", "effortValues": [],
+            "permissionModes": [], "defaultPermissionMode": "", "supportedSettings": [],
+            "executionModes": ["stream"], "sessionConfigOptions": True,
+            **await _plugin_io(a.catalog, refresh=refresh),
+        }
     return {
         "adapter": a.name,
         "models": a.supported_models,
@@ -15199,6 +15226,10 @@ def _validate_session_template_save_payload(data: dict) -> dict:
         if permission_mode:
             validate_permission_mode(adapter, permission_mode)
         result["permission_mode"] = permission_mode
+    if adapter_name == "agy":
+        validate_session_settings("agy", {
+            "model": result.get("model"), "permissionMode": result.get("permission_mode"),
+        })
 
     if "system_prompt" in data:
         system_prompt = data["system_prompt"]

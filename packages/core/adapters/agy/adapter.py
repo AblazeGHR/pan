@@ -77,6 +77,39 @@ class AgyAdapter:
     default_permission_mode = ""
     supported_settings: list[str] = []
 
+    def __init__(self):
+        from .catalog import Catalog
+        self._catalog = Catalog()
+
+    def _catalog_identity(self):
+        command = self.resolved_cli_argv()
+        binary = shutil.which(command[0]) if command else None
+        if not binary:
+            return command, None
+        try:
+            stamp = Path(binary).stat()
+        except OSError:
+            return command, None
+        scope = (tuple(command), str(Path(binary).resolve()), stamp.st_size, stamp.st_mtime_ns,
+                 *(os.environ.get(key, "") for key in ("HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME")))
+        return command, scope
+
+    def catalog(self, *, refresh=False) -> dict:
+        command, scope = self._catalog_identity()
+        if scope is None:
+            self._catalog.invalidate()
+            return {"catalogError": INSTALL_HINT}
+        if refresh:
+            self._catalog.invalidate()
+        return self._catalog.read(command, scope)
+
+    def invalidate_models_cache(self):
+        self._catalog.invalidate()
+
+    def cached_catalog(self):
+        _, scope = self._catalog_identity()
+        return self._catalog.peek(scope)
+
     def resolved_cli_argv(self) -> list[str]:
         return [shutil.which("agy") or "agy"]
 
@@ -109,7 +142,11 @@ class AgyAdapter:
         error = self.probe_cli(command)
         if error:
             raise OSError(error)
-        return [*self.base_args(), *self.resume_args(s), "--", *command, "acp"]
+        wanted = {key: value for key, value in (
+            ("model", s.model), ("mode", s.permission_mode), ("thought_level", s.adapter_config.get("effort")),
+        ) if value}
+        return [*self.base_args(), *self.resume_args(s), "--config-options=" + json.dumps(wanted),
+                "--", *command, "acp"]
 
     def spawn_environment(self, s) -> dict[str, str]:
         servers = []

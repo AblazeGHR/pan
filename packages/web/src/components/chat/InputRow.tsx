@@ -888,7 +888,7 @@ export function InputRow() {
   const liveSettings = currentSession?.adapter === 'agy';
   const agySettings = useAgySettings(liveSettings ? currentSessionId ?? undefined : undefined);
   const staticConfig = useAdapterStore((s) => currentSession ? s.adapterConfigs[currentSession.adapter || 'cbc'] ?? null : null);
-  const config = liveSettings ? agySettings.config : staticConfig;
+  const config = agySettings.config ?? staticConfig;
   const runtimeBusy = liveSettings && (agySettings.isPending() || !!agySettings.snapshot?.turnBusy);
   const steerCapability = useAdapterStore((s) => s.adapters.find(a => a.name === currentSession?.adapter)?.supportsSteer);
   const loadConfig = useAdapterStore((s) => s.loadConfig);
@@ -904,10 +904,11 @@ export function InputRow() {
 
   const applySetting = async (key: string, value: unknown) => {
     if (!currentSession) return;
-    if (liveSettings && (key === 'model' || key === 'permissionMode' || key === 'effort')) {
+    if (agySettings.config && (key === 'model' || key === 'permissionMode' || key === 'effort')) {
       await agySettings.command({ key, value: String(value) }, (error) => showToast(error, 'error'));
       return;
     }
+    if (liveSettings && key === 'permissionMode' && !window.confirm('Apply this AGY permission mode?')) return;
     const patch: SessionSettingPatch = { [key]: value } as SessionSettingPatch;
     if (key === 'model' && config?.modelEfforts) {
       const nextEfforts = config.modelEfforts[String(value)];
@@ -1986,10 +1987,11 @@ export function InputRow() {
   const showPermPill = supportsSetting(config, 'permissionMode');
   const showThinking = supportsSetting(config, 'thinking');
   // Effort only makes sense with thinking enabled (mirrors SettingsPopover).
-  const showEffort =
-    supportsSetting(config, 'effort') && (!showThinking || !!currentSession?.alwaysThinkingEnabled);
   const modelEfforts = config?.modelEfforts?.[currentSession?.model || config?.defaultModel || ''];
-  const effortValues = modelEfforts ? ['', ...modelEfforts] : config?.effortValues || [];
+  const effortValues = modelEfforts ? ['', ...modelEfforts]
+    : liveSettings && !agySettings.config ? [] : config?.effortValues || [];
+  const showEffort = supportsSetting(config, 'effort') && (!showThinking || !!currentSession?.alwaysThinkingEnabled)
+    && (!liveSettings || effortValues.some(Boolean));
   // opencode's effort list starts with "" (unset sentinel); filter it out so
   // the dropdown never renders a blank <option>, and surface it as a clear
   // "默认" placeholder instead.
@@ -1998,7 +2000,7 @@ export function InputRow() {
   const currentEffort = config?.currentEffort ?? (
     currentSession?.effort && validEffortValues.includes(currentSession.effort.trim())
       ? currentSession.effort
-      : hadEmptyEffort
+      : hadEmptyEffort || liveSettings
         ? ''
         : (validEffortValues[0] ?? ''));
   const effortSelectRef = useRef<HTMLSelectElement>(null);
@@ -2323,7 +2325,7 @@ export function InputRow() {
                 </div>
               </div>
               <ModelPill
-                sessionModel={liveSettings ? '' : currentSession.model || ''}
+                sessionModel={agySettings.config ? '' : currentSession.model || ''}
                 defaultModel={config?.defaultModel || ''}
                 models={config?.models || []}
                 multipliers={config?.modelCreditMultipliers}
@@ -2334,7 +2336,7 @@ export function InputRow() {
               />
               <div className="hidden md:flex">
                 <PermissionPill
-                  sessionMode={liveSettings ? null : currentSession.permissionMode || null}
+                  sessionMode={agySettings.config ? null : currentSession.permissionMode || null}
                   defaultMode={config?.defaultPermissionMode || ''}
                   modes={config?.permissionModes || []}
                   disabled={runtimeBusy}

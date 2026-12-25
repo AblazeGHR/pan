@@ -47,9 +47,10 @@ class Runtime:
         response.raise_for_status()
         return response.json()
 
-    def calls(self):
+    def calls(self, *, include_catalog=False):
         log = self.data_root / "wire.jsonl"
-        return [json.loads(line) for line in log.read_text(encoding="utf8").splitlines()] if log.exists() else []
+        rows = [json.loads(line) for line in log.read_text(encoding="utf8").splitlines()] if log.exists() else []
+        return [row for row in rows if include_catalog or not row.get("catalog")]
 
     def isolated_environment(self):
         # Copy only OS/Python prerequisites and point all user data at the fixture.
@@ -387,12 +388,9 @@ def test_agy_native_import_mcp_uses_local_caller_scope(runtime):
 def test_agy_create_to_configure_checks_effective_startup_prompt(runtime):
     body = {"adapter": "agy", "name": "startup-settings", "mcpServers": []}
     sessions = "/api/sessions"
-    rejected = runtime.request("POST", sessions, json={
+    ordinary = runtime.request("POST", sessions, json={
         **body, "prepareAgySettings": True, "systemPrompt": "synthetic startup rules",
     })
-    assert "startup prompt" in rejected["error"]
-    assert not any(row["name"] == body["name"] for row in runtime.request("GET", sessions + "?summary=1")["sessions"])
-    ordinary = runtime.request("POST", sessions, json={**body, "systemPrompt": "synthetic startup rules"})
     assert ordinary["systemPrompt"] == "synthetic startup rules"
     path = f"/api/sessions/{ordinary['id']}/agy-settings"
     snapshot = runtime.request("GET", path)
@@ -411,12 +409,90 @@ def test_agy_create_to_configure_checks_effective_startup_prompt(runtime):
     assert methods(runtime) == ["initialize", "session/new"]
 
 
+def test_agy_cold_settings_prepares_startup_without_sending_it(runtime):
+    created = runtime.request("POST", "/api/sessions", json={
+        "adapter": "agy", "name": "agy-cold-startup", "systemPrompt": "isolated startup prompt",
+    })
+    path = f"/api/sessions/{created['id']}"
+    catalog = runtime.request("GET", "/api/adapter/config?adapter=agy")
+    assert catalog["modelEfforts"] == {
+        "fixture-small": ["quick", "balanced"], "fixture-large": ["deep", "max"], "fixture-fixed": [],
+    }
+    assert runtime.request("GET", path + "/agy-settings")["status"] == "unopened"
+    denied = runtime.request("PATCH", path, json={"model": "fixture-fixed", "effort": "balanced"})
+    assert "error" in denied
+    saved = runtime.request("PATCH", path, json={"model": "fixture-small", "effort": "balanced", "permissionMode": "plan"})
+    assert saved["effort"] == "balanced" and saved["permissionMode"] == "plan"
+    assert not methods(runtime)
+    assert all(call.get("method") != "session/prompt" for call in runtime.calls(include_catalog=True))
+    with ws_connect(runtime) as ws:
+        start(runtime, created["id"])
+        result(ws, created["id"])
+    assert methods(runtime).count("session/prompt") == 1
+    wire = [call for call in runtime.calls() if call.get("method") in ("session/set_config_option", "session/prompt")]
+    assert [(call["params"]["configId"], call["params"]["value"]) for call in wire[:-1]] == [
+        ("mode", "plan"), ("thought_level", "balanced"),
+    ]
+    assert wire[-1]["params"]["prompt"] == [{"type": "text", "text": "isolated startup prompt"}]
+
+
+def test_agy_catalog_refresh_keeps_paused_work_and_retires_the_probe(runtime):
+    created = runtime.request("POST", "/api/sessions", json={
+        "adapter": "agy", "name": "agy-cold-paused", "systemPrompt": "retain startup rules",
+    })
+    path = f"/api/sessions/{created['id']}"
+    assert "error" not in runtime.request("PATCH", path + "/queue/paused", json={"paused": True})
+    queued = runtime.request("POST", path + "/queue", json={"text": "wait in queue"})
+    assert queued["ok"] is True
+    url = "/api/adapter/config?adapter=agy"
+    login = runtime.data_root / "needs-login"
+    login.touch()
+    failure = runtime.request("GET", url)
+    assert "agy login" in failure["catalogError"]
+    assert failure["models"] == []
+    login.unlink()
+    found = runtime.request("GET", url + "&refresh=true")
+    assert found["models"] and "catalogError" not in found
+    probes = runtime.calls(include_catalog=True)
+    assert runtime.request("GET", url) == found
+    assert runtime.calls(include_catalog=True) == probes
+    assert runtime.request("GET", path + "/agy-settings")["status"] == "unopened"
+    assert runtime.request("GET", path + "/queue")["items"][0]["text"] == "wait in queue"
+    assert not methods(runtime)
+    (runtime.data_root / "no-options").touch()
+    empty = runtime.request("GET", url + "&refresh=true")
+    assert empty["models"] == [] and empty["supportedSettings"] == []
+    refreshed = [item for item in runtime.calls(include_catalog=True) if item.get("method")]
+    loads = [row for row in refreshed if row["method"] == "session/load"]
+    assert [row["params"]["sessionId"] for row in loads] == ["synthetic-settings-catalog"]
+    assert all(row["method"] != "session/prompt" for row in refreshed)
+    assert all(not psutil.pid_exists(row["pid"]) for row in refreshed)
+
+
+def test_agy_catalog_choice_rejected_at_first_execution_never_sends_prompt(runtime):
+    created = runtime.request("POST", "/api/sessions", json={
+        "adapter": "agy", "name": "reject-saved-mode", "model": "fixture-small",
+        "effort": "balanced", "permissionMode": "accept-edits",
+    })
+    assert created["permissionMode"] == "accept-edits"
+    assert not methods(runtime)
+    with ws_connect(runtime) as ws:
+        start(runtime, created["id"])
+        enqueue(runtime, created["id"], "blocked prompt")
+        outcome = result(ws, created["id"])
+    assert "denied access" in json.dumps(outcome)
+    assert "session/prompt" not in methods(runtime)
+    snapshot = runtime.request("GET", f"/api/sessions/{created['id']}?view=metadata")
+    assert snapshot["runtimeSettings"]["status"] == "error"
+    assert snapshot["permissionMode"] == "accept-edits"
+
+
 def test_standard_session_settings_use_live_ownership_and_provider_receipts(runtime):
     sid, private_path = config_path(runtime, "standard-settings")
     other, _ = config_path(runtime, "different-settings")
     path = f"/api/sessions/{sid}"
     assert runtime.request("GET", path + "?view=metadata")["runtimeSettings"]["status"] == "unopened"
-    assert runtime.request("PATCH", path, json={"model": "fixture-large"})["error"]
+    assert runtime.request("PATCH", path, json={"model": "unknown-model"})["error"]
     assert methods(runtime) == []
     assert config_command(runtime, private_path, "open")["outcome"] == "confirmed"
 
@@ -479,7 +555,10 @@ def test_agy_standard_mcp_settings_read_apply_and_approval_boundary(runtime):
                 "fields": sorted(initial), "code": error.get("code") if isinstance(error, dict) else None,
             }
             assert initial["runtimeSettings"]["status"] == "unopened"
-            assert (await call("session_update", {"session_id": sid, "model": "fixture-large"}))["error"]
+            saved = await call("session_update", {"session_id": sid, "model": "fixture-small", "effort": "balanced"})
+            assert saved["model"] == "fixture-small" and saved["effort"] == "balanced"
+            denied = await call("session_update", {"session_id": sid, "permission_mode": "plan"})
+            assert "confirmation" in denied["error"]
             assert methods(runtime) == []
             assert (await asyncio.to_thread(config_command, runtime, private_path, "open"))["outcome"] == "confirmed"
             snapshot = (await call("session_get", metadata))["runtimeSettings"]
@@ -495,14 +574,14 @@ def test_agy_standard_mcp_settings_read_apply_and_approval_boundary(runtime):
             assert (await call("session_update", {**change, "effort": "balanced"}))["outcome"] == "rejected"
 
     asyncio.run(exercise())
-    assert methods(runtime) == ["initialize", "session/new", "session/set_config_option"]
+    assert methods(runtime) == ["initialize", "session/new", "session/set_config_option", "session/set_config_option"]
 
 
 def test_agy_live_config_auth_new_load_and_stale_selection(runtime):
     sid, path = config_path(runtime, "agy-settings")
     assert runtime.request("GET", path)["status"] == "unopened"
     projection = runtime.request("GET", "/api/model-catalog?adapter=agy")["adapters"][0]
-    assert projection["sessionSettings"]["status"] == "connection_required"
+    assert projection["sessionSettings"]["status"] == "runtime_values"
     assert methods(runtime) == []
 
     needs_login = runtime.data_root / "needs-login"
@@ -729,7 +808,7 @@ def test_agy_normal_http_approval_cancel_reconnect(runtime):
     post = lambda path, payload: runtime.request("POST", path, json=payload)
     diagnostics = get("/api/cli/status")
     assert "agy" in diagnostics["available"]
-    assert get("/api/adapter/config?adapter=agy")["supportedSettings"] == []
+    assert get("/api/adapter/config?adapter=agy")["supportedSettings"] == ["model", "effort", "permissionMode"]
     workdir = runtime.data_root / "project"
     workdir.mkdir()
     created = post("/api/sessions", {"adapter": "agy", "name": "agy-ordinary", "workdir": str(workdir)})
@@ -870,9 +949,6 @@ def run_agy_browser(runtime, script):
         env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
     else:
         command.append(os.environ["AGY_E2E_CHROME"])
-    if os.name == "nt" and script == "agy_browser.mjs":
-        assert (ROOT / "packages/core/terminal/emulator_sidecar/node_modules/@xterm/headless/package.json").is_file()
-        env["AGY_BROWSER_TERMINAL"] = "1"
 
     password = provision(UserAuth(runtime.data_root / "automation"))
     result = subprocess.run(
@@ -905,14 +981,15 @@ def test_agy_real_browser(runtime):
     run_agy_browser(runtime, "agy_browser.mjs")
     wire = runtime.calls()
     assert [c["method"] for c in wire if c.get("method")] == [
-        "initialize", "session/new", *["session/set_config_option"] * 4,
-        "session/prompt", "session/prompt", "initialize", "session/load", "session/prompt", "session/prompt",
+        "initialize", "session/new", *["session/set_config_option"] * 3, "session/prompt",
+        *["session/set_config_option"] * 2, "session/prompt",
+        "initialize", "session/load", "session/prompt", "session/prompt",
         "session/fork", "session/close", "initialize", "session/load", "session/prompt",
-        "initialize", "session/new", "initialize", "session/new",
     ]
     assert [(c["params"]["configId"], c["params"]["value"])
             for c in wire if c.get("method") == "session/set_config_option"] == [
-        ("model", "fixture-large"), ("thought_level", "max"), ("mode", "accept-edits"), ("mode", "plan"),
+        ("model", "fixture-large"), ("mode", "plan"), ("thought_level", "max"),
+        ("mode", "accept-edits"), ("mode", "default"),
     ]
     prompts = [c["params"]["prompt"] for c in wire if c.get("method") == "session/prompt"]
     assert [p[0]["text"] for p in prompts[:2]] == ["approve", "disconnect"]
@@ -922,7 +999,5 @@ def test_agy_real_browser(runtime):
     assert prompts[4][0]["text"] == "after browser branch"
     assert [call["params"]["sessionId"] for call in wire if call.get("method") == "session/prompt"][-1] == "synthetic-fork-1"
     assert any(call.get("result") == {"action": "accept", "content": {"strategy": "careful"}} for call in wire)
-    assert [c["argv"] for c in wire if c.get("event") == "standalone-started"] == (
-        [["--no-server", "--settings", '{"agentViewOnStart":false}']] if os.name == "nt" else []
-    )
+    assert not any(c.get("event") == "standalone-started" for c in wire)
     assert any(call.get("result") == {"outcome": {"outcome": "selected", "optionId": "once"}} for call in wire)

@@ -243,6 +243,7 @@ class Worker:
     # AGY session options and receipts belong to this exact wrapper process.
     _agy_config: dict | None = None
     _agy_config_request: tuple[str, asyncio.Future] | None = None
+    _agy_config_choice: tuple[str, str] | None = None
     _agy_usage: dict | None = None
     # Separate from status/held and the user's durable queue_paused setting.
     # Switching/unknown ownership blocks only new handoffs and Pan controls.
@@ -9533,6 +9534,7 @@ async def _restart_tasks(w: Worker):
     w._queue_unit_active = False
     w._agy_config = None
     w._agy_config_request = None
+    w._agy_config_choice = None
     w._agy_usage = None
     w._terminal_finishing = False
     w._task_started_at = 0.0
@@ -10220,8 +10222,28 @@ async def _receive_agy_config(w: Worker, event: dict) -> None:
         pending = w._agy_config_request
         if not pending or event.get("requestId") != pending[0]:
             return
-        w._agy_config_request = None
         receipt = {"outcome": event["outcome"], "error": event["error"]}
+        choice = w._agy_config_choice
+        s = _session(w)
+        if choice and s is not None and receipt["outcome"] == "confirmed":
+            key, value = choice
+            if key == "model":
+                s.model = value
+                from .adapters.agy.config_options import find_option
+                effort = find_option((w._agy_config or {}).get("options", []), "thought_level")
+                saved_effort = s.adapter_config.get("effort")
+                if saved_effort and (not effort or saved_effort != effort["currentValue"]):
+                    s.set_adapter_field("effort", "")
+            elif key == "thought_level":
+                s.set_adapter_field("effort", value)
+            elif key == "mode":
+                s.permission_mode = value
+            try:
+                await _sess.save_async(s)
+            except OSError:
+                receipt = {"outcome": "unknown", "error": "AGY applied the setting but Pan could not save it."}
+        w._agy_config_request = None
+        w._agy_config_choice = None
         if isinstance(event.get("forkId"), str):
             receipt["forkId"] = event["forkId"]
         pending[1].set_result(receipt)
@@ -10306,6 +10328,7 @@ async def agy_settings_command(session_id: str, data: dict) -> dict:
                     return reject("That value is unavailable for this AGY Session.")
                 control.update(configId=key, value=value)
         receipt = asyncio.get_running_loop().create_future()
+        w._agy_config_choice = (control["configId"], control["value"]) if action == "set" else None
         w._agy_config_request = (request_id, receipt)
 
     try:

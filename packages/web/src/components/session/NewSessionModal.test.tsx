@@ -714,7 +714,7 @@ describe('New Session directory input', () => {
     expect(screen.getAllByRole('combobox')[0]!.textContent).not.toContain('kimi');
   });
 
-  it.each(['Create', 'Create to configure', 'Create with directory confirmation', 'Save as Template'])(
+  it.each(['Create', 'Create with directory confirmation', 'Save as Template'])(
     'does not submit adapter-owned fields after switching to AGY via %s',
     async (action) => {
       const { createNewSession } = setup();
@@ -763,9 +763,7 @@ describe('New Session directory input', () => {
         apiMock.fetchDirectories.mockRejectedValue(new Error('HTTP 404: Not Found'));
         fireEvent.change(workdirInput(), { target: { value: 'D:\\workspace\\new' } });
       }
-      fireEvent.click(screen.getByRole('button', {
-        name: action === 'Create' ? 'Create' : 'Create to configure',
-      }));
+      fireEvent.click(screen.getByRole('button', { name: /^Create$/ }));
       if (withDirectory) {
         const confirm = await screen.findByRole('button', { name: 'Create Directory' });
         expect(createNewSession).not.toHaveBeenCalled();
@@ -799,15 +797,19 @@ describe('New Session directory input', () => {
     fireEvent.change(picker, { target: { value: 'agy' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
-      'session-1', null, 'agy', undefined, { outputMode: undefined, workspaceIds: [] },
+      'session-1', null, 'agy', undefined, expect.objectContaining({ outputMode: undefined, workspaceIds: [] }),
     ));
   });
 
-  it('preserves shared overrides through a template switch and blocks configuring before its startup prompt', async () => {
+  it('selects AGY settings in Advanced before creating a Session with an inherited startup prompt', async () => {
     const { createNewSession } = setup();
     const agy = { ...cliStatus(), name: 'agy', label: 'AGY' };
     useAdapterStore.setState({
       cliStatus: { adapters: [cliStatus(), agy], available: ['cbc', 'agy'], hasAvailable: true },
+      adapterConfigs: { ...useAdapterStore.getState().adapterConfigs,
+        agy: { models: ['official-model'], defaultModel: 'official-model', effortValues: ['low'],
+          modelEfforts: { 'official-model': ['low'] }, permissionModes: [], defaultPermissionMode: '',
+          supportedSettings: ['model', 'effort'], executionModes: ['stream'] } },
     });
     apiMock.fetchSessionTemplates.mockResolvedValue([
       { name: 'with-startup', adapter: 'agy', system_prompt_preview: 'template startup prompt' },
@@ -819,22 +821,16 @@ describe('New Session directory input', () => {
     fireEvent.change(screen.getByLabelText('MCP Servers'), { target: { value: 'custom' } });
     fireEvent.change(screen.getByLabelText('Adapter'), { target: { value: 'agy' } });
     fireEvent.click(screen.getByRole('combobox', { name: /Session Template/ }));
-    fireEvent.click(screen.getByRole('option', { name: /pins-a-model/ }));
-    expect((screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText(/This template pins a model/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('combobox', { name: /Session Template/ }));
     fireEvent.click(screen.getByRole('option', { name: /with-startup/ }));
     expect((screen.getByLabelText('Adapter') as HTMLSelectElement).value).toBe('agy');
     expect((screen.getByLabelText('Session Name') as HTMLInputElement).value).toBe('kept-name');
-    const configure = screen.getByRole('button', { name: 'Create to configure' }) as HTMLButtonElement;
-    expect(configure.disabled).toBe(true);
-    expect(screen.getByText(/This Session has a startup prompt/)).toBeTruthy();
-    fireEvent.click(screen.getByLabelText('Override System Prompt (an empty value is submitted as an empty string)'));
-    expect(configure.disabled).toBe(false);
-    fireEvent.click(configure);
+    expect(screen.queryByRole('button', { name: 'Create to configure' })).toBeNull();
+    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'official-model' } });
+    fireEvent.change(screen.getByLabelText('Effort / Thinking Level'), { target: { value: 'low' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Create$/ }));
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'kept-name', null, 'agy', 'with-startup',
-      expect.objectContaining({ prepareAgySettings: true, systemPrompt: '', mcpServers: [] }),
+      expect.objectContaining({ model: 'official-model', effort: 'low', mcpServers: [] }),
     ));
   });
 

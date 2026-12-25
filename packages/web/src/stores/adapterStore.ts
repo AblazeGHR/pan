@@ -17,6 +17,7 @@ import {
 } from '@/services/api';
 
 const configLoadsInFlight = new Map<string, Promise<void>>();
+const configLoadedAt = new Map<string, number>();
 let cliStatusRequestSeq = 0;
 
 interface AdapterStore {
@@ -33,7 +34,7 @@ interface AdapterStore {
   // Actions
   loadAdapterList: () => Promise<void>;
   loadCliStatus: () => Promise<void>;
-  loadConfig: (adapter: string) => Promise<void>;
+  loadConfig: (adapter: string, refresh?: boolean) => Promise<void>;
   setCurrentAdapter: (adapter: string) => void;
   getConfig: () => AdapterConfig | null;
   applySettings: (
@@ -89,13 +90,13 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     }
   },
 
-  loadConfig: async (adapter) => {
+  loadConfig: async (adapter, refresh = false) => {
     // Make the requested adapter authoritative immediately. A slower request
     // for the previously selected adapter may still resolve later, but it
     // must not move the shared currentAdapter pointer back behind the user.
     set({ currentAdapter: adapter, configReady: Boolean(get().adapterConfigs[adapter]) });
     const loaded = get().adapterConfigs[adapter];
-    if (loaded) {
+    if (loaded && !refresh && (adapter !== 'agy' || Date.now() - (configLoadedAt.get(adapter) ?? 0) < 60_000)) {
       set({ currentAdapter: adapter, configReady: true });
       return;
     }
@@ -103,7 +104,8 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     if (existing) return existing;
     const request = (async () => {
       try {
-        const config = await fetchAdapterConfig(adapter);
+        const config = await (refresh ? fetchAdapterConfig(adapter, true) : fetchAdapterConfig(adapter));
+        configLoadedAt.set(adapter, Date.now());
         set((s) => ({
           adapterConfigs: { ...s.adapterConfigs, [adapter]: config },
           currentAdapter: s.currentAdapter === adapter ? adapter : s.currentAdapter,

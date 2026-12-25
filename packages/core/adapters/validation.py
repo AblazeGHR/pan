@@ -182,13 +182,27 @@ def validate_session_settings(
     a = resolve_adapter(adapter_name)
     model = settings.get("model") or current_model
 
-    if settings.get("model"):
+    if a.name == "agy":
+        agy = {key: settings[key] for key in ("model", "effort", "permissionMode") if settings.get(key)}
+        if agy:
+            directory = a.catalog()
+            if directory.get("catalogError"):
+                raise AdapterCapabilityError(directory["catalogError"])
+            allowed = {
+                "model": directory.get("models", []),
+                "permissionMode": [mode["value"] for mode in directory.get("permissionModes", [])],
+                "effort": directory.get("modelEfforts", {}).get(model or directory.get("defaultModel"), []),
+            }
+            for key, value in agy.items():
+                if not isinstance(value, str) or value not in allowed[key]:
+                    raise AdapterCapabilityError(f"AGY {key} is not available in the official catalog.")
+    if a.name != "agy" and settings.get("model"):
         validate_model(a, str(settings["model"]))
-    if settings.get("permissionMode"):
+    if a.name != "agy" and settings.get("permissionMode"):
         validate_permission_mode(a, str(settings["permissionMode"]))
     if settings.get("alwaysThinkingEnabled"):
         require_setting(a, "thinking")
-    if settings.get("effort"):
+    if a.name != "agy" and settings.get("effort"):
         validate_effort(a, str(settings["effort"]), model=model)
     if "maxThinkingTokens" in settings and settings["maxThinkingTokens"] is not None:
         require_setting(a, "maxThinkingTokens")

@@ -251,10 +251,10 @@ def test_copy_template_to_agy_does_not_inherit_cbc_model_or_permission(tmp_path,
         "name": "agy-copy", "adapter": "agy", "system_prompt": "keep startup rules",
         "mcp_mode": "optional", "pan_access": {"can_claim_unmanaged": False},
     }
-    rejected = asyncio.run(srv.api_create_session({
+    inherited = asyncio.run(srv.api_create_session({
         "name": "needs-startup", "adapter": "agy", "sessionTemplate": "agy-copy", "prepareAgySettings": True,
     }))
-    assert "startup prompt" in rejected["error"]
+    assert inherited["systemPrompt"] == "keep startup rules"
     created = asyncio.run(srv.api_create_session({
         "name": "cleared-startup", "adapter": "agy", "sessionTemplate": "agy-copy",
         "prepareAgySettings": True, "systemPrompt": "",

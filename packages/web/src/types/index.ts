@@ -950,6 +950,7 @@ export interface PermissionMode {
 }
 
 export interface AdapterConfig {
+  catalogError?: string;
   models: string[];
   defaultModel: string;
   effortValues: string[];
@@ -969,6 +970,8 @@ export interface AdapterConfig {
 }
 
 export interface ApiConfigResponse {
+  catalogError?: string;
+  modelLabels?: Record<string, string>;
   adapter?: string;
   models: string[];
   defaultModel: string;

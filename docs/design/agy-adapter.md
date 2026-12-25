@@ -87,50 +87,53 @@ Pan 端到端验证使用合成 ACP 子进程和临时数据目录。
 
 ## 会话设置
 
-在 **New with settings → Advanced** 可以看到 Model、Effort 和 Mode。选 **Create** 使用
-官方默认值，或者选 **Create to configure**，以当前名称、工作目录、模板及 MCP 设置创建
-Pan 会话并留在新建页。点击 **Connect to AGY** 后才启动官方连接。这一步不发送推理消息。
-普通会话的输入工具栏及 **Session settings** 使用相同的选项和保存路径。
-新建时切换 adapter 会使用该 adapter 自己的模型、档位、权限、Thinking 和输出模式草稿。
-会话名称、工作目录、启动词及 MCP 等通用输入仍保留。保存为模板时，复制到另一 adapter
-的模板使用新选中的模型和权限，或由新 adapter 选择默认值。
+**New with settings → Advanced**、聊天工具栏和 **Session settings** 使用 Pan 原有选择器。
+新建时可以先选 Model、Effort（推理档位）和 Mode，再用普通 **Create**。切换 adapter 会保留
+各自的设置草稿。名称、工作目录、启动词、模板和 MCP 等通用输入仍保留。模板沿用共同的
+Model / Mode 字段，Effort 作为每个 Pan Session 的设置保存。目录确认使用提交时的选择。
 
-选项来自当前官方会话发布的 `model`、`thought_level`（Effort，推理档位）和 `mode`。
-AGY 1.6.4 的隔离无凭据握手未公告 `sessionCapabilities.options`，因此显式连接后创建或恢复
-官方会话并读取选项。公告该能力的版本可先预览，确认应用首个选项时打开官方会话。
-已连接时，模型与档位的更改在官方回执后显示。切换模式还需确认。后续工具审批仍由 ACP 权限卡处理。
+### 可选目录与已生效值
 
-普通设置 PATCH 每次提交一个值及 Worker、代际、ACP 连接和选项版本。模型切换后，回执或
-`config_option_update` 整体替换选项，可能修改或移除 Effort。打开旧会话会读取当前运行时状态，
-无法确认的更改可重连查询，旧值和未知请求均不会自动重投。Pending 设置与聊天队列保留原顺序，
-显式取消使用 ACP 取消通知。对带启动词或积压任务的全新离线会话，界面提示先从普通启动入口处理
-这些任务。新建时可显式清空继承的启动词，先完成配置。服务器以实际生效的模板再次检查。
-登录由用户在 Pan 主机通过官方 `agy login` 完成。
+- 普通 adapter/config 提供 AGY 的可选目录。Google 的 `agy models` 可列出 CLI 型号，
+  但没有提供 Pan 能同时可靠依赖的 ACP 型号 ID、按模型划分的档位及可用 Mode 契约。
+  Pan 用独立的官方 ACP 进程读取 `model`、`thought_level` 和 `mode`。对公告
+  `session/options` 的运行时，先读取预览。当旧版本只在打开会话后发布选项，或需要核对
+  其他模型的档位时，在 Pan 自有空临时目录建立一个可重开的目录会话。它没有 Pan Session、
+  聊天 Worker、启动词、队列或客户端 MCP。每个模型的档位来自官方应用该型号的回执。
+  目录刷新复用已知 ID，结束后关闭自有 ACP 进程，期间不发送 `session/prompt`。
+- 目录保存在服务内存，作用域包含可执行文件和宿主配置目录，最长缓存一分钟；可刷新，也随
+  配置重载失效。失败显示官方登录、不可用或目录读取错误，成功但未发布选项时保留 CLI 默认。
+  目录会话是临时用途，官方版本若持久化空会话，可能在 CLI 留下空记录。没有外部账号变更
+  通知时，已打开界面的目录可能短暂过期，可从同一界面刷新。Pan 不读账号存储来推测作用域。
+- 未开始执行时，普通 PATCH 保存所选配置。执行桥在首条消息和重新建立运行时前按型号、
+  模式和该型号的档位顺序用官方回执核验。无效或未获确认的设置使本次执行报错，原输入
+  留在 Pan 记录，官方没有收到该 prompt。已连接时，普通设置 PATCH 每次提交一个值及
+  Worker、代际、ACP 连接和选项版本，按回执整体更新选项。切换模式仍由 Pan 用户确认。
+- Pan 自动化用 `session_get(view="metadata")` 读取配置和 `runtimeSettings`，
+  `model_catalog` 投影已有目录快照，不启动 CLI。受原权限限制的调用方可保存离线 Model
+  或 Effort，在线修改仍带版本。AGY 没有发布的档位不可选。
 
-Pan 自动化走 `session_get(view="metadata")` 和 `session_update`。已连接会话的元数据包含
-`runtimeSettings`，`model_catalog(adapter="agy", session_id=…)` 也返回该运行时快照。目录自身
-不会启动 CLI。受现有管理授权约束的调用方可在已连接会话中带版本更新一个 Model 或 Effort。
-模式仍由 Pan 用户确认。没有连接、版本已过时或该模型未提供某个 Effort 时会明确拒绝。
+### 缺陷与防回归
 
-[Google Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/) ·
-[ACP v1 会话设置](https://agentclientprotocol.com/protocol/v1/session-config-options) ·
-[ACP v1 请求取消](https://agentclientprotocol.com/protocol/v1/cancellation)
+此前将动态选项当作额外的 Connect 流程。验收从连接完成后开始，遗漏正常入口打开时
+尚未启动的状态，并让带启动词或队列的会话只能先 Start。现在测试从普通 Advanced 和
+聊天设置开始，检查保存请求、持久值、首个 ACP prompt 前的配置回执，以及目录探测过程
+中的零 prompt。覆盖启动词、队列暂停、目录确认、桌面和窄屏。既有导入回放继续按
+原官方 Session ID 进入普通执行流程。
 
-## 独立的官方终端
+[Google Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/#models-thinking-level-and-modes) ·
+[官方 CLI 目录](https://antigravity.google/docs/cli/reference/#subcommands) ·
+[ACP v1 会话设置](https://agentclientprotocol.com/protocol/v1/session-config-options)
 
-在支持 Pan 原生终端的主机，从桌面聊天顶部的 **Separate AGY Terminal** 或窄屏
-**Session settings → More** 启动官方终端界面。它以当前工作目录新开独立对话。该入口要求官方 AGY 1.6 或更新版本，
-用 `--no-server` 保留终端进程所有权，避免用户的共享服务设置使工作留在托管进程之外。
-本次启动使用临时 `agentViewOnStart=false`，直接进入单对话界面。
-可以用 Pan 终端的输入控制和关闭操作管理该进程，随后点击 **Back to Chat** 回到原会话。
+## 终端和同会话控制
 
-官方记录了 `agy --conversation <id>`、ACP `session/close` 以及本机共享服务行为。
-DPAPI 或 Job Object 所证明的是 Pan 所拥有的终端进程；同一 ACP ID 能否在互动端接受写入、
-是否与 ACP 互斥，以及退出后再加载能否取回最新历史，仍须有官方交接合同或真实认证下的隔离证据。
-单个无凭据握手只证明方法公告。独立入口启动时只使用工作目录，Pan 会话 ID 不传给终端，
-没有接管动作。把现有 Pan 对话留在聊天中，终端用于独立的新对话。
+聊天中的 **Terminal TUI** 入口表示对当前会话切换控制方式。AGY 没有已验证的
+同会话独占交接、互斥和回到 ACP 后历史更新的合同，因此桌面和窄屏都不显示相应
+聊天按钮。此前放在同位置的独立启动按钮实际会新开官方对话，已移除。已有终端
+仍可通过通用终端界面收尾。浏览器验收检查 AGY 两种屏宽都无启动请求，CBC
+同会话入口仍存在。
+
 [官方 CLI 参数](https://antigravity.google/docs/cli/reference/) ·
-[官方会话管理](https://antigravity.google/docs/cli/conversations/) ·
 [共享 CLI 服务器](https://antigravity.google/docs/cli/agent-view/#shared-local-cli-server)
 
 ## 提问与上下文占用

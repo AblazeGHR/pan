@@ -244,6 +244,7 @@ class Bridge:
         self.config_request = None
         self.config_cancelled = False
         self.cleanup_unconfirmed = False
+        self.initial_config = getattr(options, "config_options", {})
 
     def _publish_config(self, phase: str, options: list[dict], error="") -> None:
         self.config_revision += 1
@@ -496,9 +497,28 @@ class Bridge:
         emit({"type": "system", "subtype": "init", "session_id": self.session_id})
         raw = result.get("configOptions", (self.setup_update or {}).get("configOptions", []))
         try:
-            self._publish_config("ready", config_options(raw))
+            options = config_options(raw)
         except ValueError:
             self._publish_config("error", [], "AGY returned invalid Session settings.")
+            if self.initial_config:
+                raise TransportError("AGY could not validate the saved settings. No prompt was sent.")
+            return
+        for key, value in self.initial_config.items():
+            option = find_option(options, key)
+            if not option or value not in {choice["value"] for choice in option["options"]}:
+                raise TransportError(f"Saved AGY {key} is unavailable. Update Session settings before sending.")
+            if option["currentValue"] != value:
+                updated = self._rpc("session/set_config_option", {
+                    "sessionId": self.session_id, "configId": key, "value": value,
+                })
+                try:
+                    options = config_options(updated.get("configOptions"))
+                except ValueError as exc:
+                    raise TransportError("AGY returned an invalid settings receipt. No prompt was sent.") from exc
+        if any((find_option(options, key) or {}).get("currentValue") != value
+               for key, value in self.initial_config.items()):
+            raise TransportError("AGY did not confirm the saved settings. No prompt was sent.")
+        self._publish_config("ready", options)
 
     def _close(self) -> None:
         self.active = False
@@ -567,6 +587,11 @@ class Bridge:
         current = find_option(self.config_options, key)
         if current is None or current["currentValue"] != value:
             return "rejected", "AGY did not apply the requested value. Showing the values it returned."
+        self.initial_config[key] = value
+        if key == "model" and "thought_level" in self.initial_config:
+            effort = find_option(self.config_options, "thought_level")
+            if not effort or effort["currentValue"] != self.initial_config["thought_level"]:
+                self.initial_config.pop("thought_level")
         return "confirmed", ""
 
     def _fork_session(self, request: dict) -> str:
@@ -709,6 +734,7 @@ class Bridge:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--session-id")
+    parser.add_argument("--config-options", type=json.loads, default={})
     parser.add_argument("command", nargs=argparse.REMAINDER)
     opts = parser.parse_args()
     if opts.command[:1] == ["--"]:

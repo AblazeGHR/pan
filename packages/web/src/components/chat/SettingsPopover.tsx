@@ -20,7 +20,7 @@ import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useTakeoverReadiness } from '@/hooks/useTakeoverReadiness';
 import { useTerminalTuiEntry, terminalTuiTitle } from '@/hooks/useTerminalTuiEntry';
 import type { useAgySettings } from '@/hooks/useAgySettings';
-import { AgyStandaloneTerminal, AgyConnectionStatus } from '@/components/chat/AgySessionActions';
+import { AgyConnectionStatus } from '@/components/chat/AgySessionActions';
 import { ArrowUp, Loader2, TerminalSquare } from 'lucide-react';
 
 interface SettingsPopoverProps {
@@ -88,7 +88,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
     }
   }, [open, session?.id, showToast]);
   const staticConfig = useAdapterStore((s) => session ? s.adapterConfigs[session.adapter || 'cbc'] ?? null : null);
-  const config = agySettings ? agySettings.config : staticConfig;
+  const config = agySettings?.config ?? staticConfig;
   const runtimeBusy = agySettings?.isPending() || agySettings?.snapshot?.turnBusy || false;
   const applySettings = useAdapterStore((s) => s.applySettings);
   const loadSessions = useSessionStore((s) => s.loadSessions);
@@ -197,9 +197,10 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
   const applySetting = useCallback(
     async (key: string, value: unknown): Promise<boolean> => {
       if (!session) return false;
-      if (agySettings && (key === 'model' || key === 'effort' || key === 'permissionMode')) {
+      if (agySettings?.config && (key === 'model' || key === 'effort' || key === 'permissionMode')) {
         return agySettings.command({ key, value: String(value) });
       }
+      if (agySettings && key === 'permissionMode' && !window.confirm('Apply this AGY permission mode?')) return false;
       const patch: SessionSettingPatch = { [key]: value } as SessionSettingPatch;
       // Codex exposes model-specific reasoning levels. Clear an effort that
       // the newly selected model cannot accept; empty means native default.
@@ -332,7 +333,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
     : session;
 
   const models = config?.models || [];
-  const currentModel = (agySettings ? config?.defaultModel : s.model || config?.defaultModel) ?? '';
+  const currentModel = (agySettings?.config ? config?.defaultModel : s.model || config?.defaultModel) ?? '';
   const modelOptions = models.includes(currentModel) ? models : [currentModel, ...models];
   const modes = config?.permissionModes || [];
   const showMode = supportsSetting(config, 'permissionMode');
@@ -340,7 +341,8 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
   const showEffort =
     supportsSetting(config, 'effort') && (!showThinking || !!s.alwaysThinkingEnabled);
   const modelEfforts = config?.modelEfforts?.[currentModel];
-  const effortValues = modelEfforts ? ['', ...modelEfforts] : config?.effortValues || [];
+  const effortValues = modelEfforts ? ['', ...modelEfforts]
+    : agySettings && !agySettings.config ? [] : config?.effortValues || [];
   // opencode's effort list starts with "" (unset sentinel); filter it out so
   // the dropdown never renders a blank <option>, and surface it as a clear
   // "默认" placeholder instead.
@@ -349,7 +351,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
   const currentEffort = config?.currentEffort ?? (
     s.effort && validEffortValues.includes(s.effort.trim())
       ? s.effort
-      : hadEmpty
+      : hadEmpty || agySettings
         ? ''
         : (validEffortValues[0] ?? ''));
   // Output Mode selector is shown only when the adapter exposes more than one
@@ -399,6 +401,17 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
       )}
       {/* Model — ModelSelect 支持关键字过滤（opencode 几十上百个模型时可快速检索） */}
       {agySettings && <AgyConnectionStatus state={agySettings} />}
+      {agySettings && staticConfig?.catalogError && !agySettings.config && (
+        <div role="status">
+          <p>{staticConfig.catalogError}</p>
+          <Button type="button" onClick={() => void useAdapterStore.getState().loadConfig('agy', true)}>Refresh options</Button>
+        </div>
+      )}
+      {agySettings && !agySettings.config && staticConfig && !staticConfig.catalogError && (
+        <p className="text-xs text-text-secondary">{staticConfig.supportedSettings.length
+          ? 'Saved settings apply when AGY starts. AGY confirms the values before receiving a message.'
+          : 'AGY did not publish any settings. The Session will use CLI defaults.'}</p>
+      )}
       {(session.adapter !== 'agy' || (agySettings && supportsSetting(config, 'model'))) && <div>
         <label className="block text-xs text-text-secondary mb-1">Model</label>
         <ModelSelect
@@ -419,7 +432,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
           <select
             id="session-permission-mode"
             disabled={runtimeBusy}
-            value={agySettings ? config?.defaultPermissionMode : s.permissionMode || config?.defaultPermissionMode}
+            value={agySettings?.config ? config?.defaultPermissionMode : s.permissionMode || config?.defaultPermissionMode}
             onChange={(e) => applySetting('permissionMode', e.target.value)}
             className="w-full rounded border border-border-default bg-bg-tertiary px-2 py-1 text-xs text-text-primary"
           >
@@ -439,7 +452,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
           Pan Session 设置可能与事实不符；成功重启 Worker 后重新确认。
         </p>
       )}
-      {(showCodexContext || mobileTerminalEntry || (isMobile && agySettings)) && (
+      {(showCodexContext || mobileTerminalEntry) && (
         <div className="border-t border-border-muted pt-2">
           <button
             type="button"
@@ -454,7 +467,6 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
           </button>
           {moreOpen && (
             <div className="mt-2 space-y-2">
-              {isMobile && agySettings && <AgyStandaloneTerminal key={s.id} sessionId={s.id} />}
               {mobileTerminalEntry && (
                 <div data-testid="settings-terminal-tui-entry">
                   <Button

@@ -2026,13 +2026,15 @@ export async function listWorkers(): Promise<WorkerItem[]> {
 
 // ── Configuration ──
 
-export async function fetchAdapterConfig(adapter: string): Promise<AdapterConfig> {
+export async function fetchAdapterConfig(adapter: string, refresh = false): Promise<AdapterConfig> {
   const data = await request<ApiConfigResponse>(
-    `${BASE}/adapter/config?adapter=${encodeURIComponent(adapter)}`,
+    `${BASE}/adapter/config?adapter=${encodeURIComponent(adapter)}${refresh ? '&refresh=true' : ''}`,
   );
   return {
     models: data.models || [],
-    defaultModel: data.defaultModel || 'deepseek-v4-flash',
+    defaultModel: data.defaultModel || (adapter === 'agy' ? '' : 'deepseek-v4-flash'),
+    modelLabels: data.modelLabels,
+    catalogError: data.catalogError,
     effortValues: data.effortValues || [],
     modelEfforts: data.modelEfforts || {},
     modelCreditMultipliers: data.modelCreditMultipliers || {},

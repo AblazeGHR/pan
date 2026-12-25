@@ -1,6 +1,6 @@
 """Discover and replay native conversations through the official ACP interface."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -144,13 +144,13 @@ class NativeClient(Bridge):
 
 
 @contextmanager
-def native_client(command):
+def native_client(command, *, workdir=None):
     binary = shutil.which(command[0]) if command else None
     if not binary:
         raise NativeSessionError("agy_cli_missing", "Install the official Antigravity CLI on the Pan host to import AGY sessions.")
     if error := acp_help_error(command):
         raise NativeSessionError("agy_acp_unavailable", error)
-    with TemporaryDirectory(prefix="pan-agy-native-") as cwd:
+    with (nullcontext(workdir) if workdir is not None else TemporaryDirectory(prefix="pan-agy-native-")) as cwd:
         client = NativeClient([str(Path(binary).resolve()), *command[1:]])
         try:
             client._connect(cwd=cwd, client_capabilities={})
