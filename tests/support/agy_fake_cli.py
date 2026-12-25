@@ -17,7 +17,7 @@ if sys.argv[1:] == ["--version"]:
 
 root = Path(os.environ["AGY_FIXTURE_ROOT"])
 assert not {"GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"} & os.environ.keys()
-assert Path.home() == root / "home"
+assert Path.home() in (root / "home", root / "alternate-home")
 assert "PAN_AGY_MCP_SERVERS" not in os.environ
 session_id = "synthetic-provider-session"
 catalog_client = Path.cwd().name.startswith("pan-agy-catalog-")
@@ -52,7 +52,8 @@ def chunk(text):
 
 def settings():
     return json.loads(settings_file.read_text()) if settings_file.exists() else {
-        "model": "fixture-small", "thought_level": "quick", "mode": "default",
+        "model": "fixture-small", "thought_level": "quick",
+        "mode": "plan" if (root / "default-plan").exists() else "default",
     }
 
 
@@ -213,6 +214,11 @@ for line in sys.stdin:
         assert params.get("sessionId", session_id) == session_id
         send(id=request, result={"configOptions": options()})
     elif method in {"session/new", "session/load", "session/resume"}:
+        if catalog_client and (root / "hold-catalog").exists():
+            (root / "catalog-entered").touch()
+            deadline = monotonic() + 8
+            while not (root / "catalog-release").exists() and monotonic() < deadline:
+                sleep(0.02)
         assert params["cwd"] == str(Path.cwd())
         if method != "session/new":
             forks = json.loads(forks_file.read_text()) if forks_file.exists() else []
@@ -226,6 +232,9 @@ for line in sys.stdin:
                                    "data": {"syntheticSensitiveValue": "must-stay-in-runtime"}})
         elif method != "session/new" and (root / "load-fails").exists():
             send(id=request, error={"code": -32002, "message": "Session not found"})
+        elif catalog_client and method == "session/new" and (root / "lose-catalog-new").exists():
+            # The request got to the agent but its creating reply was lost.
+            break
         else:
             for choice in params.get("configOptions", []):
                 apply_choice(choice)
@@ -245,7 +254,7 @@ for line in sys.stdin:
     elif method == "session/close":
         if history_client:
             assert params == {"sessionId": session_id}
-            if (root / "native-close-fails").exists():
+            if (root / "native-close-fails").exists() or (catalog_client and (root / "catalog-close-fails").exists()):
                 send(id=request, error={"code": -32603, "message": "Synthetic close failure"})
             else:
                 send(id=request, result={})

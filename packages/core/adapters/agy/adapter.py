@@ -81,6 +81,12 @@ class AgyAdapter:
         from .catalog import Catalog
         self._catalog = Catalog()
 
+    @staticmethod
+    def _catalog_environment():
+        return tuple(os.environ.get(key, "") for key in (
+            "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+        ))
+
     def _catalog_identity(self):
         command = self.resolved_cli_argv()
         binary = shutil.which(command[0]) if command else None
@@ -91,7 +97,7 @@ class AgyAdapter:
         except OSError:
             return command, None
         scope = (tuple(command), str(Path(binary).resolve()), stamp.st_size, stamp.st_mtime_ns,
-                 *(os.environ.get(key, "") for key in ("HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME")))
+                 *self._catalog_environment())
         return command, scope
 
     def catalog(self, *, refresh=False) -> dict:
@@ -101,14 +107,16 @@ class AgyAdapter:
             return {"catalogError": INSTALL_HINT}
         if refresh:
             self._catalog.invalidate()
-        return self._catalog.read(command, scope)
+        data = self._catalog.read(command, scope)
+        if self._catalog_identity()[1] != scope:
+            return {"catalogError": "The AGY runtime changed during discovery. Refresh options."}
+        return data
 
     def invalidate_models_cache(self):
         self._catalog.invalidate()
 
     def cached_catalog(self):
-        _, scope = self._catalog_identity()
-        return self._catalog.peek(scope)
+        return self._catalog.peek_host(self._catalog_environment())
 
     def resolved_cli_argv(self) -> list[str]:
         return [shutil.which("agy") or "agy"]

@@ -3244,7 +3244,10 @@ def _build_session_params(
         if api_key in data and data[api_key] is not None:
             explicit_settings[api_key] = data[api_key]
     if explicit_settings:
-        validate_session_settings(adapter_name, explicit_settings, current_model=_final_model)
+        directory = a.catalog() if adapter_name == "agy" and any(
+            explicit_settings.get(key) for key in ("model", "effort", "permissionMode")) else None
+        validate_session_settings(adapter_name, explicit_settings, current_model=_final_model,
+                                  agy_directory=directory)
 
     # thinking / effort 的 config 回退值做宽容守卫：adapter 不支持或值非法时
     # 丢弃回退默认（与 stale-model guard 同语义），只有显式请求才硬拒绝。
@@ -3735,7 +3738,8 @@ def _normalize_context_setting_keys(data: dict) -> None:
 _PLUGIN_CONFIG_UNSET = object()
 
 
-def _apply_session_updates(s: sess.Session, data: dict, *, plugin_config=_PLUGIN_CONFIG_UNSET):
+def _apply_session_updates(s: sess.Session, data: dict, *, plugin_config=_PLUGIN_CONFIG_UNSET,
+                           agy_directory=None):
     """Apply model/mode/thinking/effort fields from data to a Session (in-place).
 
     Validate-first：所有显式设置先整体通过 adapter 能力校验，任一非法即抛
@@ -3760,16 +3764,18 @@ def _apply_session_updates(s: sess.Session, data: dict, *, plugin_config=_PLUGIN
         if key in data
     }
     if _explicit:
-        validate_session_settings(s.adapter, _explicit, current_model=s.model)
+        validate_session_settings(s.adapter, _explicit, current_model=s.model, agy_directory=agy_directory)
     if "model" in data:
         s.model = data["model"]
-        # Some adapters (currently Codex) expose model-specific effort levels.
+        # Some adapters expose model-specific effort levels.
         # Switching models must not leave an incompatible effort on the session;
         # an empty value delegates to the native model default.
         if "effort" not in data:
-            model_efforts = getattr(get_adapter(s.adapter), "model_efforts", {}).get(str(s.model))
+            model_efforts = ((agy_directory or {}).get("modelEfforts", {}) if s.adapter == "agy"
+                             else getattr(get_adapter(s.adapter), "model_efforts", {})).get(str(s.model))
             current_effort = s.adapter_config.get("effort", "")
-            if model_efforts and current_effort and current_effort not in model_efforts:
+            has_effort_catalog = bool(model_efforts) or (s.adapter == "agy" and model_efforts is not None)
+            if has_effort_catalog and current_effort and current_effort not in model_efforts:
                 s.set_adapter_field("effort", "")
     if "permissionMode" in data:
         s.permission_mode = data["permissionMode"] or None
@@ -5930,7 +5936,7 @@ async def ws_agent_endpoint(ws: WebSocket):
 
             elif msg_type == "spawn":
                 try:
-                    params = _build_session_params(msg)
+                    params = await _plugin_io(_build_session_params, msg)
                 except ValueError as exc:
                     await _send_ws(ws, {"type": "error", "message": str(exc)})
                     continue
@@ -10083,6 +10089,7 @@ async def _update_session_settings(session_id: str, data: dict):
     s = sess.get(session_id)
     if not s:
         return {"error": "Session not found"}
+    directory = None
     if "runtimeSettings" in data and s.adapter != "agy":
         return {"error": "The Session no longer uses the runtime for this settings request."}
     if s.adapter == "agy" and "runtimeSettings" in data:
@@ -10130,9 +10137,9 @@ async def _update_session_settings(session_id: str, data: dict):
                 _apply_mcp_servers(staged_session, data['mcpServers'], force=bool(data.get('forceMcp')))
                 return staged_session.adapter_config
             prepared = await _plugin_io(prepare_plugins)
-            _apply_session_updates(s, data, plugin_config=prepared)
+            _apply_session_updates(s, data, plugin_config=prepared, agy_directory=directory)
         else:
-                _apply_session_updates(s, data)
+            _apply_session_updates(s, data, agy_directory=directory)
     except ValueError as e:
         if previous_config is not None:
             s.adapter_config = previous_config
@@ -14418,7 +14425,7 @@ async def _import_session_locked(provider, adapter: str, data: dict) -> dict:
     # 使导入的会话能带 model / permission_mode / MCP / pan_access。
     # workdir 刻意保留外部项目路径（cwd），不落 data/workdirs/<name>。
     try:
-        params = _build_session_params(
+        params = await _plugin_io(_build_session_params,
             {
                 "adapter": adapter,
                 "name": name,
@@ -14470,8 +14477,12 @@ _AGY_IMPORT_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary(
 
 
 def _agy_import_workdir(value):
+    from packages.core.adapters.agy.catalog import is_catalog_workspace
+
     if not isinstance(value, str) or not Path(value).is_absolute():
         raise ValueError("AGY import requires the original absolute working directory from the session list.")
+    if is_catalog_workspace(Path(value).resolve()):
+        raise ValueError("Pan's AGY settings catalog is not a conversation to import.")
     return _resolve_workdir(value, strict_workdir=True)
 
 
@@ -15227,9 +15238,11 @@ def _validate_session_template_save_payload(data: dict) -> dict:
             validate_permission_mode(adapter, permission_mode)
         result["permission_mode"] = permission_mode
     if adapter_name == "agy":
-        validate_session_settings("agy", {
+        choices = {
             "model": result.get("model"), "permissionMode": result.get("permission_mode"),
-        })
+        }
+        if any(choices.values()):
+            validate_session_settings("agy", choices, agy_directory=adapter.catalog())
 
     if "system_prompt" in data:
         system_prompt = data["system_prompt"]
@@ -15296,7 +15309,7 @@ async def api_save_session_template(data: dict):
     base_template = payload.pop("baseTemplate", None)
     _ensure_manifest_fresh()
     try:
-        saved = _character_manager.save_session_template(
+        saved = await _plugin_io(_character_manager.save_session_template,
             target_id, payload, validate=_validate_session_template_save_payload,
             base_template=base_template,
         )
@@ -15322,6 +15335,7 @@ async def api_session_templates():
                 "name": t.name,
                 "adapter": t.adapter,
                 "model": t.model,
+                "permissionMode": t.permission_mode,
                 "mcpMode": t.mcp_mode,
                 "mcpServers": list(t.mcp_servers or []),
                 "pluginBindings": t.plugin_bindings,

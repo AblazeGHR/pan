@@ -404,8 +404,10 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
       {agySettings && staticConfig?.catalogError && !agySettings.config && (
         <div role="status">
           <p>{staticConfig.catalogError}</p>
-          <Button type="button" onClick={() => void useAdapterStore.getState().loadConfig('agy', true)}>Refresh options</Button>
         </div>
+      )}
+      {agySettings && !agySettings.config && (
+        <Button type="button" onClick={() => void useAdapterStore.getState().loadConfig('agy', true)}>Refresh options</Button>
       )}
       {agySettings && !agySettings.config && staticConfig && !staticConfig.catalogError && (
         <p className="text-xs text-text-secondary">{staticConfig.supportedSettings.length

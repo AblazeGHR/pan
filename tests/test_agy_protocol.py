@@ -20,6 +20,43 @@ def test_registration_only_exposes_supported_settings():
     assert adapter.takeover_command(None) == []
 
 
+@pytest.mark.parametrize("damage_record", [False, True])
+def test_catalog_does_not_reopen_without_verified_retirement(tmp_path, monkeypatch, damage_record):
+    from contextlib import contextmanager
+    from packages.core.adapters.agy import catalog
+
+    class Client:
+        capabilities = {}
+        retirement_confirmed = False
+
+        def _advertises(self, name):
+            return False
+
+        def _rpc(self, method, params):
+            assert method == "session/new"
+            return {"sessionId": "owned-catalog", "configOptions": []}
+
+    starts = []
+
+    @contextmanager
+    def unconfirmed(*args, **kwargs):
+        starts.append(1)
+        yield Client()
+        raise wrapper.TransportError("AGY process cleanup could not be confirmed.")
+
+    monkeypatch.setattr(catalog.session, "SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(catalog, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(catalog, "native_client", unconfirmed)
+    scope = (("synthetic",), "synthetic", 0, 0, "test-profile")
+    assert "cleanup could not be confirmed" in catalog.Catalog().read(["synthetic"], scope)["catalogError"]
+    if damage_record:
+        record, = (tmp_path / "agy-catalog").glob("*.json")
+        record.write_text("null", encoding="utf-8")
+    expected = "workspace changed" if damage_record else "retirement is unconfirmed"
+    assert expected in catalog.Catalog().read(["synthetic"], scope)["catalogError"]
+    assert starts == [1]
+
+
 @pytest.mark.parametrize("version,available", [(b"1.6.4\n", True), (b"1.5.9", False), (b"unknown", False)])
 def test_standalone_terminal_uses_supported_no_server_flag(monkeypatch, version, available):
     from packages.core.adapters.agy import adapter as agy

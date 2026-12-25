@@ -40,6 +40,7 @@ class Runtime:
         self.ws_url = f"ws://127.0.0.1:{port}/ws"
         self.process = None
         self.port = port
+        self.profile_name = "home"
         authenticate_user_requests(self)
 
     def request(self, method, path, *, timeout=10, **kwargs):
@@ -56,7 +57,7 @@ class Runtime:
         # Copy only OS/Python prerequisites and point all user data at the fixture.
         allowed = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "LANG"}
         env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
-        home = self.data_root / "home"
+        home = self.data_root / self.profile_name
         home.mkdir(exist_ok=True)
         env.update(dict.fromkeys(("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
                                   "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
@@ -74,6 +75,22 @@ class Runtime:
                  "--data-root", str(self.data_root)],
                 cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, **command_window_options(),
             )
+
+    def restart_owned_server(self):
+        children = psutil.Process(self.process.pid).children(recursive=True)
+        assert self.request("POST", "/__test/stop-owned-runtime") == {"ok": True}
+        assert self.process.wait(timeout=15) == 0
+        _, alive = psutil.wait_procs(children, timeout=3)
+        assert not alive
+        self.start()
+        wait_for(lambda: self.health_if_ready())
+
+    def health_if_ready(self):
+        try:
+            return self.request("GET", "/api/health")
+        except httpx.HTTPError:
+            assert self.process.poll() is None
+            return None
 
 
 @pytest.fixture
@@ -436,6 +453,55 @@ def test_agy_cold_settings_prepares_startup_without_sending_it(runtime):
     assert wire[-1]["params"]["prompt"] == [{"type": "text", "text": "isolated startup prompt"}]
 
 
+def test_agy_catalog_projects_the_official_mode_default(runtime):
+    (runtime.data_root / "default-plan").touch()
+    directory = runtime.request("GET", "/api/adapter/config?adapter=agy")
+    assert directory["permissionModes"][0]["value"] != "plan"
+    assert directory["defaultPermissionMode"] == "plan"
+    created = runtime.request("POST", "/api/sessions", json={
+        "adapter": "agy", "name": "agy-mode-default", "model": "fixture-large",
+    })
+    assert not created["permissionMode"]
+    assert not methods(runtime)
+    with ws_connect(runtime) as ws:
+        start(runtime, created["id"])
+        enqueue(runtime, created["id"], "respect official default")
+        assert result(ws, created["id"])["status"] == "done"
+    selection = runtime.request("GET", f"/api/sessions/{created['id']}/agy-settings")
+    assert next(item["currentValue"] for item in selection["options"] if item["id"] == "mode") == "plan"
+    assert all(call["params"].get("configId") != "mode" for call in runtime.calls()
+               if call.get("method") == "session/set_config_option")
+
+
+def test_agy_cold_websocket_spawn_leaves_other_requests_responsive(runtime):
+    (runtime.data_root / "hold-catalog").touch()
+    # The release is produced only after the competing HTTP call succeeds.
+    with connect(runtime.ws_url + "/agent", additional_headers=runtime.user_headers(),
+                 open_timeout=5, proxy=None) as ws:
+        ws.send(json.dumps({"type": "spawn", "name": "agy-ws-cold", "adapter": "agy",
+                            "model": "fixture-large"}))
+        wait_for(lambda: (runtime.data_root / "catalog-entered").exists())
+        try:
+            assert runtime.request("GET", "/api/health", timeout=2)
+        finally:
+            (runtime.data_root / "catalog-release").touch()
+        spawned = recv(ws, lambda e: e.get("type") in ("worker.spawned", "error"))
+        assert spawned["type"] == "worker.spawned", spawned
+    assert "session/prompt" not in methods(runtime)
+
+
+def test_agy_offline_patch_uses_one_snapshot_even_after_catalog_invalidation(runtime):
+    sid, _ = config_path(runtime, "snapshot-before-expiry")
+    (runtime.data_root / "catalog-single-read").touch()
+    path = f"/api/sessions/{sid}"
+    saved = runtime.request("PATCH", path, json={"model": "fixture-large", "effort": "max"})
+    assert (saved["model"], saved["effort"]) == ("fixture-large", "max")
+    assert (runtime.data_root / "catalog-single-read-used").exists()
+    observed = runtime.request("GET", path + "?view=metadata")
+    assert observed["runtimeSettings"]["status"] == "unopened"
+    assert not methods(runtime)
+
+
 def test_agy_catalog_refresh_keeps_paused_work_and_retires_the_probe(runtime):
     created = runtime.request("POST", "/api/sessions", json={
         "adapter": "agy", "name": "agy-cold-paused", "systemPrompt": "retain startup rules",
@@ -467,6 +533,54 @@ def test_agy_catalog_refresh_keeps_paused_work_and_retires_the_probe(runtime):
     assert [row["params"]["sessionId"] for row in loads] == ["synthetic-settings-catalog"]
     assert all(row["method"] != "session/prompt" for row in refreshed)
     assert all(not psutil.pid_exists(row["pid"]) for row in refreshed)
+
+
+def test_agy_catalog_recovers_its_known_id_after_server_restart_and_close_failure(runtime):
+    url = "/api/adapter/config?adapter=agy"
+    (runtime.data_root / "catalog-close-fails").touch()
+    assert "session/close" in runtime.request("GET", url)["catalogError"]
+    original = [call for call in runtime.calls(include_catalog=True) if call.get("method") == "session/new"]
+    assert len(original) == 1 and not psutil.pid_exists(original[0]["pid"])
+    (runtime.data_root / "catalog-close-fails").unlink()
+    runtime.restart_owned_server()
+    assert runtime.request("GET", url)["models"]
+    wire = runtime.calls(include_catalog=True)
+    assert sum(call.get("method") == "session/new" for call in wire) == 1
+    reopened = next(call for call in wire if call.get("method") == "session/load")
+    assert reopened["params"] == {
+        "sessionId": "synthetic-settings-catalog", "cwd": original[0]["params"]["cwd"], "mcpServers": [],
+    }
+    assert reopened["pid"] != original[0]["pid"]
+    assert not methods(runtime)
+
+
+def test_agy_catalog_does_not_reuse_a_conversation_in_another_host_profile(runtime):
+    url = "/api/adapter/config?adapter=agy"
+    first = runtime.request("GET", url)
+    assert "fixture-large" in first["models"]
+    runtime.profile_name = "alternate-home"
+    (runtime.data_root / "no-options").touch()
+    runtime.restart_owned_server()
+    assert runtime.request("GET", url)["models"] == []
+    calls = runtime.calls(include_catalog=True)
+    created = [call for call in calls if call.get("method") == "session/new"]
+    assert len(created) == 2
+    assert created[0]["params"]["cwd"] != created[1]["params"]["cwd"]
+    assert all(call.get("method") != "session/load" for call in calls)
+
+
+def test_agy_catalog_does_not_reissue_unknown_create_after_restart(runtime):
+    url = "/api/adapter/config?adapter=agy"
+    (runtime.data_root / "lose-catalog-new").touch()
+    assert "catalogError" in runtime.request("GET", url)
+    calls = runtime.calls(include_catalog=True)
+    assert sum(call.get("method") == "session/new" for call in calls) == 1
+    (runtime.data_root / "lose-catalog-new").unlink()
+    runtime.restart_owned_server()
+    rejected = runtime.request("GET", url + "&refresh=true")
+    assert "unconfirmed" in rejected["catalogError"]
+    assert not rejected["models"]
+    assert runtime.calls(include_catalog=True) == calls
 
 
 def test_agy_catalog_choice_rejected_at_first_execution_never_sends_prompt(runtime):
@@ -978,17 +1092,18 @@ def test_agy_native_import_real_browser(runtime):
 
 @requires_agy_chromium
 def test_agy_real_browser(runtime):
+    (runtime.data_root / "default-plan").touch()
     run_agy_browser(runtime, "agy_browser.mjs")
     wire = runtime.calls()
     assert [c["method"] for c in wire if c.get("method")] == [
-        "initialize", "session/new", *["session/set_config_option"] * 3, "session/prompt",
+        "initialize", "session/new", *["session/set_config_option"] * 2, "session/prompt",
         *["session/set_config_option"] * 2, "session/prompt",
         "initialize", "session/load", "session/prompt", "session/prompt",
         "session/fork", "session/close", "initialize", "session/load", "session/prompt",
     ]
     assert [(c["params"]["configId"], c["params"]["value"])
             for c in wire if c.get("method") == "session/set_config_option"] == [
-        ("model", "fixture-large"), ("mode", "plan"), ("thought_level", "max"),
+        ("model", "fixture-large"), ("thought_level", "max"),
         ("mode", "accept-edits"), ("mode", "default"),
     ]
     prompts = [c["params"]["prompt"] for c in wire if c.get("method") == "session/prompt"]

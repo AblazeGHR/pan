@@ -22,6 +22,24 @@ def fake_command(self):
 
 AgyAdapter.resolved_cli_argv = fake_command
 
+read_catalog = AgyAdapter.catalog
+
+
+def expiring_catalog(self, **kwargs):
+    if not (root / "catalog-single-read").exists():
+        return read_catalog(self, **kwargs)
+    entered = root / "catalog-single-read-used"
+    assert not entered.exists(), "This save attempted a second directory read"
+    entered.touch()
+    directory = read_catalog(self, **kwargs)
+    # A concurrent reload or TTL expiry can drop the cache after read and
+    # before validation. The request must use its own returned directory.
+    self.invalidate_models_cache()
+    return directory
+
+
+AgyAdapter.catalog = expiring_catalog
+
 from packages.web import server
 
 server._ALLOWED_WORKDIR_ROOTS = [root]

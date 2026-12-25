@@ -880,6 +880,7 @@ export interface SessionTemplate {
   name: string;
   adapter?: string;
   model?: string | null;
+  permissionMode?: string | null;
   mcpMode?: 'always' | 'optional' | 'never';
   mcpServers?: string[];
   pluginBindings?: PluginBinding[] | null;

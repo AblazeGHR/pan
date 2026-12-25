@@ -154,6 +154,9 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
   const model = showModel && staticConfig?.models.includes(draft.model ?? '') ? draft.model : undefined;
   const permissionMode = showPermission && staticConfig?.permissionModes.some(({ value }) => value === draft.permissionMode)
     ? draft.permissionMode : undefined;
+  const inheritedMode = adapter === 'agy' && staticConfig?.permissionModes.find(
+    ({ value }) => value === (selectedTemplate?.permissionMode || staticConfig.defaultPermissionMode),
+  );
   const modelEfforts = staticConfig?.modelEfforts?.[model ?? selectedTemplate?.model ?? staticConfig.defaultModel];
   const allowedEfforts = modelEfforts ?? (adapter === 'agy' ? [] : staticConfig?.effortValues ?? []);
   const effort = showEffort && allowedEfforts.includes(draft.effort ?? '') ? draft.effort : undefined;
@@ -747,7 +750,9 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
             choices={staticConfig!.models.map((value) => ({ value, label: staticConfig?.modelLabels?.[value] ?? formatModelLabel(value, staticConfig!.modelCreditMultipliers) }))}
             onChange={(value) => editAdapter({ model: value, effort: '' })} />}
           {showPermission && <NewSessionSetting label={adapter === 'agy' ? 'Mode' : 'Permission Mode'} value={permissionMode ?? ''}
-            choices={staticConfig!.permissionModes} placeholder="Inherit template / default" onChange={(value) => {
+            choices={staticConfig!.permissionModes}
+            placeholder={inheritedMode ? `Inherit ${inheritedMode.label}` : 'Inherit template / default'}
+            onChange={(value) => {
               if (adapter === 'agy' && value && !window.confirm('Apply this AGY permission mode to the new Session?')) return;
               editAdapter({ permissionMode: value });
             }} />}

@@ -37,6 +37,11 @@ class NativeClient(Bridge):
         self.fragments = None
         self.output_bytes = 0
         self.omitted_blocks = 0
+        self.retirement_confirmed = False
+
+    def _close(self):
+        super()._close()
+        self.retirement_confirmed = True
 
     def _rpc(self, method, params, **kwargs):
         timeout = min(SETUP_TIMEOUT, self.deadline - monotonic())

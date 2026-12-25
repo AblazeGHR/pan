@@ -55,8 +55,10 @@ try {
     if (configure) {
       const model = modal.getByRole('combobox', { name: 'Model', exact: true });
       const effort = modal.getByRole('combobox', { name: 'Effort / Thinking Level', exact: true });
+      const mode = modal.getByRole('combobox', { name: 'Mode', exact: true });
       await expect(model.getByRole('option', { name: 'Fixture Small' })).toBeAttached();
       await expect(model).toHaveValue('');
+      await expect(mode.locator('option:checked')).toHaveText('Inherit Plan');
       await model.selectOption('fixture-large');
       await expect(effort.getByRole('option', { name: 'Quick', exact: true })).toHaveCount(0);
       await effort.selectOption('deep');
@@ -151,8 +153,6 @@ try {
   await settingsButton.click();
   await expect(effort).toHaveValue('max');
   await expect(input).toHaveText('approve');
-  page.once('dialog', (dialog) => void dialog.accept());
-  await mode.selectOption('plan');
   await expect(mode).toHaveValue('plan');
   await expect(settings.getByRole('button', { name: 'Connect to AGY' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Separate AGY Terminal/ })).toHaveCount(0);
@@ -163,9 +163,9 @@ try {
   await expect(page.getByText('live', { exact: true }).first()).toBeVisible();
   const beforeFirstPrompt = (await wire()).filter((entry) => !entry.catalog && entry.method)
     .map((entry) => [entry.method, entry.params?.configId, entry.params?.value]);
-  expect(beforeFirstPrompt.slice(0, 6)).toEqual([
+  expect(beforeFirstPrompt).toEqual([
     ['initialize', undefined, undefined], ['session/new', undefined, undefined],
-    ['session/set_config_option', 'model', 'fixture-large'], ['session/set_config_option', 'mode', 'plan'],
+    ['session/set_config_option', 'model', 'fixture-large'],
     ['session/set_config_option', 'thought_level', 'max'], ['session/prompt', undefined, undefined],
   ]);
   await page.getByRole('button', { name: 'Allow', exact: true }).click();

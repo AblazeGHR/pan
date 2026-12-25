@@ -100,15 +100,27 @@ Model / Mode 字段，Effort 作为每个 Pan Session 的设置保存。目录�
   `session/options` 的运行时，先读取预览。当旧版本只在打开会话后发布选项，或需要核对
   其他模型的档位时，在 Pan 自有空临时目录建立一个可重开的目录会话。它没有 Pan Session、
   聊天 Worker、启动词、队列或客户端 MCP。每个模型的档位来自官方应用该型号的回执。
-  目录刷新复用已知 ID，结束后关闭自有 ACP 进程，期间不发送 `session/prompt`。
-- 目录保存在服务内存，作用域包含可执行文件和宿主配置目录，最长缓存一分钟；可刷新，也随
-  配置重载失效。失败显示官方登录、不可用或目录读取错误，成功但未发布选项时保留 CLI 默认。
-  目录会话是临时用途，官方版本若持久化空会话，可能在 CLI 留下空记录。没有外部账号变更
-  通知时，已打开界面的目录可能短暂过期，可从同一界面刷新。Pan 不读账号存储来推测作用域。
+  官方 1.6.4 隔离握手未公告 `session/options`。官方历史说明 `agy --output-format json models`
+  返回可用模型，较早官方仓库中的实测输出列出 CLI ID 和标签。它没有给出当前 ACP Mode，
+  也没有证明 CLI 的档位化 ID 与 ACP 选择器的 `model` 和 `thought_level` 对应。
+  [Google CLI 文档](https://antigravity.google/docs/cli/reference/) · [官方发布记录](https://github.com/google-antigravity/antigravity-cli/blob/d7c413c43d8e5c2f995c7e4181aa473fb46fc652/CHANGELOG.md) · [CLI 输出实测 #777](https://github.com/google-antigravity/antigravity-cli/issues/777)
+- 目录值在服务内存缓存一分钟，作用域包含可执行文件和宿主配置目录。普通设置里的 **Refresh options**
+  和配置重载可使其失效。Pan 数据目录持久记录探测工作目录、创建阶段和确认的官方 ID，
+  进程正常退出后服务重启可复用同一 ID。创建回执丢失或进程回收无法证明时停止新的写入。
+  官方 `session/close` 失败会报告错误。若自有进程树确认退出，下一次刷新仍只能复用已登记的 ID。
+  探测期间没有 `session/prompt`，其工作目录不进入 Pan 原生会话导入。官方版本仍可能在 CLI
+  留一条空记录。
+- 宿主配置目录的变化会废弃旧目录。已有目录只代表刚才的发现。ACP 鉴权状态启用时可报告登录
+  失效，但账号显示字段不能建立稳定身份，Pan 也不读取认证存储。外部同配置目录换号不可保证被
+  即时识别。可从普通设置刷新，刷新失败会撤掉可选目录，发送仍以当前官方会话回执为准。
+  [ACP 鉴权状态](https://agentclientprotocol.com/protocol/v1/authentication)
 - 未开始执行时，普通 PATCH 保存所选配置。执行桥在首条消息和重新建立运行时前按型号、
   模式和该型号的档位顺序用官方回执核验。无效或未获确认的设置使本次执行报错，原输入
   留在 Pan 记录，官方没有收到该 prompt。已连接时，普通设置 PATCH 每次提交一个值及
   Worker、代际、ACP 连接和选项版本，按回执整体更新选项。切换模式仍由 Pan 用户确认。
+  未选择 Mode 时使用官方公布的 `currentValue` 作为默认提示，查看控件不会写入该值。
+  HTTP/WS 创建、导入和模板保存通过既有线程边界查目录，离线 PATCH 的校验只用本次取得的
+  快照。目录刷新和会话保存分别保留自己的锁与所有权。
 - Pan 自动化用 `session_get(view="metadata")` 读取配置和 `runtimeSettings`，
   `model_catalog` 投影已有目录快照，不启动 CLI。受原权限限制的调用方可保存离线 Model
   或 Effort，在线修改仍带版本。AGY 没有发布的档位不可选。

@@ -161,6 +161,7 @@ def validate_session_settings(
     settings: dict,
     *,
     current_model: str | None = None,
+    agy_directory: dict | None = None,
 ) -> None:
     """校验一批显式 Session 设置（camelCase 键，与 API 请求体同形）。
 
@@ -185,7 +186,9 @@ def validate_session_settings(
     if a.name == "agy":
         agy = {key: settings[key] for key in ("model", "effort", "permissionMode") if settings.get(key)}
         if agy:
-            directory = a.catalog()
+            if agy_directory is None:
+                raise AdapterCapabilityError("Read the AGY catalog before saving these settings.")
+            directory = agy_directory
             if directory.get("catalogError"):
                 raise AdapterCapabilityError(directory["catalogError"])
             allowed = {
