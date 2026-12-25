@@ -87,7 +87,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
         .catch((e: Error) => showToast(e.message, 'error'));
     }
   }, [open, session?.id, showToast]);
-  const config = useAdapterStore((s) => s.getConfig());
+  const config = useAdapterStore((s) => session?.adapter === 'agy' ? null : s.getConfig());
   const applySettings = useAdapterStore((s) => s.applySettings);
   const loadSessions = useSessionStore((s) => s.loadSessions);
   const patchSessionSettings = useSessionStore((s) => s.patchSessionSettings);

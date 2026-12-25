@@ -113,6 +113,15 @@ describe('SettingsPopover optimistic session settings', () => {
     document.body.replaceChildren();
   });
 
+  it('keeps the previous adapter catalog out of an AGY Session', async () => {
+    setup({ ...session(), adapter: 'agy' });
+    await waitFor(() => expect(document.querySelector('[data-settings-popover]')).not.toBeNull());
+    expect(useAdapterStore.getState().currentAdapter).toBe('cbc');
+    expect(screen.queryByText('Model', { exact: true })).toBeNull();
+    expect(screen.queryByText('Permission Mode', { exact: true })).toBeNull();
+    expect(screen.queryByText('Effort', { exact: true })).toBeNull();
+  });
+
   it('shows the model and linked effort change before a deferred PATCH settles', async () => {
     const patch = deferred<Session>();
     const { applySettings } = setup();

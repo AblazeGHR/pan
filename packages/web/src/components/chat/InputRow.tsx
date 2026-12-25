@@ -877,7 +877,7 @@ export function InputRow() {
 
   // ── Adapter settings ──
   const agySettings = useAgySettings(currentSession?.adapter === 'agy' ? currentSessionId ?? undefined : undefined);
-  const config = useAdapterStore((s) => s.getConfig());
+  const config = useAdapterStore((s) => currentSession?.adapter === 'agy' ? null : s.getConfig());
   const steerCapability = useAdapterStore((s) => s.adapters.find(a => a.name === currentSession?.adapter)?.supportsSteer);
   const loadConfig = useAdapterStore((s) => s.loadConfig);
   const applySettings = useAdapterStore((s) => s.applySettings);
