@@ -175,7 +175,10 @@ def test_failed_reader_retires_real_process_without_watcher(tmp_path):
             publish(tmp_path, type='producer.ping', payload={'value': 'x' * 150000})
             await asyncio.wait_for(asyncio.shield(c.reader), 1)
             # No watcher was started. Reader failure must own teardown itself.
+            assert c.cleanup is not None
             await asyncio.wait_for(c.process.wait(), .5)
+            # Process exit can precede cancellation and joining of the pipes.
+            await asyncio.wait_for(asyncio.shield(c.cleanup), .5)
             assert not c.ready and c.handle not in svc.bus.handles
             assert c.stderr.done()
         finally:
