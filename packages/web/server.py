@@ -10244,36 +10244,48 @@ async def api_branch_session(session_id: str, data: dict):
     if err:
         return {"error": err}
 
-    # Fork via pure file operations — no CLI process spawned.
-    # 按 provider 统一调用（P0-2）：cbc=复制 JSONL、kimi=原生 `kimi fork`
-    # （2.3.1+，旧版目录复制）、opencode=SQLite 行复制，各自 fork_session 内部实现。
-    # kimi_home 仅对支持该 kwarg 的 provider（kimi）传递：MCP 会话的父会话状态
-    # 在隔离 HOME 里，真实 home 索引找不到，不传会导致 branch 直接失败。
     cwd = s.workdir or ""
-    provider = _sessions_provider(s.adapter)
-    if provider is None:
-        return {"error": f"Unknown adapter: {s.adapter}"}
-    home_kwargs = provider_kwargs(
-        provider.fork_session,
-        kimi_home=s.adapter_config.get("kimi_home_dir"))
-    try:
-        new_cli_id = provider.fork_session(s.cli_session_id, name, cwd or None, **home_kwargs)
-    except FileNotFoundError as e:
-        return {"error": str(e)}
-    except Exception as e:
-        return {"error": f"Fork failed: {e}"}
-
-    try:
-        history = provider.parse_history(
-            new_cli_id, cwd or None,
-            **provider_kwargs(provider.parse_history,
-                              kimi_home=s.adapter_config.get("kimi_home_dir")))
-        raw_usage_entries = provider.get_raw_usage(
-            new_cli_id, cwd or None,
-            **provider_kwargs(provider.get_raw_usage,
-                              kimi_home=s.adapter_config.get("kimi_home_dir")))
-    except Exception as e:
-        return {"error": f"Failed to parse forked session: {e}"}
+    if s.adapter == "agy":
+        if is_agent():
+            return {"error": "Only the Pan user can fork an AGY Session."}
+        expected = data.get("agyRuntime")
+        if not isinstance(expected, dict):
+            return {"error": "Open the AGY Session settings before forking."}
+        source_cli_id = s.cli_session_id
+        history = copy.deepcopy(s.history)
+        receipt = await worker.agy_settings_command(session_id, {
+            **{key: expected.get(key) for key in ("workerId", "generation", "connectionId", "revision")},
+            "action": "fork", "requestId": uuid.uuid4().hex,
+        })
+        new_cli_id = receipt.get("forkId")
+        if receipt["outcome"] != "confirmed" or not new_cli_id:
+            return {"error": receipt.get("error") or "AGY did not confirm the fork."}
+        source = sess.get(session_id, load_history=False)
+        if (source is None or source.adapter != "agy" or source.cli_session_id != source_cli_id
+                or _branch_ownership(source) != ownership):
+            return {"error": "AGY forked the conversation, but the Pan source changed. The fork was not attached."}
+        raw_usage_entries = []
+    else:
+        # Storage-backed providers own the native fork format and profile.
+        provider = _sessions_provider(s.adapter)
+        if provider is None:
+            return {"error": f"Unknown adapter: {s.adapter}"}
+        home_kwargs = provider_kwargs(provider.fork_session, kimi_home=s.adapter_config.get("kimi_home_dir"))
+        try:
+            new_cli_id = provider.fork_session(s.cli_session_id, name, cwd or None, **home_kwargs)
+        except FileNotFoundError as e:
+            return {"error": str(e)}
+        except Exception as e:
+            return {"error": f"Fork failed: {e}"}
+        try:
+            history = provider.parse_history(
+                new_cli_id, cwd or None,
+                **provider_kwargs(provider.parse_history, kimi_home=s.adapter_config.get("kimi_home_dir")))
+            raw_usage_entries = provider.get_raw_usage(
+                new_cli_id, cwd or None,
+                **provider_kwargs(provider.get_raw_usage, kimi_home=s.adapter_config.get("kimi_home_dir")))
+        except Exception as e:
+            return {"error": f"Failed to parse forked session: {e}"}
 
     # A branch is a new Pan Session even though its provider transcript was
     # copied from an existing native thread. Give the newly materialized rows
@@ -14629,6 +14641,8 @@ async def api_agy_settings(session_id: str):
 async def api_update_agy_settings(session_id: str, data: dict):
     if is_agent():
         raise HTTPException(403, "AGY settings are available to the Pan user.")
+    if data.get("action") not in ("open", "set", "cancel"):
+        raise HTTPException(422, "Unsupported AGY settings action.")
     return await worker.agy_settings_command(session_id, data)
 
 

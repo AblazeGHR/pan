@@ -22,6 +22,7 @@ interface Snapshot {
   revision?: number;
   error?: string;
   usage?: { used: number; size: number } | null;
+  canFork?: boolean;
 }
 
 interface Receipt {
@@ -68,8 +69,8 @@ export function useAgySettings(sessionId?: string) {
     if (!sessionId) return;
     void refresh();
     const stops = ['agy.settings', 'worker.spawned', 'worker.restarted', 'worker.destroyed',
-      'worker.crashed', 'worker.status', 'open'].map((type) => wsClient.on(type, (event) => {
-      if (type === 'open' || event.sessionId === sessionId) void refresh();
+      'worker.crashed', 'worker.zombie', 'worker.status', 'open', 'resync_required'].map((type) => wsClient.on(type, (event) => {
+      if (type === 'open' || type === 'resync_required' || event.sessionId === sessionId) void refresh();
     }));
     return () => {
       reads.current?.abort();

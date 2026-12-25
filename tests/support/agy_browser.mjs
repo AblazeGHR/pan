@@ -1,4 +1,6 @@
 import { createRequire } from 'node:module';
+import { unlink, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 
 const require = createRequire(new URL('../../packages/web/package.json', import.meta.url));
 const { chromium, expect } = require('@playwright/test');
@@ -6,6 +8,8 @@ const [base, executablePath] = process.argv.slice(2);
 if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base) || /:(8767|8768)$/.test(base)) {
   throw new Error('Owned ephemeral loopback server required');
 }
+const fixtureRoot = process.env.AGY_BROWSER_FIXTURE_ROOT;
+if (!fixtureRoot || !isAbsolute(fixtureRoot)) throw new Error('Owned AGY fixture directory required');
 let password = '';
 for await (const chunk of process.stdin) password += chunk;
 const browser = await chromium.launch({ executablePath, headless: true });
@@ -20,16 +24,21 @@ try {
   await page.getByLabel('管理员密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
   password = '';
-  await page.getByTitle('New with settings', { exact: true }).click({ timeout: 15000 });
-  const modal = page.getByRole('dialog', { name: 'New Session' });
-  await expect(modal.getByRole('option', { name: 'AGY (Google Antigravity CLI)' })).toBeAttached();
-  await modal.getByRole('combobox', { name: 'Adapter' }).selectOption('agy');
-  await modal.getByRole('textbox', { name: 'Session Name', exact: true }).fill('agy-browser');
-  const creation = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/sessions'
-    && r.request().method() === 'POST');
-  await modal.getByRole('button', { name: 'Create', exact: true }).click();
-  const created = await (await creation).json();
-  expect(created.adapter).toBe('agy');
+  async function createAgy(name) {
+    await page.getByTitle('New with settings', { exact: true }).click({ timeout: 15000 });
+    const modal = page.getByRole('dialog', { name: 'New Session' });
+    await expect(modal.getByRole('option', { name: 'AGY (Google Antigravity CLI)' })).toBeAttached();
+    await modal.getByRole('combobox', { name: 'Adapter' }).selectOption('agy');
+    await modal.getByRole('textbox', { name: 'Session Name', exact: true }).fill(name);
+    const creation = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/sessions'
+      && r.request().method() === 'POST');
+    await modal.getByRole('button', { name: 'Create', exact: true }).click();
+    const created = await (await creation).json();
+    expect(created.adapter).toBe('agy');
+    await expect(modal).toHaveCount(0);
+    return created;
+  }
+  const created = await createAgy('agy-browser');
   const input = page.getByRole('textbox', { name: '消息输入框' });
   await input.fill('approve');
   const settingsButton = page.getByRole('button', { name: 'Session settings', exact: true });
@@ -106,7 +115,8 @@ try {
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByText('Fixture received the image', { exact: true }).first()).toBeVisible();
   await settingsButton.click();
-  await expect(settings.getByText('AGY context: 128 / 4,096 tokens')).toBeVisible();
+  const windowSize = await page.evaluate(() => (4096).toLocaleString());
+  await expect(settings.getByText(`AGY context: 128 / ${windowSize} tokens`)).toBeVisible();
   await settingsButton.click();
   await input.fill('ask-choice');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
@@ -115,13 +125,41 @@ try {
   await page.getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(page.getByText('Fixture choice: accept', { exact: true }).first()).toBeVisible();
   await expect(page.getByText('AGY needs your input', { exact: true })).toHaveCount(0);
+  await settingsButton.click();
+  page.once('dialog', (dialog) => void dialog.accept('agy-browser-fork'));
+  const forked = page.waitForResponse((response) => (
+    new URL(response.url()).pathname === `/api/sessions/${created.id}/branch`
+    && response.request().method() === 'POST'
+  ));
+  await settings.getByRole('button', { name: 'Fork AGY Session', exact: true }).click();
+  const fork = await (await forked).json();
+  expect(fork.cliSessionId).toBe('synthetic-fork-1');
+  await expect(page.getByText('agy-browser-fork', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('Fixture choice: accept', { exact: true }).first()).toBeVisible();
+  await expect(settings).toHaveCount(0);
+  await input.fill('after browser branch');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('hello after browser branch', { exact: true }).first()).toBeVisible();
+  await createAgy('agy-browser-empty-options');
+  const needsLogin = join(fixtureRoot, 'needs-login');
+  await writeFile(needsLogin, '');
+  await settingsButton.click();
+  await settings.getByRole('button', { name: 'Open AGY settings', exact: true }).click();
+  await expect(settings.getByText(/sign-in required\. Run agy login/)).toBeVisible();
+  await expect(settings.getByText(/must-stay-in-runtime/)).toHaveCount(0);
+  await unlink(needsLogin);
+  await writeFile(join(fixtureRoot, 'no-options'), '');
+  await settings.getByRole('button', { name: 'Reconnect AGY settings', exact: true }).click();
+  await expect(settings.getByText('AGY did not publish any settings for this Session.')).toBeVisible();
+  await expect(model).toHaveCount(0);
   console.log(JSON.stringify({
     launch: executablePath ? 'explicit-chrome' : 'playwright-headless-shell',
     browser: browser.version(), adapter: created.adapter, createClick: true,
     modelChanged: true, effortShortcut: true, modeDeniedThenConfirmed: true,
     sendClick: true, liveTextBeforeApproval: true, approvalClick: true, finalVisible: true,
     recoveredSettings: true, separateTerminalInputAndClose: terminalTest, imageAttached: true,
-    contextUsageVisible: true, choiceFormSubmitted: true,
+    contextUsageVisible: true, choiceFormSubmitted: true, forkHistoryAndContinuation: true,
+    loginHintAndEmptyConfig: true,
   }));
 } finally {
   await browser.close();

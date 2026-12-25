@@ -229,7 +229,7 @@ class Bridge:
         self.config_phase, self.config_options = phase, options
         emit({"type": "agy.config", "session_id": self.session_id, "status": phase,
               "connectionId": self.config_connection, "revision": self.config_revision,
-              "options": options, "error": error})
+              "options": options, "error": error, "canFork": self._can_fork() and phase == "ready"})
 
     def _update(self, frame: dict, turn: Turn | None = None) -> None:
         params = frame.get("params")
@@ -436,6 +436,9 @@ class Bridge:
         capabilities = self.capabilities.get("sessionCapabilities")
         return isinstance(capabilities, dict) and isinstance(capabilities.get(name), dict)
 
+    def _can_fork(self) -> bool:
+        return self.active and self._advertises("fork") and self._advertises("close")
+
     def _check_setup_cancelled(self) -> None:
         if self.config_cancelled:
             raise RpcError("Session settings", {"code": -32800})
@@ -543,14 +546,37 @@ class Bridge:
             return "rejected", "AGY did not apply the requested value. Showing the values it returned."
         return "confirmed", ""
 
+    def _fork_session(self, request: dict) -> str:
+        if (not self._can_fork() or request.get("sessionId") != self.session_id
+                or request.get("connectionId") != self.config_connection
+                or request.get("revision") != self.config_revision):
+            raise RpcError("session/fork", {"code": -32602})
+        reply = self._rpc("session/fork", {
+            "sessionId": self.session_id, "cwd": str(Path.cwd()), "mcpServers": [],
+        })
+        new_id = reply.get("sessionId")
+        if not isinstance(new_id, str) or not new_id.strip() or new_id == self.session_id:
+            raise TransportError("AGY did not confirm a distinct, forked Session ID.")
+        # The fork is active on this connection. Retire it before another Pan
+        # Worker can attach, and let that new Worker bind its own MCP identity.
+        try:
+            self._rpc("session/close", {"sessionId": new_id})
+        except RpcError as exc:
+            raise TransportError("AGY did not confirm releasing the forked Session.") from exc
+        self._publish_config("ready", self.config_options)
+        return new_id
+
     def _configure(self, request: dict) -> None:
         self.config_request = request.get("requestId")
         self.config_cancelled = self.cancel_requested = False
         opening = request.get("action") == "open"
         outcome, error = "confirmed", ""
+        fork_id = None
         try:
             if opening:
                 self._prepare_config()
+            elif request.get("action") == "fork":
+                fork_id = self._fork_session(request)
             else:
                 outcome, error = self._set_config(request)
         except RpcError as exc:
@@ -573,7 +599,7 @@ class Bridge:
             error = self.failure
         finally:
             emit({"type": "agy.config_receipt", "requestId": self.config_request,
-                  "outcome": outcome, "error": error})
+                  "outcome": outcome, "error": error, "forkId": fork_id})
             self.config_request = None
             self.config_cancelled = False
 

@@ -358,6 +358,40 @@ def test_agy_elicitation_accept_decline_cancel_and_undeclared_modes(runtime):
     assert [row["result"] for row in calls if row.get("id") == "free-form"] == [{"action": "cancel"}] * 3
 
 
+def test_agy_fork_releases_distinct_child_before_continuing(runtime):
+    sid, path = config_path(runtime, "agy-source")
+    start(runtime, sid)
+    with ws_connect(runtime) as ws:
+        enqueue(runtime, sid, "before branch")
+        assert result(ws, sid)["result"] == "hello before branch"
+
+    branch_path = f"/api/sessions/{sid}/branch"
+    wait_for(lambda: not runtime.request("GET", path)["turnBusy"])
+    snapshot = runtime.request("GET", path)
+    assert snapshot["canFork"] is True
+    branched = runtime.request("POST", branch_path, json={"name": "agy-forked", "agyRuntime": snapshot})
+    assert branched["cliSessionId"] == "synthetic-fork-1"
+    assert branched["id"] != sid
+    assert methods(runtime)[-2:] == ["session/fork", "session/close"]
+    assert runtime.calls()[-1]["params"] == {"sessionId": branched["cliSessionId"]}
+    assert runtime.request("POST", branch_path, json={"name": "stale", "agyRuntime": snapshot})["error"]
+    assert methods(runtime).count("session/fork") == 1
+    with ws_connect(runtime) as ws:
+        start(runtime, branched["id"])
+        enqueue(runtime, branched["id"], "after branch")
+        assert result(ws, branched["id"])["result"] == "hello after branch"
+    assert methods(runtime)[-3:] == ["initialize", "session/load", "session/prompt"]
+    assert runtime.calls()[-1]["params"]["sessionId"] == branched["cliSessionId"]
+
+    (runtime.data_root / "fail-fork-close").touch()
+    failed = runtime.request("POST", branch_path, json={
+        "name": "unconfirmed-fork", "agyRuntime": runtime.request("GET", path),
+    })
+    assert "releasing the forked Session" in failed["error"]
+    assert not any(item["name"] == "unconfirmed-fork" for item in runtime.request("GET", "/api/sessions")["sessions"])
+    assert runtime.request("GET", path)["status"] == "error"
+
+
 def test_agy_normal_http_approval_cancel_reconnect(runtime):
     get = lambda path: runtime.request("GET", path)
     post = lambda path, payload: runtime.request("POST", path, json=payload)
@@ -487,6 +521,7 @@ def test_agy_real_browser(runtime):
 
     assert (ROOT / "packages" / "web" / "dist" / "index.html").is_file(), "build packages/web before running AGY Chromium"
     env = runtime.isolated_environment()
+    env["AGY_BROWSER_FIXTURE_ROOT"] = str(runtime.data_root)
     # Branded Chrome must resolve Windows' default data location before it
     # will allow DevTools against Playwright's separate temporary profile.
     app_data = Path(env["USERPROFILE"]) / "AppData"
@@ -516,6 +551,8 @@ def test_agy_real_browser(runtime):
     assert [c["method"] for c in wire if c.get("method")] == [
         "initialize", "session/new", *["session/set_config_option"] * 4,
         "session/prompt", "session/prompt", "initialize", "session/load", "session/prompt", "session/prompt",
+        "session/fork", "session/close", "initialize", "session/load", "session/prompt",
+        "initialize", "session/new", "initialize", "session/new",
     ]
     assert [(c["params"]["configId"], c["params"]["value"])
             for c in wire if c.get("method") == "session/set_config_option"] == [
@@ -526,6 +563,8 @@ def test_agy_real_browser(runtime):
     assert prompts[2][0]["text"].startswith("with image")
     assert prompts[2][-1]["type"] == "image" and prompts[2][-1]["mimeType"] == "image/png"
     assert prompts[3][0]["text"] == "ask-choice"
+    assert prompts[4][0]["text"] == "after browser branch"
+    assert [call["params"]["sessionId"] for call in wire if call.get("method") == "session/prompt"][-1] == "synthetic-fork-1"
     assert any(call.get("result") == {"action": "accept", "content": {"strategy": "careful"}} for call in wire)
     assert [c["argv"] for c in wire if c.get("event") == "standalone-started"] == (
         [["--no-server", "--settings", '{"agentViewOnStart":false}']] if os.name == "nt" else []

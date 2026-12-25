@@ -886,10 +886,14 @@ export async function handoffSession(id: string, options: HandoffOptions): Promi
   return data;
 }
 
-export async function branchSession(id: string, name: string): Promise<Session> {
+export async function branchSession(
+  id: string,
+  name: string,
+  agyRuntime?: { workerId?: string; generation?: number; connectionId?: string; revision?: number },
+): Promise<Session> {
   const data = await request<ApiSessionResponse>(`${BASE}/sessions/${id}/branch`, {
     method: 'POST',
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, agyRuntime }),
   });
   if (data.error) throw new Error(data.error);
   return data;

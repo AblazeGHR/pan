@@ -10212,7 +10212,10 @@ async def _receive_agy_config(w: Worker, event: dict) -> None:
         if not pending or event.get("requestId") != pending[0]:
             return
         w._agy_config_request = None
-        pending[1].set_result({"outcome": event["outcome"], "error": event["error"]})
+        receipt = {"outcome": event["outcome"], "error": event["error"]}
+        if isinstance(event.get("forkId"), str):
+            receipt["forkId"] = event["forkId"]
+        pending[1].set_result(receipt)
         if w.pending_signal is not None:
             w.pending_signal.put_nowait({"type": "queue_signal"})
     else:
@@ -10230,7 +10233,7 @@ async def _receive_agy_config(w: Worker, event: dict) -> None:
                     or previous_model.get("currentValue") != next_model.get("currentValue")):
                 w._agy_usage = None
             w._agy_config = {key: event[key] for key in (
-                "status", "connectionId", "revision", "options", "error",
+                "status", "connectionId", "revision", "options", "error", "canFork",
             )}
     await _agy_settings_changed(w)
 
@@ -10243,7 +10246,7 @@ async def agy_settings_command(session_id: str, data: dict) -> dict:
         return {"outcome": "rejected", "error": message}
 
     action, request_id = data.get("action"), data.get("requestId")
-    if (action not in ("open", "set", "cancel") or not isinstance(request_id, str)
+    if (action not in ("open", "set", "cancel", "fork") or not isinstance(request_id, str)
             or len(request_id) != 32 or any(c not in "0123456789abcdef" for c in request_id)):
         return reject("Invalid AGY settings request.")
     s = _sess.get(session_id)
@@ -10272,7 +10275,7 @@ async def agy_settings_command(session_id: str, data: dict) -> dict:
                 or w.native_control_mode != "pan" or _offline.is_illegal(s)):
             return reject("AGY is busy or unavailable. Wait for the current operation or restart the Session.")
         control = {"type": "agy.settings", "action": action, "requestId": request_id}
-        if action == "set":
+        if action in ("set", "fork"):
             snapshot = w._agy_config or {}
             if (data.get("workerId") != w.worker_id or type(data.get("generation")) is not int
                     or data["generation"] != w.generation or type(data.get("revision")) is not int
@@ -10280,13 +10283,18 @@ async def agy_settings_command(session_id: str, data: dict) -> dict:
                     or data.get("connectionId") != snapshot.get("connectionId")
                     or snapshot.get("status") not in ("preview", "ready")):
                 return reject("AGY settings changed. Choose again from the current options.")
-            key, value = data.get("configId"), data.get("value")
-            option = find_option(snapshot["options"], key) if isinstance(key, str) and key in CONFIG_IDS else None
-            if not isinstance(value, str) or not option or not any(
-                    choice["value"] == value for choice in option["options"]):
-                return reject("That value is unavailable for this AGY Session.")
-            control.update(configId=key, value=value, connectionId=data["connectionId"],
-                           revision=data["revision"])
+            control.update(connectionId=data["connectionId"], revision=data["revision"])
+            if action == "fork":
+                if not snapshot.get("canFork") or not s.cli_session_id or w.pending_interactions:
+                    return reject("The active AGY runtime cannot safely fork this Session.")
+                control["sessionId"] = s.cli_session_id
+            else:
+                key, value = data.get("configId"), data.get("value")
+                option = find_option(snapshot["options"], key) if isinstance(key, str) and key in CONFIG_IDS else None
+                if not isinstance(value, str) or not option or not any(
+                        choice["value"] == value for choice in option["options"]):
+                    return reject("That value is unavailable for this AGY Session.")
+                control.update(configId=key, value=value)
         receipt = asyncio.get_running_loop().create_future()
         w._agy_config_request = (request_id, receipt)
 

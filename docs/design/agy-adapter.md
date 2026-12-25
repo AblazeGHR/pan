@@ -109,6 +109,22 @@ AGY 能用 `elicitation/create` 请求回合内的结构化选择。Pan 在聊�
 [ACP v1 用量通知](https://agentclientprotocol.com/protocol/v1/schema#usageupdate) ·
 [官方 CLI 用量命令](https://antigravity.google/docs/cli/reference/)
 
+## 分叉、历史与转向
+
+当当前连接公告 `fork` 和 `close` 且源会话空闲时，**Session settings → Fork AGY Session**
+会通过官方 `session/fork` 创建独立会话。Pan 等待官方返回不同的 Session ID，再通过
+`session/close` 通知旧 ACP 进程释放新分支，确认后才把新会话交给普通 Pan Worker。
+聊天显示分叉时 Pan 已保存的历史，新分支续聊重新绑定官方 ID 和自身的 MCP 身份。
+会话回执无法确认时保留错误，交由用户核对；Pan 不自动分叉第二次。
+
+Google 记录了 AGY 客户端的回合内转向。ACP v1 的 `session/prompt` 未提供绑定既有回合的
+目标参数或转向回执。回合终止与发送相撞时，Pan 无法证明输入仍交给用户选中的回合，
+因此本接入的追加消息沿用普通队列。已绑定的历史随 Pan 会话保留，其他 AGY 对话的官方历史
+仍可在官方终端中查看。
+[官方 AGY ACP](https://antigravity.google/docs/ide/extensions/acp/) ·
+[ACP v1 分叉草案](https://github.com/agentclientprotocol/agent-client-protocol/blob/4d2733921c2959dc5d22c777af67ee37f394c706/docs/protocol/v1/draft/session-fork.mdx) ·
+[ACP v1 回合](https://agentclientprotocol.com/protocol/v1/prompt-turn)
+
 ## 附件
 
 使用聊天输入区现有的客户端上传或服务端选取入口。Pan 在正常队列准入中验证附件引用；

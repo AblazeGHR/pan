@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { terminalRequest, type TerminalView } from '@/services/terminal';
 import { useCapability } from '@/stores/platformStore';
 import { useSessionStore } from '@/stores/sessionStore';
+import { branchSession } from '@/services/api';
 
 const labels: Record<AgyOption['id'], string> = {
   model: 'Model', thought_level: 'Effort', mode: 'Mode',
@@ -52,16 +53,45 @@ function AgyStandaloneTerminal({ sessionId }: { sessionId: string }) {
 }
 
 export function AgySessionSettings({
-  sessionId, state,
-}: { sessionId: string; state: ReturnType<typeof useAgySettings> }) {
+  sessionId, state, onClose,
+}: { sessionId: string; state: ReturnType<typeof useAgySettings>; onClose: () => void }) {
   const { snapshot, notice, command, cancel, canCancel, refresh, isPending } = state;
+  const [forking, setForking] = useState(false);
+  const [forkError, setForkError] = useState('');
   const busy = isPending();
-  const disabled = busy || snapshot?.turnBusy;
+  const disabled = busy || snapshot?.turnBusy || forking;
   const error = notice || snapshot?.error;
+
+  const fork = async () => {
+    if (!snapshot?.canFork || disabled) return;
+    const store = useSessionStore.getState();
+    const source = store.sessions.find((session) => session.id === sessionId);
+    const name = window.prompt('Fork AGY Session name', `${source?.name || 'agy'}-branch`)?.trim();
+    if (!name) return;
+    setForking(true);
+    setForkError('');
+    try {
+      const forked = await branchSession(sessionId, name, {
+        workerId: snapshot.workerId, generation: snapshot.generation,
+        connectionId: snapshot.connectionId, revision: snapshot.revision,
+      });
+      await store.loadSessions();
+      if (useSessionStore.getState().currentSessionId === sessionId) {
+        onClose();
+        await store.selectSession(forked.id);
+      }
+    } catch (reason) {
+      setForkError((reason as Error).message);
+      void refresh();
+    } finally {
+      setForking(false);
+    }
+  };
 
   return (
     <section aria-label="AGY session settings" className="space-y-2 text-xs">
       {error && <p role="status" className="text-danger">{error}</p>}
+      {forkError && <p role="status" className="text-danger">{forkError}</p>}
       {busy && <p role="status" className="text-text-secondary">Waiting for AGY…</p>}
       {canCancel && <Button onClick={() => void cancel()}>Cancel AGY settings request</Button>}
       {!snapshot && (
@@ -116,6 +146,9 @@ export function AgySessionSettings({
             <p className="text-text-secondary">
               AGY context: {snapshot.usage.used.toLocaleString()} / {snapshot.usage.size.toLocaleString()} tokens
             </p>
+          )}
+          {snapshot.canFork && (
+            <Button disabled={disabled} onClick={() => void fork()}>Fork AGY Session</Button>
           )}
         </>
       )}

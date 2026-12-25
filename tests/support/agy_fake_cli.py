@@ -20,6 +20,7 @@ assert Path.home() == root / "home"
 assert "PAN_AGY_MCP_SERVERS" not in os.environ
 session_id = "synthetic-provider-session"
 settings_file = root / "settings.json"
+forks_file = root / "forked-sessions.json"
 settings_lock = Lock()
 config_pending = None
 output_lock = Lock()
@@ -133,6 +134,8 @@ for line in sys.stdin:
         caps = {"resume": {}} if (root / "resume").exists() else {}
         if (root / "preview-options").exists():
             caps["options"] = {}
+        if not (root / "no-fork").exists():
+            caps.update(fork={}, close={})
         send(id=request, result={"protocolVersion": 1, "agentCapabilities": {
             "loadSession": not (root / "no-load").exists(),
             "mcpCapabilities": {"http": True},
@@ -148,7 +151,10 @@ for line in sys.stdin:
         send(id=request, result={"configOptions": options()})
     elif method in {"session/new", "session/load", "session/resume"}:
         assert params["cwd"] == str(Path.cwd())
-        assert method == "session/new" or params["sessionId"] == session_id
+        if method != "session/new":
+            forks = json.loads(forks_file.read_text()) if forks_file.exists() else []
+            assert params["sessionId"] in ["synthetic-provider-session", *forks]
+            session_id = params["sessionId"]
         if not (root / "preview-options").exists():
             assert "configOptions" not in params
         if (root / "needs-login").exists():
@@ -165,6 +171,20 @@ for line in sys.stdin:
             if method == "session/new":
                 result["sessionId"] = session_id
             send(id=request, result=result)
+    elif method == "session/fork":
+        assert prompt is None and not (root / "no-fork").exists()
+        assert params == {"sessionId": session_id, "cwd": str(Path.cwd()), "mcpServers": []}
+        forks = json.loads(forks_file.read_text()) if forks_file.exists() else []
+        fork = f"synthetic-fork-{len(forks) + 1}"
+        forks_file.write_text(json.dumps([*forks, fork]))
+        send(id=request, result={"sessionId": fork})
+    elif method == "session/close":
+        assert params["sessionId"] != session_id
+        assert params["sessionId"] in json.loads(forks_file.read_text())
+        if (root / "fail-fork-close").exists():
+            send(id=request, error={"code": -32603, "message": "Synthetic close failure"})
+        else:
+            send(id=request, result={})
     elif method == "session/set_config_option":
         assert prompt is None
         assert params["sessionId"] == session_id
