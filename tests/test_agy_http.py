@@ -1096,23 +1096,26 @@ def test_agy_real_browser(runtime):
     run_agy_browser(runtime, "agy_browser.mjs")
     wire = runtime.calls()
     assert [c["method"] for c in wire if c.get("method")] == [
-        "initialize", "session/new", *["session/set_config_option"] * 2, "session/prompt",
+        "initialize", "session/new", *["session/set_config_option"] * 3, "session/prompt",
         *["session/set_config_option"] * 2, "session/prompt",
-        "initialize", "session/load", "session/prompt", "session/prompt",
+        "initialize", "session/load", "session/prompt", "session/prompt", "session/prompt",
         "session/fork", "session/close", "initialize", "session/load", "session/prompt",
+        "initialize", "session/options", "session/new",
     ]
     assert [(c["params"]["configId"], c["params"]["value"])
             for c in wire if c.get("method") == "session/set_config_option"] == [
-        ("model", "fixture-large"), ("thought_level", "max"),
-        ("mode", "accept-edits"), ("mode", "default"),
+        ("model", "fixture-large"), ("mode", "default"), ("thought_level", "max"),
+        ("mode", "accept-edits"), ("mode", "plan"),
     ]
     prompts = [c["params"]["prompt"] for c in wire if c.get("method") == "session/prompt"]
     assert [p[0]["text"] for p in prompts[:2]] == ["approve", "disconnect"]
     assert prompts[2][0]["text"].startswith("with image")
     assert prompts[2][-1]["type"] == "image" and prompts[2][-1]["mimeType"] == "image/png"
-    assert prompts[3][0]["text"] == "ask-choice"
-    assert prompts[4][0]["text"] == "after browser branch"
+    assert [p[0]["text"] for p in prompts[3:]] == ["deny", "ask-choice", "after browser branch"]
     assert [call["params"]["sessionId"] for call in wire if call.get("method") == "session/prompt"][-1] == "synthetic-fork-1"
     assert any(call.get("result") == {"action": "accept", "content": {"strategy": "careful"}} for call in wire)
     assert not any(c.get("event") == "standalone-started" for c in wire)
     assert any(call.get("result") == {"outcome": {"outcome": "selected", "optionId": "once"}} for call in wire)
+    assert any(call.get("result") == {"outcome": {"outcome": "selected", "optionId": "deny"}} for call in wire)
+    preview_open = [c for c in wire if c.get("method")][-1]
+    assert preview_open["params"]["configOptions"] == [{"configId": "mode", "value": "default"}]

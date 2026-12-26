@@ -117,7 +117,8 @@ Model / Mode 字段，Effort 作为每个 Pan Session 的设置保存。目录�
 - 未开始执行时，普通 PATCH 保存所选配置。执行桥在首条消息和重新建立运行时前按型号、
   模式和该型号的档位顺序用官方回执核验。无效或未获确认的设置使本次执行报错，原输入
   留在 Pan 记录，官方没有收到该 prompt。已连接时，普通设置 PATCH 每次提交一个值及
-  Worker、代际、ACP 连接和选项版本，按回执整体更新选项。切换模式仍由 Pan 用户确认。
+  Worker、代际、ACP 连接和选项版本，按回执整体更新选项。Pan 用户主动选择 Mode 即表达
+  保存意图，在线请求携带 `confirmMode`，服务端继续校验可信身份与当前运行时版本。
   未选择 Mode 时使用官方公布的 `currentValue` 作为默认提示，查看控件不会写入该值。
   HTTP/WS 创建、导入和模板保存通过既有线程边界查目录，离线 PATCH 的校验只用本次取得的
   快照。目录刷新和会话保存分别保留自己的锁与所有权。
@@ -132,6 +133,15 @@ Model / Mode 字段，Effort 作为每个 Pan Session 的设置保存。目录�
 聊天设置开始，检查保存请求、持久值、首个 ACP prompt 前的配置回执，以及目录探测过程
 中的零 prompt。覆盖启动词、队列暂停、目录确认、桌面和窄屏。既有导入回放继续按
 原官方 Session ID 进入普通执行流程。
+
+此前普通 New Session、聊天工具栏、Session settings 和运行时预览在选择后又弹出浏览器确认。
+现在沿用其他 adapter 的直接选择行为。浏览器验收检查无设置弹窗、
+一次选择只提交一次，以及刷新后的保存值和官方回执。预览仍提示应用设置会打开官方会话，
+权限请求仍走独立审批，用户可拒绝。目录创建、控制权变更和结束 Worker 等操作保留原有确认。
+
+隔离 ACP 复现了一个既有预览限制。当预览的选择与先前保存的同一设置冲突时，桥接层可能在
+打开会话后重新应用先前值，继而拒绝本次设置。界面保留官方回执和旧值。此时可在打开后的
+设置里重新选择，普通在线保存继续使用当前运行时版本。
 
 [Google Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/#models-thinking-level-and-modes) ·
 [官方 CLI 目录](https://antigravity.google/docs/cli/reference/#subcommands) ·

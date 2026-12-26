@@ -92,13 +92,8 @@ export function useAgySettings(sessionId?: string) {
     if (selection && snapshot?.status !== 'ready' && snapshot?.status !== 'preview') return false;
     if (selection) {
       const option = snapshot?.options.find((entry) => entry.id === settingIds[selection.key]);
-      const choice = option?.options.find((entry) => entry.value === selection.value);
-      if (!choice || option?.currentValue === choice.value) return false;
-      if (selection.key === 'permissionMode' && !window.confirm(
-        `Change AGY mode to ${choice.name}?${choice.description ? `\n\n${choice.description}` : ''}`,
-      )) return false;
-      if (snapshot?.status === 'preview' && !window.confirm('Apply this setting and open the official AGY conversation?')) return false;
-      if (!isActive(sessionId) || isPending()) return false;
+      if (!option || option.currentValue === selection.value ||
+        !option.options.some((entry) => entry.value === selection.value)) return false;
     }
     const requestId = newRequestId();
     const path = settingsPath(sessionId);

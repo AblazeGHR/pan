@@ -200,7 +200,6 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
       if (agySettings?.config && (key === 'model' || key === 'effort' || key === 'permissionMode')) {
         return agySettings.command({ key, value: String(value) });
       }
-      if (agySettings && key === 'permissionMode' && !window.confirm('Apply this AGY permission mode?')) return false;
       const patch: SessionSettingPatch = { [key]: value } as SessionSettingPatch;
       // Codex exposes model-specific reasoning levels. Clear an effort that
       // the newly selected model cannot accept; empty means native default.

@@ -808,8 +808,9 @@ describe('New Session directory input', () => {
       cliStatus: { adapters: [cliStatus(), agy], available: ['cbc', 'agy'], hasAvailable: true },
       adapterConfigs: { ...useAdapterStore.getState().adapterConfigs,
         agy: { models: ['official-model'], defaultModel: 'official-model', effortValues: ['low'],
-          modelEfforts: { 'official-model': ['low'] }, permissionModes: [], defaultPermissionMode: '',
-          supportedSettings: ['model', 'effort'], executionModes: ['stream'] } },
+          modelEfforts: { 'official-model': ['low'] }, permissionModes: [{ value: 'plan', label: 'Plan' }],
+          defaultPermissionMode: 'plan', supportedSettings: ['model', 'effort', 'permissionMode'],
+          executionModes: ['stream'] } },
     });
     apiMock.fetchSessionTemplates.mockResolvedValue([
       { name: 'with-startup', adapter: 'agy', system_prompt_preview: 'template startup prompt' },
@@ -827,11 +828,20 @@ describe('New Session directory input', () => {
     expect(screen.queryByRole('button', { name: 'Create to configure' })).toBeNull();
     fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'official-model' } });
     fireEvent.change(screen.getByLabelText('Effort / Thinking Level'), { target: { value: 'low' } });
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    try {
+      fireEvent.change(screen.getByLabelText('Mode'), { target: { value: 'plan' } });
+      expect(confirm).not.toHaveBeenCalled();
+      expect(createNewSession).not.toHaveBeenCalled();
+    } finally {
+      confirm.mockRestore();
+    }
     fireEvent.click(screen.getByRole('button', { name: /^Create$/ }));
     await waitFor(() => expect(createNewSession).toHaveBeenCalledWith(
       'kept-name', null, 'agy', 'with-startup',
-      expect.objectContaining({ model: 'official-model', effort: 'low', mcpServers: [] }),
+      expect.objectContaining({ model: 'official-model', effort: 'low', permissionMode: 'plan', mcpServers: [] }),
     ));
+    expect(createNewSession).toHaveBeenCalledTimes(1);
   });
 
   it('never creates the directory or substitutes a different adapter after an availability change', async () => {

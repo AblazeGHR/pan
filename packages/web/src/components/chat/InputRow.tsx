@@ -908,7 +908,6 @@ export function InputRow() {
       await agySettings.command({ key, value: String(value) }, (error) => showToast(error, 'error'));
       return;
     }
-    if (liveSettings && key === 'permissionMode' && !window.confirm('Apply this AGY permission mode?')) return;
     const patch: SessionSettingPatch = { [key]: value } as SessionSettingPatch;
     if (key === 'model' && config?.modelEfforts) {
       const nextEfforts = config.modelEfforts[String(value)];
