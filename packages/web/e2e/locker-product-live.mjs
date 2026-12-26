@@ -196,20 +196,57 @@ try {
     expect((await gateClient.post(base+'/__test/locker/gate/release',{headers:gateHeaders})).ok()).toBe(true);
     await expect(msg(f.ordinary)).toHaveCount(0);
     auth = await login();
-    // Expire the server token without modifying frontend memory. The next
-    // real protected GET must return 401 and clear all old-user display data.
-    // Revoke the UI token from a separate client, leaving the browser's
-    // stale Cookie in place so the next protected request exercises 401.
-    record('external-revocation-start');
-    expect((await gateClient.post(base+'/api/automation/logout',{headers:auth})).ok()).toBe(true);
-    record('external-revocation-complete');
-    record('refresh-click-start');
-    await page.getByRole('button',{name:'Refresh Locker'}).click();
-    record('refresh-click-complete');
-    await expect(page.getByRole('button',{name:'登录',exact:true})).toBeVisible();
-    await expect(page.locator('.locker-timeline article')).toHaveCount(0);
-    await expect(page.locator('[data-testid^="locker-source-"]')).toHaveCount(0);
-    auth = await login();
+    const signIn = page.getByRole('button',{name:'登录',exact:true});
+    const refreshButton = page.getByRole('button',{name:'Refresh Locker'});
+    const sourceRows = page.locator('[data-testid^="locker-source-"]');
+    for (const order of ['response-first', 'assertion-first']) {
+      await expect(msg(f.ordinary)).toBeVisible();
+      await expect(card(f.approval)).toBeVisible();
+      await expect(sourceRows.first()).toBeVisible();
+      const revokedSockets = [...sockets];
+      if (order === 'response-first') {
+        // Reuse the existing response gate to hold an authorized refresh.
+        // Its button is busy while a different GET discovers revocation.
+        expect((await gateClient.post(base+'/__test/locker/gate/arm',{headers:gateHeaders})).ok()).toBe(true);
+        await refreshButton.click();
+        await expect.poll(async()=> (await (await gateClient.post(base+'/__test/locker/gate/status',{headers:gateHeaders})).json()).captured).toBe(true);
+        await expect(refreshButton).toBeDisabled();
+      }
+
+      const unauthorized = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.origin === base && url.pathname.startsWith('/api/')
+          && response.request().method() === 'GET' && response.status() === 401;
+      }).then(() => record('external-revocation-401', { order }));
+      const revokeAndRefresh = async () => {
+        record('external-revocation-start', { order });
+        expect((await gateClient.post(base+'/api/automation/logout',{headers:auth})).ok()).toBe(true);
+        record('external-revocation-complete', { order });
+        // A real focus refresh uses the app's normal GET path even when
+        // Refresh Locker is busy or an earlier 401 already unmounted it.
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      };
+      const assertCleared = async () => {
+        record('external-revocation-assert-clear', { order });
+        await expect(signIn).toBeVisible();
+        await expect(page.locator('.locker-timeline article')).toHaveCount(0);
+        await expect(sourceRows).toHaveCount(0);
+        await expect.poll(() => revokedSockets.every(socket => !sockets.has(socket))).toBe(true);
+      };
+      if (order === 'response-first') {
+        await Promise.all([revokeAndRefresh(), unauthorized]);
+        await expect(signIn).toBeVisible();
+        await assertCleared();
+        expect((await gateClient.post(base+'/__test/locker/gate/release',{headers:gateHeaders})).ok()).toBe(true);
+        await expect(msg(f.ordinary)).toHaveCount(0);
+        await expect(sourceRows).toHaveCount(0);
+      } else {
+        await Promise.all([assertCleared(), revokeAndRefresh(), unauthorized]);
+      }
+      auth = await login();
+      await expect(card(f.approval)).toBeVisible();
+      await expect(sourceRows.first()).toBeVisible();
+    }
     checks.push('logout, captured late GET, successor login and actual 401 leave no old-user rows or sources');
     await expect(msg(f.archived).getByRole('button',{name:'Mark read',exact:true})).toBeVisible();
     await expect(msg(f.archived).getByRole('button',{name:'Mark read',exact:true})).toBeVisible();
