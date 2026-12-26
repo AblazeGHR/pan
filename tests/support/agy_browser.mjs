@@ -306,22 +306,22 @@ try {
   expect(unexpectedDialogs).toEqual([]);
   expect((await (await narrowReceipt).json()).permissionMode).toBe('plan');
   await expect(mode).toHaveValue('plan');
-  await page.reload();
-  await page.getByTitle('Toggle sidebar', { exact: true }).click();
-  await page.locator('[data-session-card-id="' + narrow.id + '"]').click();
-  await page.getByTestId('mobile-sidebar-close').click();
-  await expect(page.getByTestId('topbar-session-name')).toHaveText('agy-browser-narrow');
-  await settingsButton.click();
+  async function reloadNarrowSettings() {
+    await page.reload();
+    await page.getByTitle('Toggle sidebar', { exact: true }).click();
+    await page.locator('[data-session-card-id="' + narrow.id + '"]').click();
+    await page.getByTestId('mobile-sidebar-close').click();
+    await expect(page.getByTestId('topbar-session-name')).toHaveText('agy-browser-narrow');
+    await settingsButton.click();
+  }
+  await reloadNarrowSettings();
   await expect(mode).toHaveValue('plan');
   await expect(page.getByRole('button', { name: /Separate AGY Terminal/ })).toHaveCount(0);
   expect(terminalLaunches).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
   // Seed the negotiated preview through its existing API so the selection runs
-  // through the real narrow-screen Settings UI with the preview's revision.
-  const previewSession = await createAgy('agy-browser-preview');
-  const previewPath = '/api/sessions/' + previewSession.id;
-  await settingsButton.click();
+  // through Settings with the revision and the Plan already saved above.
   await writeFile(join(fixtureRoot, 'preview-options'), '');
   const opened = await page.evaluate(async (path) => {
     const response = await fetch(path + '/agy-settings', {
@@ -329,26 +329,31 @@ try {
       body: JSON.stringify({ action: 'open', requestId: 'a00123456789abcdef0123456789abcd' }),
     });
     return { status: response.status, outcome: (await response.json()).outcome };
-  }, previewPath);
+  }, narrowPath);
   expect(opened).toEqual({ status: 200, outcome: 'confirmed' });
-  const preview = await (await page.request.get(base + previewPath + '/agy-settings')).json();
+  const preview = await (await page.request.get(base + narrowPath + '/agy-settings')).json();
   expect(preview.status).toBe('preview');
   await expect(settings.getByText(/Preview from AGY/)).toBeVisible();
   await expect(mode).toHaveValue('plan');
-  const previewReceipt = nextModeReceipt(previewPath, 'default');
+  const previewReceipt = nextModeReceipt(narrowPath, 'default');
   await mode.selectOption('default');
   expect(unexpectedDialogs).toEqual([]);
   expect((await (await previewReceipt).json()).outcome).toBe('confirmed');
   await expect(mode).toHaveValue('default');
-  const afterPreview = await (await page.request.get(base + previewPath + '?view=metadata')).json();
+  const afterPreview = await (await page.request.get(base + narrowPath + '?view=metadata')).json();
   expect(afterPreview.permissionMode).toBe('default');
+  expect(afterPreview.model).toBe('fixture-large');
+  expect(afterPreview.effort).toBe('deep');
   expect(afterPreview.runtimeSettings.status).toBe('ready');
+  await reloadNarrowSettings();
+  await expect(mode).toHaveValue('default');
+  await expect(effort).toHaveValue('deep');
   expect(modeWrites.map(({ path, body }) => [path, body.permissionMode, body.runtimeSettings?.confirmMode])).toEqual([
     [path, 'default', undefined],
     [path, 'accept-edits', true],
     [path, 'plan', true],
     [narrowPath, 'plan', undefined],
-    [previewPath, 'default', true],
+    [narrowPath, 'default', true],
   ]);
   expect(modeWrites.at(-1).body.runtimeSettings).toMatchObject({
     workerId: preview.workerId, generation: preview.generation, connectionId: preview.connectionId,

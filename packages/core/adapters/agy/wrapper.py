@@ -39,6 +39,10 @@ class WorkerClosed(Exception):
     pass
 
 
+class ConfigNotApplied(Exception):
+    pass
+
+
 class RpcError(Exception):
     def __init__(self, method: str, error: dict):
         code = error.get("code")
@@ -473,8 +477,14 @@ class Bridge:
         self._check_setup_cancelled()
         self.setup_update = None
         params = {"cwd": str(Path.cwd()), "mcpServers": self.servers}
+        chosen_id = initial["configId"] if initial is not None else None
         if initial is not None and self._advertises("options"):
             params["configOptions"] = [initial]
+            saved_model = self.initial_config.get("model")
+            preview_model = find_option(self.config_options, "model") or {}
+            if chosen_id == "thought_level" and saved_model and saved_model != preview_model.get("currentValue"):
+                # Applying a different saved model afterwards can reset the selected effort.
+                params["configOptions"].insert(0, {"configId": "model", "value": saved_model})
         if self.session_id:
             params["sessionId"] = self.session_id
             if self._advertises("resume"):
@@ -500,13 +510,22 @@ class Bridge:
             options = config_options(raw)
         except ValueError:
             self._publish_config("error", [], "AGY returned invalid Session settings.")
-            if self.initial_config:
+            if self.initial_config or initial is not None:
                 raise TransportError("AGY could not validate the saved settings. No prompt was sent.")
             return
+        if initial is not None and (find_option(options, chosen_id) or {}).get("currentValue") != initial["value"]:
+            raise ConfigNotApplied("AGY did not apply the requested value during Session setup.")
+        restored = {}
         for key, value in self.initial_config.items():
+            if key == chosen_id:
+                continue
             option = find_option(options, key)
             if not option or value not in {choice["value"] for choice in option["options"]}:
+                if chosen_id == "model" and key == "thought_level":
+                    # The model receipt defines which saved effort is still available.
+                    continue
                 raise TransportError(f"Saved AGY {key} is unavailable. Update Session settings before sending.")
+            restored[key] = value
             if option["currentValue"] != value:
                 updated = self._rpc("session/set_config_option", {
                     "sessionId": self.session_id, "configId": key, "value": value,
@@ -515,9 +534,10 @@ class Bridge:
                     options = config_options(updated.get("configOptions"))
                 except ValueError as exc:
                     raise TransportError("AGY returned an invalid settings receipt. No prompt was sent.") from exc
-        if any((find_option(options, key) or {}).get("currentValue") != value
-               for key, value in self.initial_config.items()):
+        if any((find_option(options, key) or {}).get("currentValue") != value for key, value in restored.items()):
             raise TransportError("AGY did not confirm the saved settings. No prompt was sent.")
+        if initial is not None and (find_option(options, chosen_id) or {}).get("currentValue") != initial["value"]:
+            raise ConfigNotApplied("AGY did not retain the requested value after applying the other settings.")
         self._publish_config("ready", options)
 
     def _close(self) -> None:
@@ -618,6 +638,7 @@ class Bridge:
         self.config_request = request.get("requestId")
         self.config_cancelled = self.cancel_requested = False
         opening = request.get("action") == "open"
+        preview_setup = request.get("action") == "set" and self.config_phase == "preview" and not self.active
         outcome, error = "confirmed", ""
         fork_id = None
         try:
@@ -627,11 +648,18 @@ class Bridge:
                 fork_id = self._fork_session(request)
             else:
                 outcome, error = self._set_config(request)
+        except ConfigNotApplied as exc:
+            self._fail_connection(str(exc))
+            outcome = "unknown" if self.cleanup_unconfirmed else "rejected"
+            error = self.failure
         except RpcError as exc:
             error = str(exc)
             outcome = "cancelled" if exc.code == -32800 else "rejected"
-            if exc.code in (-32000, -32002) or (opening and outcome != "cancelled"):
+            if (exc.code in (-32000, -32002) or (opening and outcome != "cancelled")
+                    or (preview_setup and self.active)):
                 self._fail_connection(error)
+                if preview_setup and self.cleanup_unconfirmed:
+                    outcome, error = "unknown", self.failure
             elif outcome == "cancelled" and not self.active and self.config_phase != "preview":
                 try:
                     self._close()

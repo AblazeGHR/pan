@@ -65,6 +65,8 @@ def options():
         "fixture-small": [("quick", "Quick"), ("balanced", "Balanced")],
         "fixture-large": [("deep", "Deep"), ("max", "Max")],
     }
+    if (root / "shared-effort").exists():
+        efforts["fixture-large"].append(("balanced", "Balanced"))
 
     def selector(key, name, values):
         return {"id": key, "type": "select", "name": name, "currentValue": current[key],
@@ -235,9 +237,14 @@ for line in sys.stdin:
         elif catalog_client and method == "session/new" and (root / "lose-catalog-new").exists():
             # The request got to the agent but its creating reply was lost.
             break
+        elif params.get("configOptions") and (root / "deny-preview-choice").exists():
+            send(id=request, error={"code": 403, "message": "Permission denied"})
         else:
             for choice in params.get("configOptions", []):
-                apply_choice(choice)
+                if not (root / "ignore-preview-choice").exists():
+                    apply_choice(choice)
+            if params.get("configOptions") and (root / "lose-preview-receipt").exists():
+                break
             if method == "session/load":
                 chunk("historical replay")
             result = {"configOptions": options()}

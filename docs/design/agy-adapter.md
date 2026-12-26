@@ -139,9 +139,10 @@ Model / Mode 字段，Effort 作为每个 Pan Session 的设置保存。目录�
 一次选择只提交一次，以及刷新后的保存值和官方回执。预览仍提示应用设置会打开官方会话，
 权限请求仍走独立审批，用户可拒绝。目录创建、控制权变更和结束 Worker 等操作保留原有确认。
 
-隔离 ACP 复现了一个既有预览限制。当预览的选择与先前保存的同一设置冲突时，桥接层可能在
-打开会话后重新应用先前值，继而拒绝本次设置。界面保留官方回执和旧值。此时可在打开后的
-设置里重新选择，普通在线保存继续使用当前运行时版本。
+预览的主动选择通过协商支持的初始 `configOptions` 随会话建立或恢复提交。此前桥接层在
+回执后重放了同一设置的旧值，导致选择失败。现在只有其他仍有效的保存值会继续应用。切换
+型号时依据回执确认旧档位是否可用。设置只有在最终官方状态确认后才更新 Pan。拒绝或回执
+不明时保留已保存值与已知官方会话 ID，界面显示错误。
 
 [Google Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/#models-thinking-level-and-modes) ·
 [官方 CLI 目录](https://antigravity.google/docs/cli/reference/#subcommands) ·

@@ -764,6 +764,177 @@ def test_agy_settings_preview_and_initial_resume(runtime):
     assert "session/prompt" not in methods(runtime)
 
 
+@pytest.mark.parametrize(("setup", "field", "config_id", "value", "effective", "stored", "restored"), [
+    ("new", "permissionMode", "mode", "default",
+     ("fixture-small", "default", "balanced"), ("fixture-small", "default", "balanced"),
+     [("thought_level", "balanced")]),
+    ("resume", "model", "model", "fixture-large",
+     ("fixture-large", "plan", "deep"), ("fixture-large", "plan", ""), []),
+    ("load", "effort", "thought_level", "quick",
+     ("fixture-small", "plan", "quick"), ("fixture-small", "plan", "quick"), []),
+])
+def test_agy_preview_selection_takes_precedence_over_saved_value(
+    runtime, setup, field, config_id, value, effective, stored, restored,
+):
+    sid, path = config_path(runtime, f"agy-preview-{setup}")
+    session = f"/api/sessions/{sid}"
+    initial = {"model": "fixture-small", "permissionMode": "plan", "effort": "balanced"}
+    saved = runtime.request("PATCH", session, json=initial)
+    assert {key: saved[key] for key in initial} == initial
+    original_id = None
+    if setup != "new":
+        assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+        original_id = runtime.request("GET", session + "?view=metadata")["cliSessionId"]
+        assert original_id == "synthetic-provider-session"
+        assert "error" not in runtime.request("POST", session + "/worker/restart", json={})
+    if setup == "resume":
+        (runtime.data_root / "resume").touch()
+    (runtime.data_root / "preview-options").touch()
+    assert "error" not in runtime.request("PATCH", session + "/queue/paused", json={"paused": True})
+    cursor = len(runtime.calls())
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    preview = runtime.request("GET", path)
+    assert preview["status"] == "preview"
+    assert methods(runtime)[-1] == "session/options"
+    # A cold settings-only Worker cannot start with queued work. Add the item
+    # after the preview exists, then ensure applying the choice leaves it alone.
+    assert runtime.request("POST", session + "/queue", json={"text": "leave this queued"})["ok"]
+    queued = runtime.request("GET", session + "/queue")["items"]
+    identity = {key: preview[key] for key in ("workerId", "generation", "connectionId", "revision")}
+    selection = {field: value, "runtimeSettings": {**identity, "requestId": uuid4().hex, "confirmMode": True}}
+    receipt = runtime.request("PATCH", session, json=selection)
+    wire = [call for call in runtime.calls()[cursor:] if call.get("method")]
+    assert receipt.get("outcome") == "confirmed", (
+        receipt.get("error"),
+        [(call["method"], call["params"].get("configOptions") or call["params"].get("value")) for call in wire],
+    )
+    assert [call["method"] for call in wire[-(2 + len(restored)):]] == [
+        "session/options", "session/" + setup, *["session/set_config_option"] * len(restored),
+    ]
+    opening = next(call for call in wire if call["method"] == "session/" + setup)
+    assert opening["params"].get("sessionId") == original_id
+    assert opening["params"]["configOptions"] == [{"configId": config_id, "value": value}]
+    assert [(call["params"]["configId"], call["params"]["value"]) for call in wire
+            if call["method"] == "session/set_config_option"] == restored
+    observed = option_snapshot(runtime, path)
+    assert tuple(observed[key][0] for key in ("model", "mode", "thought_level")) == effective
+    reread = runtime.request("GET", session + "?view=metadata")
+    # The detail response can substitute a global default for an empty effort.
+    # The list summary exposes the saved fields without applying defaults.
+    summary = next(row for row in runtime.request("GET", "/api/sessions")["sessions"] if row["id"] == sid)
+    assert tuple(summary[key] or "" for key in initial) == stored
+    assert reread["cliSessionId"] == "synthetic-provider-session"
+    assert runtime.request("PATCH", session, json=selection)["outcome"] == "rejected"
+    assert not any(call["method"] == "session/prompt" for call in wire)
+    assert "session/prompt" not in methods(runtime)
+    assert methods(runtime).count("session/new") == 1
+    assert runtime.request("GET", session + "/queue")["items"] == queued
+
+
+@pytest.mark.parametrize("field", ["model", "effort"])
+def test_agy_preview_preserves_compatible_model_and_effort(runtime, field):
+    (runtime.data_root / "shared-effort").touch()
+    (runtime.data_root / "preview-options").touch()
+    sid, path = config_path(runtime, f"agy-preview-compatible-{field}")
+    session = f"/api/sessions/{sid}"
+    if field == "model":
+        initial = {"model": "fixture-small", "permissionMode": "plan", "effort": "balanced"}
+        choice = "fixture-large"
+        setup_options = [{"configId": "model", "value": choice}]
+        restored = [("mode", "plan"), ("thought_level", "balanced")]
+    else:
+        initial = {"model": "fixture-large", "permissionMode": "plan", "effort": "deep"}
+        choice = "balanced"
+        setup_options = [{"configId": "model", "value": "fixture-large"},
+                         {"configId": "thought_level", "value": choice}]
+        restored = [("mode", "plan")]
+    saved = runtime.request("PATCH", session, json=initial)
+    assert {key: saved[key] for key in initial} == initial
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    preview = runtime.request("GET", path)
+    assert preview["status"] == "preview"
+    assert option_snapshot(runtime, path)["model"][0] == "fixture-small"
+    identity = {key: preview[key] for key in ("workerId", "generation", "connectionId", "revision")}
+    receipt = runtime.request("PATCH", session, json={
+        field: choice, "runtimeSettings": {**identity, "requestId": uuid4().hex},
+    })
+    assert receipt["outcome"] == "confirmed"
+    wire = runtime.calls()
+    opening = next(call for call in wire if call.get("method") == "session/new")
+    assert opening["params"]["configOptions"] == setup_options
+    assert [(call["params"]["configId"], call["params"]["value"]) for call in wire
+            if call.get("method") == "session/set_config_option"] == restored
+    reread = runtime.request("GET", session + "?view=metadata")
+    assert (reread["model"], reread["permissionMode"], reread["effort"]) == ("fixture-large", "plan", "balanced")
+    assert "session/prompt" not in methods(runtime)
+
+
+@pytest.mark.parametrize(("fixture", "outcome", "error"), [
+    ("deny-preview-choice", "rejected", "denied access"),
+    ("ignore-preview-choice", "rejected", "did not apply"),
+    ("lose-preview-receipt", "unknown", "not confirmed"),
+])
+def test_agy_preview_failure_keeps_saved_values_and_official_id(runtime, fixture, outcome, error):
+    sid, path = config_path(runtime, "agy-preview-failure")
+    session = f"/api/sessions/{sid}"
+    assert runtime.request("PATCH", session, json={"permissionMode": "plan"})["permissionMode"] == "plan"
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    official_id = runtime.request("GET", session + "?view=metadata")["cliSessionId"]
+    assert official_id
+    assert "error" not in runtime.request("POST", session + "/worker/restart", json={})
+    (runtime.data_root / "preview-options").touch()
+    trigger = runtime.data_root / fixture
+    trigger.touch()
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    preview = runtime.request("GET", path)
+    assert preview["status"] == "preview"
+    identity = {key: preview[key] for key in ("workerId", "generation", "connectionId", "revision")}
+    receipt = runtime.request("PATCH", session, json={
+        "permissionMode": "default",
+        "runtimeSettings": {**identity, "requestId": uuid4().hex, "confirmMode": True},
+    })
+    assert receipt["outcome"] == outcome and error in receipt["error"]
+    reread = runtime.request("GET", session + "?view=metadata")
+    assert (reread["permissionMode"], reread["cliSessionId"]) == ("plan", official_id)
+    assert "session/prompt" not in methods(runtime)
+    assert methods(runtime).count("session/new") == methods(runtime).count("session/load") == 1
+    assert methods(runtime).count("session/set_config_option") == 1  # Only the original Plan setup.
+    trigger.unlink()
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    reopened = runtime.request("GET", path)
+    assert reopened["status"] == "preview"
+    assert runtime.calls()[-1]["params"]["sessionId"] == official_id
+    assert methods(runtime).count("session/load") == 1
+
+
+def test_agy_preview_cancellation_during_setup_keeps_confirmed_id(runtime):
+    sid, path = config_path(runtime, "agy-cancel-preview")
+    session = f"/api/sessions/{sid}"
+    saved = runtime.request("PATCH", session, json={"model": "fixture-small", "permissionMode": "plan"})
+    assert (saved["model"], saved["permissionMode"]) == ("fixture-small", "plan")
+    (runtime.data_root / "preview-options").touch()
+    (runtime.data_root / "hold-config").touch()
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    preview = runtime.request("GET", path)
+    request_id = uuid4().hex
+    choice = {"action": "set", "requestId": request_id, **config_set(preview, "model", "fixture-large")}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(runtime.request, "POST", path, json=choice, timeout=httpx.Timeout(10, read=45))
+        wait_for(lambda: "session/set_config_option" in methods(runtime))
+        cancelled = runtime.request("POST", path, json={"action": "cancel", "requestId": request_id})
+        assert cancelled["outcome"] == "cancelling"
+        assert pending.result(timeout=10)["outcome"] == "cancelled"
+    reread = runtime.request("GET", session + "?view=metadata")
+    assert (reread["model"], reread["permissionMode"]) == ("fixture-small", "plan")
+    assert reread["cliSessionId"] == "synthetic-provider-session"
+    assert methods(runtime) == [
+        "initialize", "session/options", "session/new", "session/set_config_option", "$/cancel_request",
+    ]
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    assert runtime.calls()[-1]["params"]["sessionId"] == reread["cliSessionId"]
+    assert methods(runtime).count("session/new") == 1
+
+
 def test_agy_settings_delayed_cancel_queue_and_invalid_receipts(runtime):
     sid, path = config_path(runtime, "agy-config-cancel")
     assert config_command(runtime, path, "open")["outcome"] == "confirmed"
@@ -1100,12 +1271,12 @@ def test_agy_real_browser(runtime):
         *["session/set_config_option"] * 2, "session/prompt",
         "initialize", "session/load", "session/prompt", "session/prompt", "session/prompt",
         "session/fork", "session/close", "initialize", "session/load", "session/prompt",
-        "initialize", "session/options", "session/new",
+        "initialize", "session/options", "session/new", "session/set_config_option",
     ]
     assert [(c["params"]["configId"], c["params"]["value"])
             for c in wire if c.get("method") == "session/set_config_option"] == [
         ("model", "fixture-large"), ("mode", "default"), ("thought_level", "max"),
-        ("mode", "accept-edits"), ("mode", "plan"),
+        ("mode", "accept-edits"), ("mode", "plan"), ("thought_level", "deep"),
     ]
     prompts = [c["params"]["prompt"] for c in wire if c.get("method") == "session/prompt"]
     assert [p[0]["text"] for p in prompts[:2]] == ["approve", "disconnect"]
@@ -1117,5 +1288,5 @@ def test_agy_real_browser(runtime):
     assert not any(c.get("event") == "standalone-started" for c in wire)
     assert any(call.get("result") == {"outcome": {"outcome": "selected", "optionId": "once"}} for call in wire)
     assert any(call.get("result") == {"outcome": {"outcome": "selected", "optionId": "deny"}} for call in wire)
-    preview_open = [c for c in wire if c.get("method")][-1]
+    preview_open = [c for c in wire if c.get("method")][-2]
     assert preview_open["params"]["configOptions"] == [{"configId": "mode", "value": "default"}]
