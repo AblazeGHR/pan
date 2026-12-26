@@ -2,6 +2,8 @@
 
 CONFIG_IDS = {"model", "thought_level", "mode"}
 MODE_VALUES = {"default", "accept-edits", "auto", "plan"}
+BYPASS_MODE = "bypass"
+BYPASS_LABEL = "Bypass (--dangerously-skip-permissions)"
 
 
 def config_options(raw: object) -> list[dict]:

@@ -16,6 +16,8 @@ from ...config import resolve_pan_python_argv
 from ...platform import is_windows
 from ..mcp import _pan_module_for_entry, build_mcp_servers
 
+from .config_options import BYPASS_MODE
+
 LABEL = "AGY (Google Antigravity CLI)"
 INSTALL_HINT = "Install the official Antigravity CLI on the Pan host and make agy available on PATH."
 MCP_ENV = "PAN_AGY_MCP_SERVERS"
@@ -54,6 +56,20 @@ def acp_help_error(command: list[str]) -> str | None:
     return None
 
 
+def acp_bypass_error(command: list[str]) -> str | None:
+    """Check that agy acp --help advertises --dangerously-skip-permissions."""
+    if not command or not shutil.which(command[0]):
+        return "Official Antigravity CLI (agy) was not found."
+    if is_windows() and Path(command[0]).suffix.lower() != ".exe":
+        return "AGY requires the official native agy.exe."
+    help_result = _isolated_probe(command, "acp", "--help")
+    if help_result is None:
+        return "AGY could not run agy acp --help."
+    if help_result.returncode or b"--dangerously-skip-permissions" not in help_result.stdout:
+        return "This Antigravity CLI version does not expose --dangerously-skip-permissions for agy acp."
+    return None
+
+
 def _name_values(values: dict) -> list[dict]:
     return [{"name": name, "value": value} for name, value in values.items()]
 
@@ -63,12 +79,15 @@ class AgyAdapter:
     cli_label = LABEL
     cli_hint = INSTALL_HINT
     probe_cli = staticmethod(acp_help_error)
+    probe_bypass_cli = staticmethod(acp_bypass_error)
     approval_method = "agy/permission"
     execution_modes = ["stream"]
     # Recovery of a Pan-bound ID still requires a fresh ACP capability handshake.
     supports_resume = True
     supports_fork = False
     supports_native_interrupt = True
+    supports_native_steer = True
+    supports_steer_receipt = True
     session_config_options = True  # Negotiated by the live Worker, scoped to one Session.
     default_model = ""
     supported_models: list[str] = []
@@ -150,11 +169,18 @@ class AgyAdapter:
         error = self.probe_cli(command)
         if error:
             raise OSError(error)
+        bypass = s.permission_mode == BYPASS_MODE
+        if bypass:
+            bypass_error = self.probe_bypass_cli(command)
+            if bypass_error:
+                raise OSError(bypass_error)
         wanted = {key: value for key, value in (
-            ("model", s.model), ("mode", s.permission_mode), ("thought_level", s.adapter_config.get("effort")),
+            ("model", s.model),
+            ("mode", None if bypass else s.permission_mode),
+            ("thought_level", s.adapter_config.get("effort")),
         ) if value}
         return [*self.base_args(), *self.resume_args(s), "--config-options=" + json.dumps(wanted),
-                "--", *command, "acp"]
+                "--", *command, "acp", *(["--dangerously-skip-permissions"] if bypass else [])]
 
     def spawn_environment(self, s) -> dict[str, str]:
         servers = []
@@ -188,6 +214,15 @@ class AgyAdapter:
     def encode_control_message(self, control: dict) -> bytes:
         if control.get("type") == "interrupt":
             return b'{"type":"interrupt"}'
+        if control.get("type") == "steer":
+            text = str(control.get("text") or "").strip()
+            if not text:
+                raise ValueError("Steer text is required")
+            return json.dumps({
+                "type": "steer",
+                "text": text,
+                "requestId": control.get("requestId"),
+            }, ensure_ascii=False).encode("utf-8")
         if control.get("type") == "permission_response":
             return json.dumps({key: control[key] for key in ("type", "request_id", "decision")}).encode()
         if control.get("type") == "elicitation_response":

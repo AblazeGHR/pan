@@ -122,6 +122,68 @@ describe('SettingsPopover optimistic session settings', () => {
     expect(screen.queryByText('Effort', { exact: true })).toBeNull();
   });
 
+  it('allows changing AGY settings via standard PATCH while turnBusy and exposes bypass without confirm dialogs', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    const agySession = { ...session(), adapter: 'agy', model: 'm-a', permissionMode: 'default', effort: 'low' };
+    const { applySettings } = setup(agySession);
+    applySettings.mockResolvedValue({ ...agySession, permissionMode: 'bypass' });
+    const agySettings = {
+      snapshot: {
+        status: 'ready' as const,
+        workerId: 'w1',
+        generation: 1,
+        connectionId: 'c1',
+        revision: 1,
+        pending: false,
+        turnBusy: true,
+        bypassPermissions: false,
+        options: [
+          { id: 'model' as const, name: 'Model', currentValue: 'm-a', options: [{ value: 'm-a', name: 'Model A' }, { value: 'm-b', name: 'Model B' }] },
+          { id: 'mode' as const, name: 'Mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] },
+          { id: 'thought_level' as const, name: 'Effort', currentValue: 'low', options: [{ value: 'low', name: 'Low' }] },
+        ],
+      },
+      config: {
+        supportedSettings: ['model', 'effort', 'permissionMode'],
+        models: ['m-a', 'm-b'],
+        defaultModel: 'm-a',
+        modelLabels: { 'm-a': 'Model A', 'm-b': 'Model B' },
+        effortValues: ['low'],
+        currentEffort: 'low',
+        permissionModes: [
+          { value: 'default', label: 'Default' },
+          { value: 'plan', label: 'Plan' },
+          { value: 'bypass', label: 'Bypass (--dangerously-skip-permissions)' },
+        ],
+        defaultPermissionMode: 'default',
+        executionModes: ['stream'],
+      },
+      isPending: () => false,
+      command: vi.fn().mockResolvedValue(true),
+      cancel: vi.fn().mockResolvedValue(undefined),
+      refresh: vi.fn().mockResolvedValue(undefined),
+      canCancel: false,
+      notice: undefined,
+    };
+    cleanup();
+    const anchor = document.createElement('button');
+    anchor.getBoundingClientRect = () => ({
+      left: 20, top: 300, right: 48, bottom: 328, width: 28, height: 28, x: 20, y: 300, toJSON: () => ({}),
+    });
+    document.body.appendChild(anchor);
+    render(<SettingsPopover open onClose={() => {}} anchorRef={{ current: anchor }} agySettings={agySettings} />);
+    await act(async () => {});
+
+    const modeSelect = screen.getByLabelText('Mode') as HTMLSelectElement;
+    expect(modeSelect.disabled).toBe(false);
+    expect(screen.getByRole('option', { name: 'Bypass (--dangerously-skip-permissions)' })).toBeTruthy();
+
+    fireEvent.change(modeSelect, { target: { value: 'bypass' } });
+    await waitFor(() => expect(applySettings).toHaveBeenCalledWith('s1', { permissionMode: 'bypass' }));
+    expect(agySettings.command).not.toHaveBeenCalled();
+    expect(confirmSpy).not.toHaveBeenCalled();
+  });
+
   it('shows the model and linked effort change before a deferred PATCH settles', async () => {
     const patch = deferred<Session>();
     const { applySettings } = setup();

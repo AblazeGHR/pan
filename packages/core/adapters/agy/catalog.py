@@ -12,7 +12,7 @@ from ... import session
 from ...data_retention import _atomic_json, cross_process_file_lock
 from ...platform.process import ProcessOwnerError
 
-from .config_options import config_options, find_option
+from .config_options import BYPASS_LABEL, BYPASS_MODE, config_options, find_option
 from .sessions import native_client, valid_session_id
 from .wrapper import RpcError, TransportError
 
@@ -192,6 +192,8 @@ class Catalog:
             efforts[model["currentValue"]] = [item["value"] for item in effort["options"]]
         levels = list(dict.fromkeys(value for values in efforts.values() for value in values))
         modes = [{"value": item["value"], "label": item["name"]} for item in mode["options"]] if mode else []
+        if modes and not any(item["value"] == BYPASS_MODE for item in modes):
+            modes.append({"value": BYPASS_MODE, "label": BYPASS_LABEL})
         return {
             "models": [item["value"] for item in models],
             "modelLabels": {item["value"]: item["name"] for item in models},

@@ -72,6 +72,12 @@ Pan 保存官方 `session/load` 回放的用户和助手文本、思考文本及
 - ACP 工具权限使用 Pan 现有的审批卡和 Session 控制入口。审批只在当前运行的回合有效，
   浏览器断连后可同步仍待处理的卡片。批准只选择官方 `allow_once`。拒绝选择
   `reject_once`，缺少该选项时回复 `cancelled`。取消回合、审批到期或请求无法明确呈现时取消权限请求。
+- Mode 选择器在官方 ACP 公布可用 Mode 时额外提供 **`Bypass (--dangerously-skip-permissions)`**（`permissionMode="bypass"`）。
+  该模式通过官方 CLI 启动参数 `agy acp --dangerously-skip-permissions` 启用；启动前会用隔离的
+  `agy acp --help` 校验参数可用性，缺失时显式报错而不是静默降级。从/切换到 `bypass` 走普通
+  `PATCH /api/sessions/{id}` 并触发 Worker 重启（运行中则登记 `delayedRestart`，回合结束后自动重启生效）。
+  即使处于 `bypass` 模式，Pan 对官方仍发来的 `session/request_permission` 也不自动放行，以尊重 CLI
+  的显式 `deny` 规则、受保护命令与企业策略。
 - CLI 可以根据自身已有规则直接允许或拒绝操作。Pan 不声明 ACP 文件系统或终端能力，
   也不会代为读写文件或执行命令。对其它客户端请求返回协议的 method not found。
 - 普通消息、结构化附件、有限选项的 AGY 提问和官方发布的上下文占用可用。
@@ -116,8 +122,11 @@ Model / Mode 字段，Effort 作为每个 Pan Session 的设置保存。目录�
   [ACP 鉴权状态](https://agentclientprotocol.com/protocol/v1/authentication)
 - 未开始执行时，普通 PATCH 保存所选配置。执行桥在首条消息和重新建立运行时前按型号、
   模式和该型号的档位顺序用官方回执核验。无效或未获确认的设置使本次执行报错，原输入
-  留在 Pan 记录，官方没有收到该 prompt。已连接时，普通设置 PATCH 每次提交一个值及
-  Worker、代际、ACP 连接和选项版本，按回执整体更新选项。切换模式仍由 Pan 用户确认。
+  留在 Pan 记录，官方没有收到该 prompt。已连接且空闲时，普通设置 PATCH 每次提交一个值及
+  Worker、代际、ACP 连接和选项版本，通过 `session/set_config_option` 按回执整体更新选项。
+  **运行中（`turnBusy`）或切换 `bypass` 模式时**，前端与后端复用与 Codex 一致的普通 `PATCH` 流程：
+  先落盘保存并登记 `delayedRestart`，当前回合结束后自动重启 Worker 并应用新设置。
+  工具栏与设置弹窗不再对 AGY 模式切换弹二次 `window.confirm`（选择即确认）。
   未选择 Mode 时使用官方公布的 `currentValue` 作为默认提示，查看控件不会写入该值。
   HTTP/WS 创建、导入和模板保存通过既有线程边界查目录，离线 PATCH 的校验只用本次取得的
   快照。目录刷新和会话保存分别保留自己的锁与所有权。
@@ -169,9 +178,24 @@ AGY 能用 `elicitation/create` 请求回合内的结构化选择。Pan 在聊�
 聊天显示分叉时 Pan 已保存的历史，新分支续聊重新绑定官方 ID 和自身的 MCP 身份。
 会话回执无法确认时保留错误，交由用户核对；Pan 不自动分叉第二次。
 
-Google 记录了 AGY 客户端的回合内转向。ACP v1 的 `session/prompt` 未提供绑定既有回合的
-目标参数或转向回执。回合终止与发送相撞时，Pan 无法证明输入仍交给用户选中的回合，
-因此本接入的追加消息沿用普通队列。已绑定的历史随 Pan 会话保留，可访问的 CLI 和旧 ACP 对话可用 **Import Session** 导入。
+Google 文档记录了 `agy acp` 支持在回合运行期间再发送一条 `session/prompt` 来转向当前回合。
+Pan 已开启 `supports_native_steer = True` 与 `supports_steer_receipt = True`，支持输入框 Steer 与队列项 Steer：
+桥接在发起转向 prompt 前先 `seal()` 已有流式文本块，避免前后输出合并到同一条历史记录，
+并将官方对该 prompt 的返回映射为 `pan.steer_receipt`。
+由于 ACP v1 的 `session/prompt` 没有 `expectedTurnId` 参数，且官方会在等待权限审批或提问时拒绝并发 prompt，
+桥接在发送前会拒绝空闲状态、取消中、已有待处理审批/提问以及已有在途 Steer 的请求；
+连接异常断开或超时则上报 `outcome="unknown"`，不会自动重发。
+
+### 与 Codex 等既有 adapter 无法 1:1 保持一致的能力与原因
+
+- **Terminal TUI / 同会话接管（`takeover`）**：`agy` 没有已验证的同会话独占交接、互斥与回到 ACP 后历史同步契约；因此隐藏聊天 **Terminal TUI** 入口且 `takeover_command` 返回空。
+- **原地 Reimport 覆盖**：AGY 对话历史只能通过 `session/load` 回放且无法提供稳定的双向原语/无损匹配快照，只支持一次性导入新 Session。
+- **冷态离线 Branch（Fork）**：AGY 没有可供 Pan 直接复制的本地会话文件，必须在空闲且已公告 `fork`/`close` 的活连接上调用 `session/fork` → `session/close`。
+- **精确回合绑定的 Steer（`expectedTurnId`）**：ACP v1 `session/prompt` 不含目标回合 ID，回合自然结束与 Steer 发送竞态时无法由协议层原子拒收；另外存在待处理审批/提问时必须先处理再 Steer。
+- **System Prompt 注入（`systemPrompt.append`）**：`agy acp` 1.6.4 在 `_meta.antigravity.systemPrompt.append` 中公告了能力位，但公开文档未固化其请求字段 schema，目前仍按普通首条消息注入。
+- **累计 Token / 账号配额账本**：`agy acp` 仅发送上下文窗口占用（`usage_update`），不暴露 Codex 的本地 rollout 增量账本或五小时/周/月配额接口；配额继续由官方 `agy usage` 提供。
+- **原生标题回写（`write_custom_title`）**：ACP v1 未提供改标题接口，重命名仅更新 Pan 侧名称。
+- **静态模型/档位目录与免登录探针**：官方未提供与 ACP `model`/`thought_level`/`mode` 一一对应的离线 JSON 清单，仍需受监督的 `agy acp` 目录发现进程。
 [官方 AGY ACP](https://antigravity.google/docs/ide/extensions/acp/) ·
 [ACP v1 分叉草案](https://github.com/agentclientprotocol/agent-client-protocol/blob/4d2733921c2959dc5d22c777af67ee37f394c706/docs/protocol/v1/draft/session-fork.mdx) ·
 [ACP v1 回合](https://agentclientprotocol.com/protocol/v1/prompt-turn)

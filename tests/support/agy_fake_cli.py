@@ -9,7 +9,7 @@ from time import monotonic, sleep
 
 
 if sys.argv[1:] == ["acp", "--help"]:
-    print("Usage: agy acp [flags]\nStart the Agent Client Protocol (ACP) stdio server")
+    print("Usage: agy acp [flags]\nStart the Agent Client Protocol (ACP) stdio server\n  --dangerously-skip-permissions  Auto-approve all tool permission requests")
     raise SystemExit
 if sys.argv[1:] == ["--version"]:
     print("1.6.4")
@@ -125,9 +125,14 @@ if sys.argv[1:] == ["--no-server", "--settings", '{"agentViewOnStart":false}']:
     raise SystemExit
 
 
-assert sys.argv[1:] == ["acp"]
-record(event="started")
+assert sys.argv[1:] in (["acp"], ["acp", "--dangerously-skip-permissions"])
+bypass = "--dangerously-skip-permissions" in sys.argv[1:]
+record(event="started", bypass=bypass)
 prompt = None
+prompt_lock = Lock()
+hold_cancel = Event()
+hold_active = False
+deferred_steer = None
 native = (root / "native-import").exists()
 history_client = False
 native_ids = {"native-first", "native-selected", "native-extra"}
@@ -235,9 +240,14 @@ for line in sys.stdin:
         elif catalog_client and method == "session/new" and (root / "lose-catalog-new").exists():
             # The request got to the agent but its creating reply was lost.
             break
+        elif params.get("configOptions") and (root / "deny-preview-choice").exists():
+            send(id=request, error={"code": 403, "message": "Permission denied"})
         else:
             for choice in params.get("configOptions", []):
-                apply_choice(choice)
+                if not (root / "ignore-preview-choice").exists():
+                    apply_choice(choice)
+            if params.get("configOptions") and (root / "lose-preview-receipt").exists():
+                break
             if method == "session/load":
                 chunk("historical replay")
             result = {"configOptions": options()}
@@ -284,10 +294,60 @@ for line in sys.stdin:
             config_pending = None
         send(id=request, error={"code": -32800, "message": "Request cancelled"})
     elif method == "session/prompt":
+        if prompt is not None and hold_active:
+            assert params["sessionId"] == session_id
+            steer_text = params["prompt"][0]["text"]
+            if (root / "steer-reject").exists():
+                send(id=request, error={"code": -32603, "message": "Cannot steer right now"})
+            elif (root / "steer-deferred").exists():
+                with prompt_lock:
+                    deferred_steer = (request, steer_text)
+            else:
+                chunk(f"steered: {steer_text}")
+                send(id=request, result={"stopReason": "end_turn"})
+            continue
         assert prompt is None
         assert params["sessionId"] == session_id
         text = params["prompt"][0]["text"]
         prompt = request
+        if text == "hold-turn":
+            hold_active = True
+            hold_cancel.clear()
+            hold_id = request
+
+            def run_hold():
+                global prompt, hold_active, deferred_steer
+                chunk("pre-steer ")
+                (root / "turn-entered").touch()
+                while not hold_cancel.wait(0.02):
+                    if (root / "release-turn").exists():
+                        break
+                if hold_cancel.is_set():
+                    with prompt_lock:
+                        send(id=hold_id, result={"stopReason": "cancelled"})
+                        if deferred_steer is not None:
+                            send(id=deferred_steer[0], result={"stopReason": "cancelled"})
+                            deferred_steer = None
+                        prompt = None
+                        hold_active = False
+                    return
+                with prompt_lock:
+                    pending_steer = deferred_steer
+                    deferred_steer = None
+                if pending_steer is not None:
+                    send(id=hold_id, result={"stopReason": "end_turn"})
+                    sleep(0.05)
+                    chunk(f"post-steer: {pending_steer[1]}")
+                    send(id=pending_steer[0], result={"stopReason": "end_turn"})
+                else:
+                    chunk("hold-done")
+                    send(id=hold_id, result={"stopReason": "end_turn"})
+                with prompt_lock:
+                    prompt = None
+                    hold_active = False
+
+            Thread(target=run_hold, daemon=True).start()
+            continue
         if text == "quota":
             send(id=prompt, error={"code": 429, "message": "rate limit"})
         elif text == "disconnect":
@@ -321,6 +381,11 @@ for line in sys.stdin:
             })
             continue
         elif text in {"approve", "deny", "cancel"}:
+            if text == "approve" and bypass:
+                chunk("live bypass")
+                send(id=prompt, result={"stopReason": "end_turn"})
+                prompt = None
+                continue
             chunk("live ")
             update("agent_thought_chunk", content={"type": "text", "text": "thinking"})
             update("tool_call", toolCallId="tool", title="Synthetic shell", status="pending")
@@ -344,6 +409,9 @@ for line in sys.stdin:
         prompt = None
     elif method == "session/cancel":
         assert "id" not in msg and params == {"sessionId": session_id}
+        if hold_active:
+            hold_cancel.set()
+            continue
         send(id=prompt, result={"stopReason": "cancelled"})
         prompt = None
     elif request == "history-permission":

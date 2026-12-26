@@ -172,14 +172,12 @@ try {
   await expect(page.getByText('once', { exact: true }).first()).toBeVisible();
   await settingsButton.click();
   await expect(mode).toHaveValue('plan');
-  page.once('dialog', (dialog) => void dialog.accept());
   await mode.selectOption('accept-edits');
   await expect(settings.getByText(/denied access/)).toBeVisible();
   await expect(mode).toHaveValue('plan');
   const hold = join(fixtureRoot, 'hold-config');
   const release = join(fixtureRoot, 'release-config');
   await writeFile(hold, '');
-  page.once('dialog', (dialog) => void dialog.accept());
   const sentMode = page.waitForRequest((r) => new URL(r.url()).pathname === path && r.method() === 'PATCH');
   const modeReceipt = page.waitForResponse((r) => new URL(r.url()).pathname === path && r.request().method() === 'PATCH');
   await mode.selectOption('default');
@@ -253,6 +251,7 @@ try {
   await createAgy('agy-browser-narrow', { configure: true, newDirectory: true });
   await settingsButton.click();
   await expect(settings.getByRole('combobox', { name: 'Mode', exact: true })).toBeVisible();
+  await expect(settings.getByRole('combobox', { name: 'Mode', exact: true }).getByRole('option', { name: /Bypass/ })).toBeAttached();
   await expect(page.getByRole('button', { name: /Separate AGY Terminal/ })).toHaveCount(0);
   expect(terminalLaunches).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

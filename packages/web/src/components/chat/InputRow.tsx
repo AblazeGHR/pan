@@ -1,5 +1,5 @@
 import { lockerRequest, LockerRequestError } from '@/views/lockerModel';
-import { useRef, useCallback, useEffect, useState } from 'react';
+import { useRef, useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -887,9 +887,18 @@ export function InputRow() {
   // ── Adapter settings ──
   const liveSettings = currentSession?.adapter === 'agy';
   const agySettings = useAgySettings(liveSettings ? currentSessionId ?? undefined : undefined);
+  const delayedRestart = useWorkerStore((s) =>
+    currentSessionId ? s.delayedRestarts[currentSessionId] : undefined,
+  );
+  const pendingRestart = delayedRestart?.status === 'pending' || delayedRestart?.status === 'restarting';
   const staticConfig = useAdapterStore((s) => currentSession ? s.adapterConfigs[currentSession.adapter || 'cbc'] ?? null : null);
-  const config = agySettings.config ?? staticConfig;
-  const runtimeBusy = liveSettings && (agySettings.isPending() || !!agySettings.snapshot?.turnBusy);
+  const config = useMemo(() => {
+    if (!agySettings.config) return staticConfig;
+    if (!staticConfig?.modelEfforts) return agySettings.config;
+    return { ...agySettings.config, modelEfforts: staticConfig.modelEfforts };
+  }, [agySettings.config, staticConfig]);
+  const useLiveValues = !!agySettings.config && !pendingRestart;
+  const runtimeBusy = liveSettings && agySettings.isPending();
   const steerCapability = useAdapterStore((s) => s.adapters.find(a => a.name === currentSession?.adapter)?.supportsSteer);
   const loadConfig = useAdapterStore((s) => s.loadConfig);
   const applySettings = useAdapterStore((s) => s.applySettings);
@@ -904,11 +913,16 @@ export function InputRow() {
 
   const applySetting = async (key: string, value: unknown) => {
     if (!currentSession) return;
-    if (agySettings.config && (key === 'model' || key === 'permissionMode' || key === 'effort')) {
+    const togglingBypass = key === 'permissionMode' && (
+      String(value) === 'bypass'
+      || !!agySettings.snapshot?.bypassPermissions
+      || currentSession.permissionMode === 'bypass'
+    );
+    if (agySettings.config && !agySettings.snapshot?.turnBusy && !pendingRestart && !togglingBypass
+        && (key === 'model' || key === 'permissionMode' || key === 'effort')) {
       await agySettings.command({ key, value: String(value) }, (error) => showToast(error, 'error'));
       return;
     }
-    if (liveSettings && key === 'permissionMode' && !window.confirm('Apply this AGY permission mode?')) return;
     const patch: SessionSettingPatch = { [key]: value } as SessionSettingPatch;
     if (key === 'model' && config?.modelEfforts) {
       const nextEfforts = config.modelEfforts[String(value)];
@@ -918,8 +932,11 @@ export function InputRow() {
       }
     }
     try {
-      await patchSessionSettings(currentSession.id, patch, applySettings);
+      const result = await patchSessionSettings(currentSession.id, patch, applySettings);
       void loadSessions();
+      if (result.applied && (result.response as { requireRestart?: boolean }).requireRestart) {
+        showToast('配置已保存，Worker 将自动 respawn 后生效；当前 turn 结束后切换', 'info');
+      }
     } catch (e) {
       showToast((e as Error).message || 'Failed', 'error');
     }
@@ -1987,7 +2004,8 @@ export function InputRow() {
   const showPermPill = supportsSetting(config, 'permissionMode');
   const showThinking = supportsSetting(config, 'thinking');
   // Effort only makes sense with thinking enabled (mirrors SettingsPopover).
-  const modelEfforts = config?.modelEfforts?.[currentSession?.model || config?.defaultModel || ''];
+  const currentModelForEffort = (useLiveValues ? config?.defaultModel : currentSession?.model || config?.defaultModel) || '';
+  const modelEfforts = config?.modelEfforts?.[currentModelForEffort];
   const effortValues = modelEfforts ? ['', ...modelEfforts]
     : liveSettings && !agySettings.config ? [] : config?.effortValues || [];
   const showEffort = supportsSetting(config, 'effort') && (!showThinking || !!currentSession?.alwaysThinkingEnabled)
@@ -1997,12 +2015,13 @@ export function InputRow() {
   // "默认" placeholder instead.
   const validEffortValues = effortValues.filter((v) => v && String(v).trim() !== '');
   const hadEmptyEffort = effortValues.length !== validEffortValues.length;
-  const currentEffort = config?.currentEffort ?? (
-    currentSession?.effort && validEffortValues.includes(currentSession.effort.trim())
-      ? currentSession.effort
-      : hadEmptyEffort || liveSettings
-        ? ''
-        : (validEffortValues[0] ?? ''));
+  const currentEffort = useLiveValues && config?.currentEffort !== undefined
+    ? config.currentEffort
+    : (currentSession?.effort && validEffortValues.includes(currentSession.effort.trim())
+        ? currentSession.effort
+        : hadEmptyEffort || liveSettings
+          ? ''
+          : (validEffortValues[0] ?? ''));
   const effortSelectRef = useRef<HTMLSelectElement>(null);
 
   useEffect(() => {
@@ -2012,7 +2031,7 @@ export function InputRow() {
       if (
         sessionId !== currentSessionId || store.currentSessionId !== sessionId ||
         !currentSession || store.sessions.find((session) => session.id === sessionId) !== currentSession ||
-        (liveSettings ? agySettings.isPending() || agySettings.snapshot?.turnBusy :
+        (liveSettings ? agySettings.isPending() :
           useAdapterStore.getState().getConfig() !== config ||
           useAdapterStore.getState().currentAdapter !== (currentSession.adapter || 'cbc')) ||
         !showEffort || queueEditActive || !select?.isConnected || select.disabled ||
@@ -2325,7 +2344,7 @@ export function InputRow() {
                 </div>
               </div>
               <ModelPill
-                sessionModel={agySettings.config ? '' : currentSession.model || ''}
+                sessionModel={useLiveValues ? '' : currentSession.model || ''}
                 defaultModel={config?.defaultModel || ''}
                 models={config?.models || []}
                 multipliers={config?.modelCreditMultipliers}
@@ -2336,7 +2355,7 @@ export function InputRow() {
               />
               <div className="hidden md:flex">
                 <PermissionPill
-                  sessionMode={agySettings.config ? null : currentSession.permissionMode || null}
+                  sessionMode={useLiveValues ? null : currentSession.permissionMode || null}
                   defaultMode={config?.defaultPermissionMode || ''}
                   modes={config?.permissionModes || []}
                   disabled={runtimeBusy}

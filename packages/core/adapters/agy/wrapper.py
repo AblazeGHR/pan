@@ -17,7 +17,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 from packages.core.adapters.agy.adapter import MCP_ENV
-from packages.core.adapters.agy.config_options import config_options, find_option
+from packages.core.adapters.agy.config_options import BYPASS_MODE, config_options, find_option
 from packages.core.adapters.agy.elicitation import choice_form, valid_response
 from packages.core.adapters.agy.prompt_content import AttachmentError, PROMPT_FRAME_LIMIT, prompt_content
 from packages.core.platform.process import ProcessOwnerError, default_process_owner
@@ -36,6 +36,10 @@ class TransportError(Exception):
 
 
 class WorkerClosed(Exception):
+    pass
+
+
+class ConfigNotApplied(Exception):
     pass
 
 
@@ -161,9 +165,10 @@ class Turn:
         self.blocks: list[dict] = []
         self.tools: dict[str, dict] = {}
         self.text_bytes = 0
+        self.sealed = False
 
     def _block(self, role: str, **fields) -> dict:
-        block = {"role": role, "item_id": f"{self.prefix}:{len(self.blocks)}", **fields}
+        block = {"role": role, "item_id": f"{self.prefix}:{len(self.blocks)}", "finalized": False, **fields}
         self.blocks.append(block)
         return block
 
@@ -172,6 +177,14 @@ class Turn:
         emit({"type": "assistant", "item_id": block["item_id"], "final": final, "replace": True,
               "message": {"content": [{"type": "tool_use", "name": block["title"],
                                        "input": {"status": block["status"]}}]}})
+
+    def seal(self) -> None:
+        self.sealed = True
+        for block in self.blocks:
+            if block["role"] in ("assistant", "thinking") and not block.get("finalized"):
+                emit({"type": "assistant", "role": block["role"], "content": "".join(block["chunks"]),
+                      "item_id": block["item_id"], "final": True, "replace": True})
+                block["finalized"] = True
 
     def update(self, update: dict) -> None:
         kind = update.get("sessionUpdate")
@@ -198,9 +211,15 @@ class Turn:
         self.text_bytes += len(text.encode("utf-8", errors="replace"))
         if self.text_bytes > TURN_OUTPUT_LIMIT:
             raise TransportError("AGY turn exceeded the local stream size limit. Partial output was kept.")
-        block = self.blocks[-1] if self.blocks and self.blocks[-1]["role"] == role else None
+        block = (
+            self.blocks[-1]
+            if not self.sealed and self.blocks and self.blocks[-1]["role"] == role
+            and not self.blocks[-1].get("finalized")
+            else None
+        )
         if block is None:
             block = self._block(role, chunks=[])
+            self.sealed = False
         block["chunks"].append(text)
         # Incremental frames are lossless. The final replacement gives Pan one
         # durable block rather than a history row per token.
@@ -214,8 +233,10 @@ class Turn:
                 self._tool_event(block, final=True)
                 continue
             content = "".join(block["chunks"])
-            emit({"type": "assistant", "role": block["role"], "content": content,
-                  "item_id": block["item_id"], "final": True, "replace": True})
+            if not block.get("finalized"):
+                emit({"type": "assistant", "role": block["role"], "content": content,
+                      "item_id": block["item_id"], "final": True, "replace": True})
+                block["finalized"] = True
             if block["role"] == "assistant":
                 answer.append(content)
         return "".join(answer)
@@ -245,13 +266,21 @@ class Bridge:
         self.config_cancelled = False
         self.cleanup_unconfirmed = False
         self.initial_config = getattr(options, "config_options", {})
+        self.bypass_permissions = "--dangerously-skip-permissions" in self.command
+
+    @staticmethod
+    def _emit_steer_receipt(request_id, ok: bool, outcome: str, error: str = "") -> None:
+        if isinstance(request_id, str) and request_id:
+            emit({"type": "pan.steer_receipt", "requestId": request_id,
+                  "ok": ok, "outcome": outcome, "error": error})
 
     def _publish_config(self, phase: str, options: list[dict], error="") -> None:
         self.config_revision += 1
         self.config_phase, self.config_options = phase, options
         emit({"type": "agy.config", "session_id": self.session_id, "status": phase,
               "connectionId": self.config_connection, "revision": self.config_revision,
-              "options": options, "error": error, "canFork": self._can_fork() and phase == "ready"})
+              "options": options, "error": error, "canFork": self._can_fork() and phase == "ready",
+              "bypassPermissions": self.bypass_permissions})
 
     def _update(self, frame: dict, turn: Turn | None = None) -> None:
         params = frame.get("params")
@@ -372,71 +401,128 @@ class Bridge:
         self.request_seq += 1
         request_id = self.request_seq
         self.connection.send(id=request_id, method=method, params=params)
+        active_prompts: dict[int, str | None] = {request_id: None}
+        last_result: dict | None = None
         deadline = monotonic() + timeout
-        while True:
-            now = monotonic()
-            for token, (_, _, expires) in tuple(self.permissions.items()):
-                if expires <= now:
-                    self._resolve_permission(token, "cancel")
-            for token, (_, _, expires) in tuple(self.elicitations.items()):
-                if expires <= now:
-                    self._resolve_elicitation(token, "cancel")
-            if now >= deadline:
-                if turn is not None:
-                    raise TransportError("AGY did not confirm the prompt outcome before timeout. Restart this Session to reconnect.")
-                raise TransportError(f"AGY timed out during {method}. Restart this Session to reconnect.")
-            wake = min([deadline, *(p[2] for p in self.permissions.values()),
-                        *(request[2] for request in self.elicitations.values())])
-            try:
-                source, frame = self.inbox.get(timeout=max(0, wake - now))
-            except Empty:
-                continue
-            if source == "pan":
-                if frame is None:
-                    raise WorkerClosed
-                if frame.get("type") == "interrupt" and not self.cancel_requested:
-                    self.cancel_requested = True
+        try:
+            while True:
+                now = monotonic()
+                for token, (_, _, expires) in tuple(self.permissions.items()):
+                    if expires <= now:
+                        self._resolve_permission(token, "cancel")
+                for token, (_, _, expires) in tuple(self.elicitations.items()):
+                    if expires <= now:
+                        self._resolve_elicitation(token, "cancel")
+                if now >= deadline:
                     if turn is not None:
-                        self._cancel_interactions()
-                        self.connection.send(method="session/cancel", params={"sessionId": self.session_id})
+                        raise TransportError("AGY did not confirm the prompt outcome before timeout. Restart this Session to reconnect.")
+                    raise TransportError(f"AGY timed out during {method}. Restart this Session to reconnect.")
+                wake = min([deadline, *(p[2] for p in self.permissions.values()),
+                            *(request[2] for request in self.elicitations.values())])
+                try:
+                    source, frame = self.inbox.get(timeout=max(0, wake - now))
+                except Empty:
+                    continue
+                if source == "pan":
+                    if frame is None:
+                        raise WorkerClosed
+                    if frame.get("type") == "interrupt" and not self.cancel_requested:
+                        self.cancel_requested = True
+                        if turn is not None:
+                            self._cancel_interactions()
+                            self.connection.send(method="session/cancel", params={"sessionId": self.session_id})
+                            deadline = min(deadline, monotonic() + CANCEL_TIMEOUT)
+                    if (frame.get("type") == "agy.settings_cancel" and self.config_request is not None
+                            and frame.get("requestId") == self.config_request and not self.config_cancelled):
+                        self.connection.send(method="$/cancel_request", params={"requestId": request_id})
+                        self.config_cancelled = True
                         deadline = min(deadline, monotonic() + CANCEL_TIMEOUT)
-                if (frame.get("type") == "agy.settings_cancel" and self.config_request is not None
-                        and frame.get("requestId") == self.config_request and not self.config_cancelled):
-                    self.connection.send(method="$/cancel_request", params={"requestId": request_id})
-                    self.config_cancelled = True
-                    deadline = min(deadline, monotonic() + CANCEL_TIMEOUT)
-                if frame.get("type") == "permission_response":
-                    token = frame.get("request_id")
-                    decision = frame.get("decision")
-                    if isinstance(token, str) and token in self.permissions and decision in ("accept", "decline"):
-                        self._resolve_permission(token, decision)
-                if frame.get("type") == "elicitation_response":
-                    token = frame.get("request_id")
-                    if isinstance(token, str) and token in self.elicitations:
-                        self._resolve_elicitation(token, frame.get("action"), frame.get("content"))
-                if frame.get("type") == "agy.settings":
-                    emit({"type": "agy.config_receipt", "requestId": frame.get("requestId"),
-                          "outcome": "rejected", "error": "AGY is busy."})
-                if "text" in frame:
-                    raise TransportError("Pan sent another AGY prompt before the active turn finished.")
-                continue
-            if source is not self.connection:
-                continue
-            if frame is None or frame.get("jsonrpc") != "2.0":
-                raise TransportError("AGY ACP connection closed or received invalid data. Restart this Session to reconnect.")
-            if isinstance(frame.get("method"), str):
-                if type(frame.get("id")) in (str, int):
-                    self._handle_server_call(frame, turn)
-                elif frame["method"] == "session/update":
-                    self._update(frame, turn)
-                continue
-            if type(frame.get("id")) is not int or frame["id"] != request_id:
-                continue
-            if isinstance(frame.get("error"), dict) and "result" not in frame:
-                raise RpcError(method, frame["error"])
-            if isinstance(frame.get("result"), dict) and "error" not in frame:
-                return frame["result"]
-            raise TransportError(f"Invalid AGY ACP response to {method}.")
+                    if frame.get("type") == "permission_response":
+                        token = frame.get("request_id")
+                        decision = frame.get("decision")
+                        if isinstance(token, str) and token in self.permissions and decision in ("accept", "decline"):
+                            self._resolve_permission(token, decision)
+                    if frame.get("type") == "elicitation_response":
+                        token = frame.get("request_id")
+                        if isinstance(token, str) and token in self.elicitations:
+                            self._resolve_elicitation(token, frame.get("action"), frame.get("content"))
+                    if frame.get("type") == "agy.settings":
+                        emit({"type": "agy.config_receipt", "requestId": frame.get("requestId"),
+                              "outcome": "rejected", "error": "AGY is busy."})
+                    if frame.get("type") == "steer":
+                        pan_req_id = frame.get("requestId")
+                        text = frame.get("text")
+                        if turn is None or not self.active or self.failure:
+                            self._emit_steer_receipt(pan_req_id, False, "rejected", "AGY is not running an active turn.")
+                        elif self.cancel_requested:
+                            self._emit_steer_receipt(pan_req_id, False, "rejected", "AGY turn is being cancelled.")
+                        elif self.permissions or self.elicitations:
+                            self._emit_steer_receipt(
+                                pan_req_id, False, "rejected",
+                                "AGY is waiting for a permission or question answer; resolve it before steering.",
+                            )
+                        elif not isinstance(text, str) or not text.strip():
+                            self._emit_steer_receipt(pan_req_id, False, "rejected", "Steer text is required.")
+                        elif any(value is not None for value in active_prompts.values()):
+                            self._emit_steer_receipt(
+                                pan_req_id, False, "rejected", "Previous AGY Steer is still awaiting confirmation.",
+                            )
+                        else:
+                            turn.seal()
+                            self.request_seq += 1
+                            steer_rpc_id = self.request_seq
+                            self.connection.send(
+                                id=steer_rpc_id,
+                                method="session/prompt",
+                                params={"sessionId": self.session_id, "prompt": [{"type": "text", "text": text.strip()}]},
+                            )
+                            active_prompts[steer_rpc_id] = pan_req_id
+                        continue
+                    if "text" in frame:
+                        raise TransportError("Pan sent another AGY prompt before the active turn finished.")
+                    continue
+                if source is not self.connection:
+                    continue
+                if frame is None or frame.get("jsonrpc") != "2.0":
+                    raise TransportError("AGY ACP connection closed or received invalid data. Restart this Session to reconnect.")
+                if isinstance(frame.get("method"), str):
+                    if type(frame.get("id")) in (str, int):
+                        self._handle_server_call(frame, turn)
+                    elif frame["method"] == "session/update":
+                        self._update(frame, turn)
+                    continue
+                frame_id = frame.get("id")
+                if type(frame_id) is not int or frame_id not in active_prompts:
+                    continue
+                pan_req_id = active_prompts.pop(frame_id)
+                if pan_req_id is not None:
+                    if isinstance(frame.get("error"), dict) and "result" not in frame:
+                        self._emit_steer_receipt(
+                            pan_req_id, False, "rejected", str(RpcError("session/prompt", frame["error"])),
+                        )
+                    elif isinstance(frame.get("result"), dict) and "error" not in frame:
+                        last_result = frame["result"]
+                        self._emit_steer_receipt(pan_req_id, True, "accepted")
+                    else:
+                        self._emit_steer_receipt(
+                            pan_req_id, False, "unknown", "Invalid AGY ACP response to steer prompt.",
+                        )
+                        raise TransportError("Invalid AGY ACP response to steer prompt.")
+                else:
+                    if isinstance(frame.get("error"), dict) and "result" not in frame:
+                        raise RpcError(method, frame["error"])
+                    if isinstance(frame.get("result"), dict) and "error" not in frame:
+                        last_result = frame["result"]
+                    else:
+                        raise TransportError(f"Invalid AGY ACP response to {method}.")
+                if not active_prompts:
+                    return last_result
+        except BaseException as exc:
+            detail = str(exc) or "AGY turn ended before steer was confirmed."
+            for pan_req_id in list(active_prompts.values()):
+                if pan_req_id is not None:
+                    self._emit_steer_receipt(pan_req_id, False, "unknown", detail)
+            raise
 
     def _connect(self, *, cwd=None, client_capabilities=None) -> None:
         self.connection = Connection(self.command, self.inbox, cwd=cwd)
@@ -473,8 +559,14 @@ class Bridge:
         self._check_setup_cancelled()
         self.setup_update = None
         params = {"cwd": str(Path.cwd()), "mcpServers": self.servers}
+        chosen_id = initial["configId"] if initial is not None else None
         if initial is not None and self._advertises("options"):
             params["configOptions"] = [initial]
+            saved_model = self.initial_config.get("model")
+            preview_model = find_option(self.config_options, "model") or {}
+            if chosen_id == "thought_level" and saved_model and saved_model != preview_model.get("currentValue"):
+                # Applying a different saved model afterwards can reset the selected effort.
+                params["configOptions"].insert(0, {"configId": "model", "value": saved_model})
         if self.session_id:
             params["sessionId"] = self.session_id
             if self._advertises("resume"):
@@ -500,13 +592,24 @@ class Bridge:
             options = config_options(raw)
         except ValueError:
             self._publish_config("error", [], "AGY returned invalid Session settings.")
-            if self.initial_config:
+            if self.initial_config or initial is not None:
                 raise TransportError("AGY could not validate the saved settings. No prompt was sent.")
             return
+        if initial is not None and (find_option(options, chosen_id) or {}).get("currentValue") != initial["value"]:
+            raise ConfigNotApplied("AGY did not apply the requested value during Session setup.")
+        restored = {}
         for key, value in self.initial_config.items():
+            if key == "mode" and value == BYPASS_MODE:
+                continue
+            if key == chosen_id:
+                continue
             option = find_option(options, key)
             if not option or value not in {choice["value"] for choice in option["options"]}:
+                if chosen_id == "model" and key == "thought_level":
+                    # The model receipt defines which saved effort is still available.
+                    continue
                 raise TransportError(f"Saved AGY {key} is unavailable. Update Session settings before sending.")
+            restored[key] = value
             if option["currentValue"] != value:
                 updated = self._rpc("session/set_config_option", {
                     "sessionId": self.session_id, "configId": key, "value": value,
@@ -515,9 +618,10 @@ class Bridge:
                     options = config_options(updated.get("configOptions"))
                 except ValueError as exc:
                     raise TransportError("AGY returned an invalid settings receipt. No prompt was sent.") from exc
-        if any((find_option(options, key) or {}).get("currentValue") != value
-               for key, value in self.initial_config.items()):
+        if any((find_option(options, key) or {}).get("currentValue") != value for key, value in restored.items()):
             raise TransportError("AGY did not confirm the saved settings. No prompt was sent.")
+        if initial is not None and (find_option(options, chosen_id) or {}).get("currentValue") != initial["value"]:
+            raise ConfigNotApplied("AGY did not retain the requested value after applying the other settings.")
         self._publish_config("ready", options)
 
     def _close(self) -> None:
@@ -618,6 +722,7 @@ class Bridge:
         self.config_request = request.get("requestId")
         self.config_cancelled = self.cancel_requested = False
         opening = request.get("action") == "open"
+        preview_setup = request.get("action") == "set" and self.config_phase == "preview" and not self.active
         outcome, error = "confirmed", ""
         fork_id = None
         try:
@@ -627,11 +732,18 @@ class Bridge:
                 fork_id = self._fork_session(request)
             else:
                 outcome, error = self._set_config(request)
+        except ConfigNotApplied as exc:
+            self._fail_connection(str(exc))
+            outcome = "unknown" if self.cleanup_unconfirmed else "rejected"
+            error = self.failure
         except RpcError as exc:
             error = str(exc)
             outcome = "cancelled" if exc.code == -32800 else "rejected"
-            if exc.code in (-32000, -32002) or (opening and outcome != "cancelled"):
+            if (exc.code in (-32000, -32002) or (opening and outcome != "cancelled")
+                    or (preview_setup and self.active)):
                 self._fail_connection(error)
+                if preview_setup and self.cleanup_unconfirmed:
+                    outcome, error = "unknown", self.failure
             elif outcome == "cancelled" and not self.active and self.config_phase != "preview":
                 try:
                     self._close()
@@ -716,6 +828,10 @@ class Bridge:
                         break
                     if isinstance(frame.get("text"), str):
                         self._turn(frame["text"], frame.get("attachments"))
+                    elif frame.get("type") == "steer":
+                        self._emit_steer_receipt(
+                            frame.get("requestId"), False, "rejected", "AGY is not running an active turn.",
+                        )
                     elif frame.get("type") == "agy.settings":
                         self._configure(frame)
                 elif source is self.connection:

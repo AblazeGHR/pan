@@ -1,5 +1,5 @@
 import { createPortal } from 'react-dom';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   useCurrentSession,
   useSessionStore,
@@ -88,8 +88,14 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
     }
   }, [open, session?.id, showToast]);
   const staticConfig = useAdapterStore((s) => session ? s.adapterConfigs[session.adapter || 'cbc'] ?? null : null);
-  const config = agySettings?.config ?? staticConfig;
-  const runtimeBusy = agySettings?.isPending() || agySettings?.snapshot?.turnBusy || false;
+  const pendingRestart = delayedRestart?.status === 'pending' || delayedRestart?.status === 'restarting';
+  const config = useMemo(() => {
+    if (!agySettings?.config) return staticConfig;
+    if (!staticConfig?.modelEfforts) return agySettings.config;
+    return { ...agySettings.config, modelEfforts: staticConfig.modelEfforts };
+  }, [agySettings?.config, staticConfig]);
+  const useLiveValues = !!agySettings?.config && !pendingRestart;
+  const runtimeBusy = agySettings?.isPending() || false;
   const applySettings = useAdapterStore((s) => s.applySettings);
   const loadSessions = useSessionStore((s) => s.loadSessions);
   const patchSessionSettings = useSessionStore((s) => s.patchSessionSettings);
@@ -197,10 +203,15 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
   const applySetting = useCallback(
     async (key: string, value: unknown): Promise<boolean> => {
       if (!session) return false;
-      if (agySettings?.config && (key === 'model' || key === 'effort' || key === 'permissionMode')) {
+      const togglingBypass = key === 'permissionMode' && (
+        String(value) === 'bypass'
+        || !!agySettings?.snapshot?.bypassPermissions
+        || (detailSession ?? session).permissionMode === 'bypass'
+      );
+      if (agySettings?.config && !agySettings.snapshot?.turnBusy && !pendingRestart && !togglingBypass
+          && (key === 'model' || key === 'effort' || key === 'permissionMode')) {
         return agySettings.command({ key, value: String(value) });
       }
-      if (agySettings && key === 'permissionMode' && !window.confirm('Apply this AGY permission mode?')) return false;
       const patch: SessionSettingPatch = { [key]: value } as SessionSettingPatch;
       // Codex exposes model-specific reasoning levels. Clear an effort that
       // the newly selected model cannot accept; empty means native default.
@@ -236,7 +247,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
         return false;
       }
     },
-    [session, detailSession, config, agySettings, effectiveWorkerId, applySettings, patchSessionSettings, loadSessions, showToast],
+    [session, detailSession, config, agySettings, pendingRestart, effectiveWorkerId, applySettings, patchSessionSettings, loadSessions, showToast],
   );
 
   const updateCodexNumber = async (
@@ -333,7 +344,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
     : session;
 
   const models = config?.models || [];
-  const currentModel = (agySettings?.config ? config?.defaultModel : s.model || config?.defaultModel) ?? '';
+  const currentModel = (useLiveValues ? config?.defaultModel : s.model || config?.defaultModel) ?? '';
   const modelOptions = models.includes(currentModel) ? models : [currentModel, ...models];
   const modes = config?.permissionModes || [];
   const showMode = supportsSetting(config, 'permissionMode');
@@ -348,12 +359,13 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
   // "默认" placeholder instead.
   const validEffortValues = effortValues.filter((v) => v && String(v).trim() !== '');
   const hadEmpty = effortValues.length !== validEffortValues.length;
-  const currentEffort = config?.currentEffort ?? (
-    s.effort && validEffortValues.includes(s.effort.trim())
-      ? s.effort
-      : hadEmpty || agySettings
-        ? ''
-        : (validEffortValues[0] ?? ''));
+  const currentEffort = useLiveValues && config?.currentEffort !== undefined
+    ? config.currentEffort
+    : (s.effort && validEffortValues.includes(s.effort.trim())
+        ? s.effort
+        : hadEmpty || agySettings
+          ? ''
+          : (validEffortValues[0] ?? ''));
   // Output Mode selector is shown only when the adapter exposes more than one
   // execution mode (e.g. cbc: ["stream","oneshot"]). Single-mode adapters
   // (kimi/opencode: ["stream"]) never render it — they cannot switch.
@@ -434,7 +446,7 @@ export function SettingsPopover({ open, onClose, anchorRef, agySettings }: Setti
           <select
             id="session-permission-mode"
             disabled={runtimeBusy}
-            value={agySettings?.config ? config?.defaultPermissionMode : s.permissionMode || config?.defaultPermissionMode}
+            value={useLiveValues ? config?.defaultPermissionMode : s.permissionMode || config?.defaultPermissionMode}
             onChange={(e) => applySetting('permissionMode', e.target.value)}
             className="w-full rounded border border-border-default bg-bg-tertiary px-2 py-1 text-xs text-text-primary"
           >

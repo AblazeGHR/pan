@@ -1116,3 +1116,173 @@ def test_agy_real_browser(runtime):
     assert any(call.get("result") == {"action": "accept", "content": {"strategy": "careful"}} for call in wire)
     assert not any(c.get("event") == "standalone-started" for c in wire)
     assert any(call.get("result") == {"outcome": {"outcome": "selected", "optionId": "once"}} for call in wire)
+
+
+def test_agy_runtime_settings_patch_while_running_schedules_delayed_restart(runtime):
+    sid, path = config_path(runtime, "agy-running-patch")
+    session = f"/api/sessions/{sid}"
+    start(runtime, sid)
+    with ws_connect(runtime) as ws:
+        enqueue(runtime, sid, "hold-turn")
+        wait_for(lambda: (runtime.data_root / "turn-entered").exists())
+        assert runtime.request("GET", path)["turnBusy"] is True
+
+        patched = runtime.request("PATCH", session, json={
+            "model": "fixture-large", "effort": "max", "permissionMode": "plan",
+        })
+        assert patched.get("requireRestart") is True, patched
+        assert patched["delayedRestart"]["status"] == "pending"
+        meta = runtime.request("GET", session + "?view=metadata")
+        assert (meta["model"], meta["effort"], meta["permissionMode"]) == (
+            "fixture-large", "max", "plan",
+        )
+
+        enqueue(runtime, sid, "after-respawn")
+        (runtime.data_root / "release-turn").touch()
+        assert result(ws, sid)["status"] == "done"
+        wait_for(lambda: runtime.request("GET", session + "?view=metadata")["runtimeSettings"].get("status") in {"ready", "unopened"})
+        # Wait for the follow-up task to complete on the replacement Worker.
+        second = result(ws, sid)
+        assert second["result"] == "hello after-respawn"
+
+    calls = [c for c in runtime.calls() if c.get("method")]
+    load_idx = max(i for i, c in enumerate(calls) if c["method"] == "session/load")
+    after_load = [(c["method"], c["params"].get("configId"), c["params"].get("value")) for c in calls[load_idx + 1:]]
+    assert ("session/set_config_option", "model", "fixture-large") in after_load
+    assert ("session/set_config_option", "mode", "plan") in after_load
+    assert ("session/set_config_option", "thought_level", "max") in after_load
+    assert after_load[-1][0] == "session/prompt"
+
+
+def test_agy_bypass_mode_create_toggle_and_skip_permissions(runtime):
+    created = runtime.request("POST", "/api/sessions", json={
+        "adapter": "agy", "name": "agy-bypass", "permissionMode": "bypass",
+    })
+    assert created["permissionMode"] == "bypass", created
+    sid = created["id"]
+    path = f"/api/sessions/{sid}"
+    start(runtime, sid)
+    with ws_connect(runtime) as ws:
+        enqueue(runtime, sid, "approve")
+        assert result(ws, sid)["result"] == "live bypass"
+    assert runtime.request("GET", f"{path}?view=metadata")["permissionMode"] == "bypass"
+    started = [c for c in runtime.calls() if c.get("event") == "started"]
+    assert started[-1]["bypass"] is True
+
+    # Toggle bypass -> plan while idle: respawns worker without --dangerously-skip-permissions.
+    old_gen = runtime.request("GET", f"{path}/agy-settings")["generation"]
+    switched = runtime.request("PATCH", path, json={"permissionMode": "plan"})
+    assert switched.get("requireRestart") is True
+    wait_for(lambda: (runtime.request("GET", f"{path}/agy-settings").get("generation") or old_gen) != old_gen)
+    with ws_connect(runtime) as ws:
+        enqueue(runtime, sid, "approve")
+        approval = interaction(ws, sid, "approval.request")["event"]
+        assert runtime.request("POST", f"{path}/worker/control", json={
+            "type": "permission_response", "request_id": approval["request_id"], "decision": "accept",
+        })["status"] == "control sent"
+        assert result(ws, sid)["result"] == "live once"
+    started = [c for c in runtime.calls() if c.get("event") == "started"]
+    assert started[-1]["bypass"] is False
+
+    # Toggle plan -> bypass while idle: respawns worker with --dangerously-skip-permissions.
+    prev_gen = runtime.request("GET", f"{path}/agy-settings")["generation"]
+    back = runtime.request("PATCH", path, json={"permissionMode": "bypass"})
+    assert back.get("requireRestart") is True
+    wait_for(lambda: (runtime.request("GET", f"{path}/agy-settings").get("generation") or prev_gen) != prev_gen)
+    with ws_connect(runtime) as ws:
+        enqueue(runtime, sid, "approve")
+        assert result(ws, sid)["result"] == "live bypass"
+    started = [c for c in runtime.calls() if c.get("event") == "started"]
+    assert started[-1]["bypass"] is True
+
+
+def test_agy_direct_and_queue_steer(runtime):
+    sid, _ = config_path(runtime, "agy-steer")
+    session = f"/api/sessions/{sid}"
+    start(runtime, sid)
+    with ws_connect(runtime) as ws:
+        enqueue(runtime, sid, "hold-turn")
+        wait_for(lambda: (runtime.data_root / "turn-entered").exists())
+        direct = runtime.request("POST", f"{session}/worker/steer", json={
+            "text": "focus on tests", "messageId": "steer:direct1",
+        })
+        assert direct.get("outcome") == "accepted", direct
+
+        # Pause queue so the item stays queued for explicit queue steer.
+        assert "error" not in runtime.request("PATCH", f"{session}/queue/paused", json={"paused": True})
+        queued = runtime.request("POST", f"{session}/queue", json={"text": "also check docs"})
+        item_id = queued["item"]["id"]
+        revision = queued["item"].get("revision", 1)
+        assert "error" not in runtime.request("PATCH", f"{session}/queue/paused", json={"paused": False})
+        q_steer = runtime.request("POST", f"{session}/queue/{item_id}/steer", json={
+            "expectedRevision": revision,
+        })
+        assert q_steer.get("ok") is True, q_steer
+
+        (runtime.data_root / "release-turn").touch()
+        done = result(ws, sid)
+        assert done["status"] == "done"
+
+    history = [row["content"] for row in runtime.request("GET", f"{session}/history")["history"]]
+    assert "hold-turn" in history
+    assert any("pre-steer" in h for h in history)
+    assert "focus on tests" in history
+    assert any("steered: focus on tests" in h for h in history)
+    assert "also check docs" in history
+    assert any("steered: also check docs" in h for h in history)
+    assert history.index("focus on tests") < next(i for i, h in enumerate(history) if "steered: focus on tests" in h)
+
+    # Pending approval rejects steer cleanly without sending a second session/prompt.
+    (runtime.data_root / "release-turn").unlink()
+    with ws_connect(runtime) as ws:
+        enqueue(runtime, sid, "approve")
+        approval = interaction(ws, sid, "approval.request")["event"]
+        before_prompts = methods(runtime).count("session/prompt")
+        rejected = runtime.request("POST", f"{session}/worker/steer", json={"text": "blocked"})
+        assert "error" in rejected and "permission" in rejected["error"]
+        assert methods(runtime).count("session/prompt") == before_prompts
+        assert runtime.request("POST", f"{session}/worker/control", json={
+            "type": "permission_response", "request_id": approval["request_id"], "decision": "accept",
+        })["status"] == "control sent"
+        assert result(ws, sid)["result"] == "live once"
+
+
+@pytest.mark.parametrize(("setup", "field", "config_id", "value", "effective", "stored", "restored"), [
+    ("new", "permissionMode", "mode", "default",
+     ("fixture-small", "default", "balanced"), ("fixture-small", "default", "balanced"),
+     [("thought_level", "balanced")]),
+    ("resume", "model", "model", "fixture-large",
+     ("fixture-large", "plan", "deep"), ("fixture-large", "plan", ""), []),
+    ("load", "effort", "thought_level", "quick",
+     ("fixture-small", "plan", "quick"), ("fixture-small", "plan", "quick"), []),
+])
+def test_agy_preview_selection_takes_precedence_over_saved_value(
+    runtime, setup, field, config_id, value, effective, stored, restored,
+):
+    sid, path = config_path(runtime, f"agy-preview-{setup}")
+    session = f"/api/sessions/{sid}"
+    initial = {"model": "fixture-small", "permissionMode": "plan", "effort": "balanced"}
+    saved = runtime.request("PATCH", session, json=initial)
+    assert {key: saved[key] for key in initial} == initial
+    if setup != "new":
+        assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+        assert "error" not in runtime.request("POST", session + "/worker/restart", json={})
+    if setup == "resume":
+        (runtime.data_root / "resume").touch()
+    (runtime.data_root / "preview-options").touch()
+    assert config_command(runtime, path, "open")["outcome"] == "confirmed"
+    preview = runtime.request("GET", path)
+    assert preview["status"] == "preview"
+    identity = {key: preview[key] for key in ("workerId", "generation", "connectionId", "revision")}
+    receipt = runtime.request("PATCH", session, json={
+        field: value,
+        "runtimeSettings": {**identity, "requestId": uuid4().hex, "confirmMode": True},
+    })
+    assert receipt.get("outcome") == "confirmed", receipt
+    assert option_snapshot(runtime, path)["model"][0] == effective[0]
+    assert option_snapshot(runtime, path)["mode"][0] == effective[1]
+    assert option_snapshot(runtime, path)["thought_level"][0] == effective[2]
+    assert (receipt["model"], receipt["permissionMode"], receipt["effort"]) == stored or (
+        receipt["model"], receipt["permissionMode"], receipt["effort"] or ""
+    ) == effective
+    assert "session/prompt" not in methods(runtime)

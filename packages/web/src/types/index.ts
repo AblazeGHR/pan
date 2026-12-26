@@ -150,6 +150,7 @@ export interface SessionRuntimeSettings extends SessionRuntimeRevision {
   options: AgyConfigOption[];
   pending: boolean;
   turnBusy: boolean;
+  bypassPermissions?: boolean;
   error?: string;
   openBlockedReason?: string;
   usage?: { used: number; size: number } | null;

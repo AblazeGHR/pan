@@ -10198,12 +10198,13 @@ def _agy_settings_open_blocker(s) -> str | None:
 def agy_settings_snapshot(session_id: str) -> dict:
     w = find_alive_worker_by_session(session_id)
     if w is None or w.adapter.name != "agy":
-        snapshot = {"status": "unopened", "options": [], "pending": False, "turnBusy": False}
+        snapshot = {"status": "unopened", "options": [], "pending": False, "turnBusy": False,
+                    "bypassPermissions": False}
         if blocker := _agy_settings_open_blocker(_sess.get(session_id, load_history=False)):
             snapshot["openBlockedReason"] = blocker
         return snapshot
     return {
-        "status": "unopened", "options": [],
+        "status": "unopened", "options": [], "bypassPermissions": False,
         **(w._agy_config or {}),
         "usage": w._agy_usage,
         "workerId": w.worker_id, "generation": w.generation,
@@ -10264,8 +10265,8 @@ async def _receive_agy_config(w: Worker, event: dict) -> None:
                     or previous_model.get("currentValue") != next_model.get("currentValue")):
                 w._agy_usage = None
             w._agy_config = {key: event[key] for key in (
-                "status", "connectionId", "revision", "options", "error", "canFork",
-            )}
+                "status", "connectionId", "revision", "options", "error", "canFork", "bypassPermissions",
+            ) if key in event}
     await _agy_settings_changed(w)
 
 

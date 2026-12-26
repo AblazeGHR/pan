@@ -752,10 +752,7 @@ export function NewSessionModal({ open, onClose }: NewSessionModalProps) {
           {showPermission && <NewSessionSetting label={adapter === 'agy' ? 'Mode' : 'Permission Mode'} value={permissionMode ?? ''}
             choices={staticConfig!.permissionModes}
             placeholder={inheritedMode ? `Inherit ${inheritedMode.label}` : 'Inherit template / default'}
-            onChange={(value) => {
-              if (adapter === 'agy' && value && !window.confirm('Apply this AGY permission mode to the new Session?')) return;
-              editAdapter({ permissionMode: value });
-            }} />}
+            onChange={(value) => editAdapter({ permissionMode: value })} />}
           {showEffort && (adapter !== 'agy' || allowedEfforts.length > 0) && <NewSessionSetting label="Effort / Thinking Level" value={effort ?? ''} placeholder="Inherit template / default"
             choices={allowedEfforts.filter(Boolean).map((value) => ({ value, label: value }))}
             onChange={(value) => editAdapter({ effort: value })} />}

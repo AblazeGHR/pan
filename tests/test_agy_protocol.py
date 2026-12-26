@@ -15,7 +15,8 @@ def test_registration_only_exposes_supported_settings():
     assert isinstance(adapter, CliAdapter)
     assert adapter.supported_settings == adapter.permission_modes == adapter.supported_models == []
     assert adapter.supports_fork is False
-    assert not getattr(adapter, "supports_native_steer", False)
+    assert adapter.supports_native_steer is True
+    assert adapter.supports_steer_receipt is True
     assert adapter.session_config_options is True
     assert adapter.takeover_command(None) == []
 
@@ -186,3 +187,169 @@ def test_reconnect_gates_and_unconfirmed_prompt(monkeypatch, mode, methods, fail
         assert events[0]["session_id"] == "official-id"
         assert events[-1]["is_error"] is False
         bridge._close()
+
+
+def test_bypass_mode_spawn_args_and_capability_check(monkeypatch):
+    import json
+
+    monkeypatch.setattr(AgyAdapter, "probe_cli", staticmethod(lambda _: None))
+    monkeypatch.setattr(AgyAdapter, "probe_bypass_cli", staticmethod(lambda _: None))
+    session = Session(id="s1", name="bypass", adapter="agy", model="m1", permission_mode="bypass")
+    session.adapter_config["effort"] = "high"
+    args = AgyAdapter().build_spawn_args(session)
+    assert args[-2:] == ["acp", "--dangerously-skip-permissions"]
+    cfg_arg = next(a for a in args if a.startswith("--config-options="))
+    assert json.loads(cfg_arg.split("=", 1)[1]) == {"model": "m1", "thought_level": "high"}
+
+    monkeypatch.setattr(
+        AgyAdapter, "probe_bypass_cli",
+        staticmethod(lambda _: "This Antigravity CLI version does not expose --dangerously-skip-permissions for agy acp."),
+    )
+    with pytest.raises(OSError, match="--dangerously-skip-permissions"):
+        AgyAdapter().build_spawn_args(session)
+
+
+def test_steer_immediate_receipt_and_turn_interleaving(monkeypatch):
+    events, sent = [], []
+    monkeypatch.setattr(wrapper, "emit", events.append)
+
+    class FakeConn:
+        def __init__(self, inbox):
+            self.inbox = inbox
+
+        def send(self, **frame):
+            sent.append(frame)
+            if frame["method"] == "session/prompt":
+                if frame["params"]["prompt"][0]["text"] == "primary":
+                    self.inbox.put((self, {"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": "sid", "update": {"sessionUpdate": "agent_message_chunk",
+                                                       "content": {"type": "text", "text": "pre "}},
+                    }}))
+                    self.inbox.put(("pan", {"type": "steer", "text": "adjust", "requestId": "steer-1"}))
+                else:
+                    self.inbox.put((self, {"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": "sid", "update": {"sessionUpdate": "agent_message_chunk",
+                                                       "content": {"type": "text", "text": "post"}},
+                    }}))
+                    self.inbox.put((self, {"jsonrpc": "2.0", "id": frame["id"], "result": {"stopReason": "end_turn"}}))
+                    self.inbox.put((self, {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}))
+
+    bridge = wrapper.Bridge(Namespace(command=["agy", "acp"], session_id="sid"), [])
+    bridge.connection = FakeConn(bridge.inbox)
+    bridge.active = True
+    bridge._turn("primary")
+
+    finals = [e for e in events if e.get("type") == "assistant" and e.get("final")]
+    assert [e["content"] for e in finals] == ["pre ", "post"]
+    assert finals[0]["item_id"] != finals[1]["item_id"]
+    receipts = [e for e in events if e.get("type") == "pan.steer_receipt"]
+    assert receipts == [{"type": "pan.steer_receipt", "requestId": "steer-1", "ok": True, "outcome": "accepted", "error": ""}]
+    assert events[-1]["type"] == "result" and events[-1]["result"] == "pre post"
+
+
+def test_steer_deferred_response_waits_for_all_active_prompts(monkeypatch):
+    events = []
+    monkeypatch.setattr(wrapper, "emit", events.append)
+
+    class FakeConn:
+        def __init__(self, inbox):
+            self.inbox = inbox
+
+        def send(self, **frame):
+            if frame["params"]["prompt"][0]["text"] == "primary":
+                self.inbox.put(("pan", {"type": "steer", "text": "later", "requestId": "steer-2"}))
+            else:
+                # Primary resolves before the steer prompt responds.
+                self.inbox.put((self, {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}))
+                self.inbox.put((self, {"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "sid", "update": {"sessionUpdate": "agent_message_chunk",
+                                                   "content": {"type": "text", "text": "deferred-answer"}},
+                }}))
+                self.inbox.put((self, {"jsonrpc": "2.0", "id": frame["id"], "result": {"stopReason": "end_turn"}}))
+
+    bridge = wrapper.Bridge(Namespace(command=["agy", "acp"], session_id="sid"), [])
+    bridge.connection = FakeConn(bridge.inbox)
+    bridge.active = True
+    bridge._turn("primary")
+
+    assert any(e.get("type") == "pan.steer_receipt" and e["outcome"] == "accepted" for e in events)
+    assert events[-1]["result"] == "deferred-answer"
+
+
+@pytest.mark.parametrize("state,expected", [
+    ("permission", "permission or question"),
+    ("elicitation", "permission or question"),
+    ("cancel", "being cancelled"),
+    ("rpc_error", "rejected"),
+])
+def test_steer_preflight_rejections_and_rpc_error(monkeypatch, state, expected):
+    events, sent = [], []
+    monkeypatch.setattr(wrapper, "emit", events.append)
+
+    class FakeConn:
+        def __init__(self, inbox):
+            self.inbox = inbox
+
+        def send(self, **frame):
+            sent.append(frame)
+            if frame.get("method") == "session/prompt":
+                if frame["params"]["prompt"][0]["text"] == "primary":
+                    self.inbox.put(("pan", {"type": "steer", "text": "nudge", "requestId": "req-x"}))
+                    self.inbox.put((self, {"jsonrpc": "2.0", "id": frame["id"], "result": {"stopReason": "end_turn"}}))
+                else:
+                    self.inbox.put((self, {"jsonrpc": "2.0", "id": frame["id"],
+                                           "error": {"code": -32603, "message": "busy"}}))
+
+    bridge = wrapper.Bridge(Namespace(command=["agy", "acp"], session_id="sid"), [])
+    bridge.connection = FakeConn(bridge.inbox)
+    bridge.active = True
+    if state == "permission":
+        bridge.permissions["tok"] = ("perm-1", {"accept": "once"}, 9999999999.0)
+    elif state == "elicitation":
+        bridge.elicitations["tok"] = ("elic-1", {"type": "object", "properties": {}, "required": []}, 9999999999.0)
+    elif state == "cancel":
+        bridge.cancel_requested = True
+
+    turn = wrapper.Turn()
+    if state == "cancel":
+        bridge.inbox.put(("pan", {"type": "steer", "text": "nudge", "requestId": "req-x"}))
+        bridge.inbox.put((bridge.connection, {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "cancelled"}}))
+        bridge._rpc("session/prompt", {"sessionId": "sid", "prompt": [{"type": "text", "text": "primary"}]}, turn=turn)
+    else:
+        bridge._rpc("session/prompt", {"sessionId": "sid", "prompt": [{"type": "text", "text": "primary"}]}, turn=turn)
+
+    receipts = [e for e in events if e.get("type") == "pan.steer_receipt"]
+    assert len(receipts) == 1
+    assert receipts[0]["ok"] is False and receipts[0]["outcome"] == "rejected"
+    assert expected in receipts[0]["error"]
+    if state == "rpc_error":
+        assert len([f for f in sent if f.get("method") == "session/prompt"]) == 2
+    else:
+        assert len([f for f in sent if f.get("method") == "session/prompt"]) == 1
+
+
+def test_steer_disconnect_emits_unknown_receipt(monkeypatch):
+    events = []
+    monkeypatch.setattr(wrapper, "emit", events.append)
+
+    class FakeConn:
+        def __init__(self, inbox):
+            self.inbox = inbox
+
+        def send(self, **frame):
+            if frame["params"]["prompt"][0]["text"] == "primary":
+                self.inbox.put(("pan", {"type": "steer", "text": "nudge", "requestId": "req-lost"}))
+            else:
+                self.inbox.put((self, None))
+
+        def close(self):
+            pass
+
+    bridge = wrapper.Bridge(Namespace(command=["agy", "acp"], session_id="sid"), [])
+    bridge.connection = FakeConn(bridge.inbox)
+    bridge.active = True
+    bridge._turn("primary")
+
+    receipts = [e for e in events if e.get("type") == "pan.steer_receipt"]
+    assert receipts and receipts[0]["requestId"] == "req-lost"
+    assert receipts[0]["ok"] is False and receipts[0]["outcome"] == "unknown"

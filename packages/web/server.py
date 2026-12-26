@@ -7799,8 +7799,18 @@ def _with_session_runtime_settings(s, result: dict) -> dict:
         result["runtimeSettings"] = snapshot
         if snapshot["status"] == "ready":
             values = {item["id"]: item["currentValue"] for item in snapshot["options"]}
-            result.update(model=values.get("model"), effort=values.get("thought_level"),
-                          permissionMode=values.get("mode"))
+            live_mode = "bypass" if snapshot.get("bypassPermissions") else values.get("mode")
+            delayed = worker.delayed_restart_state(s.id)
+            pending_restart = bool(delayed and delayed.get("status") in {"pending", "restarting"})
+            if pending_restart:
+                model = s.model or values.get("model")
+                saved_effort = s.adapter_config.get("effort")
+                effort = saved_effort or (None if (s.model and s.model != values.get("model")) else values.get("thought_level"))
+                permission_mode = s.permission_mode or live_mode
+                result.update(model=model, effort=effort, permissionMode=permission_mode)
+            else:
+                result.update(model=values.get("model"), effort=values.get("thought_level"),
+                              permissionMode=live_mode)
     return result
 
 
@@ -10101,6 +10111,12 @@ async def _update_session_settings(session_id: str, data: dict):
         key = next(iter(keys))
         if key == "permissionMode" and (is_agent() or runtime.get("confirmMode") is not True):
             return {"error": "Changing AGY mode requires confirmation by the Pan user."}
+        if key == "permissionMode" and (
+            data[key] == "bypass"
+            or s.permission_mode == "bypass"
+            or worker.agy_settings_snapshot(session_id).get("bypassPermissions")
+        ):
+            return {"error": "Switching AGY bypass mode requires a Worker restart; use standard Session settings PATCH."}
         receipt = await worker.agy_settings_command(session_id, {
             **runtime, "action": "set", "configId": fields[key], "value": data[key],
             "requireReady": is_agent(),
@@ -10112,14 +10128,26 @@ async def _update_session_settings(session_id: str, data: dict):
     if s.adapter == "agy" and ({"model", "effort", "permissionMode"} & data.keys()):
         if "permissionMode" in data and is_agent():
             return {"error": "Changing AGY mode requires confirmation by the Pan user."}
+        snapshot = worker.agy_settings_snapshot(session_id)
+        if snapshot.get("pending"):
+            return {"error": "AGY is applying another settings request. Wait for it to finish."}
         # Directory discovery can perform supervised ACP IO. Never block the ASGI loop.
         if any(data.get(key) for key in ("model", "effort", "permissionMode")):
             directory = await _plugin_io(get_adapter("agy").catalog)
             if directory.get("catalogError"):
-                return {"error": directory["catalogError"]}
-        snapshot = worker.agy_settings_snapshot(session_id)
-        if snapshot.get("pending") or snapshot["status"] in ("ready", "preview"):
-            return {"error": "Use the current AGY runtime revision to change active settings."}
+                if snapshot["status"] in ("ready", "preview") and snapshot.get("options"):
+                    from packages.core.adapters.agy.catalog import Catalog
+                    from packages.core.adapters.agy.config_options import BYPASS_LABEL, BYPASS_MODE
+                    directory = Catalog._project(snapshot["options"], {})
+                    if not any(m["value"] == BYPASS_MODE for m in directory.get("permissionModes", [])):
+                        directory["permissionModes"] = [
+                            *directory.get("permissionModes", []),
+                            {"value": BYPASS_MODE, "label": BYPASS_LABEL},
+                        ]
+                        if "permissionMode" not in directory["supportedSettings"]:
+                            directory["supportedSettings"].append("permissionMode")
+                else:
+                    return {"error": directory["catalogError"]}
     from packages.core import source_notifications
     previous_error_routes = source_notifications.routes("newError", s.id) if "notificationSettings" in data else None
     require_restart = False

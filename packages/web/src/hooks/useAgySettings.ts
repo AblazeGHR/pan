@@ -5,6 +5,8 @@ import { useSessionStore } from '@/stores/sessionStore';
 import type { AdapterConfig, SessionRuntimeSettings } from '@/types';
 
 const settingIds = { model: 'model', effort: 'thought_level', permissionMode: 'mode' } as const;
+const BYPASS_MODE = 'bypass';
+const BYPASS_LABEL = 'Bypass (--dangerously-skip-permissions)';
 type RuntimeSetting = keyof typeof settingIds;
 
 function projectSettings(snapshot?: SessionRuntimeSettings): AdapterConfig | null {
@@ -13,16 +15,24 @@ function projectSettings(snapshot?: SessionRuntimeSettings): AdapterConfig | nul
   const model = options('model');
   const effort = options('effort');
   const mode = options('permissionMode');
+  const permissionModes = (mode?.options ?? []).map((choice) => ({ value: choice.value, label: choice.name }));
+  if ((permissionModes.length > 0 || snapshot.bypassPermissions)
+      && !permissionModes.some((entry) => entry.value === BYPASS_MODE)) {
+    permissionModes.push({ value: BYPASS_MODE, label: BYPASS_LABEL });
+  }
+  const supportedSettings = (Object.keys(settingIds) as RuntimeSetting[]).filter((key) => (
+    key === 'permissionMode' ? permissionModes.length > 0 : !!options(key)
+  ));
   return {
-    supportedSettings: (Object.keys(settingIds) as RuntimeSetting[]).filter((key) => !!options(key)),
+    supportedSettings,
     models: model?.options.map((choice) => choice.value) ?? [],
     defaultModel: model?.currentValue ?? '',
     modelLabels: Object.fromEntries(model?.options.map((choice) => [choice.value, choice.name]) ?? []),
     effortValues: effort?.options.map((choice) => choice.value) ?? [],
     currentEffort: effort?.currentValue,
     effortLabels: Object.fromEntries(effort?.options.map((choice) => [choice.value, choice.name]) ?? []),
-    permissionModes: mode?.options.map((choice) => ({ value: choice.value, label: choice.name })) ?? [],
-    defaultPermissionMode: mode?.currentValue ?? '',
+    permissionModes,
+    defaultPermissionMode: snapshot.bypassPermissions ? BYPASS_MODE : (mode?.currentValue ?? ''),
     executionModes: ['stream'],
   };
 }
@@ -73,6 +83,13 @@ export function useAgySettings(sessionId?: string) {
     const stops = ['agy.settings', 'worker.spawned', 'worker.restarted', 'worker.destroyed',
       'worker.crashed', 'worker.zombie', 'worker.status', 'queue.item_added', 'queue.item_removed',
       'queue.snapshot', 'open', 'resync_required'].map((type) => wsClient.on(type, (event) => {
+      if (type === 'worker.status' && event.sessionId === sessionId) {
+        setRecord((current) => (
+          current?.id === sessionId
+            ? { id: sessionId, snapshot: { ...current.snapshot, turnBusy: event.status === 'running' } }
+            : current
+        ));
+      }
       if (type === 'open' || type === 'resync_required' || event.sessionId === sessionId) void refresh();
     }));
     return () => {
@@ -92,13 +109,8 @@ export function useAgySettings(sessionId?: string) {
     if (selection && snapshot?.status !== 'ready' && snapshot?.status !== 'preview') return false;
     if (selection) {
       const option = snapshot?.options.find((entry) => entry.id === settingIds[selection.key]);
-      const choice = option?.options.find((entry) => entry.value === selection.value);
-      if (!choice || option?.currentValue === choice.value) return false;
-      if (selection.key === 'permissionMode' && !window.confirm(
-        `Change AGY mode to ${choice.name}?${choice.description ? `\n\n${choice.description}` : ''}`,
-      )) return false;
-      if (snapshot?.status === 'preview' && !window.confirm('Apply this setting and open the official AGY conversation?')) return false;
-      if (!isActive(sessionId) || isPending()) return false;
+      if (!option || option.currentValue === selection.value
+          || !option.options.some((entry) => entry.value === selection.value)) return false;
     }
     const requestId = newRequestId();
     const path = settingsPath(sessionId);

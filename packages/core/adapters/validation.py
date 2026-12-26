@@ -191,9 +191,13 @@ def validate_session_settings(
             directory = agy_directory
             if directory.get("catalogError"):
                 raise AdapterCapabilityError(directory["catalogError"])
+            from .agy.config_options import BYPASS_MODE
+            modes = [mode["value"] for mode in directory.get("permissionModes", [])]
+            if BYPASS_MODE not in modes:
+                modes.append(BYPASS_MODE)
             allowed = {
                 "model": directory.get("models", []),
-                "permissionMode": [mode["value"] for mode in directory.get("permissionModes", [])],
+                "permissionMode": modes,
                 "effort": directory.get("modelEfforts", {}).get(model or directory.get("defaultModel"), []),
             }
             for key, value in agy.items():
