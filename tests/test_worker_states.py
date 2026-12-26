@@ -12,6 +12,7 @@ Uses mock cbc process (no real cbc needed).
 """
 
 import asyncio
+from contextlib import suppress
 import json
 import sys
 from pathlib import Path
@@ -168,23 +169,37 @@ def test_init_event_extracts_metadata_only():
     (e.g. MCP one-shot), it must not clobber worker status.
     """
     _cleanup()
-    s = _setup_session()
-    w = _setup_worker(s.id, status="running")
-    w.process = MockProcess([_system_init_event()], hold_open=True)
 
     async def run():
+        next_read = asyncio.Event()
+
+        class InitProcess(MockProcess):
+            async def read(self, n=-1):
+                if not self._events:
+                    # The real reader requests more data after handling and saving the init.
+                    next_read.set()
+                return await super().read(n)
+
+        s = _setup_session()
+        s.model = None
+        w = _setup_worker(s.id, status="running")
+        w.process = InitProcess([_system_init_event()], hold_open=True)
         task = asyncio.create_task(worker._read_stdout(w))
-        await asyncio.sleep(0.05)
-        return task
+        try:
+            await asyncio.wait_for(next_read.wait(), timeout=5)
+            assert w.status == "running", f"expected running unchanged, got {w.status}"
+            assert s.cli_session_id == "cbc-123", f"cli_session_id not extracted: {s.cli_session_id}"
+            assert s.model == "test-model", f"model not extracted: {s.model}"
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
-    task = asyncio.run(run())
-    task.cancel()
-
-    assert w.status == "running", f"expected running unchanged, got {w.status}"
-    assert s.cli_session_id == "cbc-123", f"cli_session_id not extracted: {s.cli_session_id}"
-    assert s.model == "test-model", f"model not extracted: {s.model}"
+    try:
+        asyncio.run(run())
+    finally:
+        _cleanup()
     print("PASS: init event extracts metadata, keeps status")
-    _cleanup()
 
 
 def test_eof_sets_zombie_and_removes():
