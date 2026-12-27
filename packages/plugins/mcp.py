@@ -31,11 +31,15 @@ GATEWAY_TOOLS = [
 def create_server(view, plugin=None, core=False, rpc=None):
     if view not in {"native", "gateway", "standalone"}:
         raise ValueError("Unknown plugin projection")
-    server = Server("Pan" if view == "native" else "Pan Tools" if view == "gateway" else plugin)
     core_mcp = None
+    instructions = None
     if core:
-        from packages.mcp.server import mcp
+        from packages.mcp.server import PAN_SKILL_INSTRUCTIONS, mcp
         core_mcp = mcp
+        if view == "native":
+            instructions = PAN_SKILL_INSTRUCTIONS
+    server = Server("Pan" if view == "native" else "Pan Tools" if view == "gateway" else plugin,
+                    instructions=instructions)
     core_names = set()
 
     async def send(operation, **payload):

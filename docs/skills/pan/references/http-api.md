@@ -1,6 +1,6 @@
 ---
 name: pan-http-api
-description: Pan HTTP API 速查（技术细节引用文档，配合 docs/skills/pan/SKILL.md 使用）。覆盖冷启动常用端点请求体、字段命名映射、Windows curl 中文编码坑、轮询兜底策略。MCP 能覆盖的编排操作一律走 MCP 工具，本文件仅用于直调（rename/branch 等无 MCP 工具）与排查。
+description: Pan HTTP API 端点、字段、编码与故障诊断。
 ---
 
 Locker 用户接口复用 `POST /api/automation/login` 的内存 Bearer。单用户 profile
@@ -9,7 +9,7 @@ Locker 用户接口复用 `POST /api/automation/login` 的内存 Bearer。单用
 非本人 Card 404。choice 指向已启用 Trigger 时经真实 Event Store 定向持久接纳，
 receipt 不代表 Action 执行完成。submit/reject 只将固定摘要前 200 字符通知来源
 Session Queue，delete 不新增通知；unknown 只查原回执。完整契约见
-[User Inbox](../../../design/User-Inbox-Interaction-Card-Contract.md)。
+User Inbox（仓库 design/User-Inbox-Interaction-Card-Contract.md）。
 
 终态 error 的 TA→MA report 保留兼容 `result`，并分别保存 `errorText`、
 `errorCode`、`errorSource`、`errorTextTruncated` 与 `lastMessage` 上下文。
@@ -30,7 +30,7 @@ status 仍为 error；不能用助手正文替代诊断或改成 done。done/can
 
 全局 `GET/PUT /api/settings/ui` 的 `autoReport` 值为 `{system:false, ma:true, user:false, plugins:{}, summary:{system:false, ma:false, user:false, plugins:{}}}`。PUT 提供完整该值，`plugins` 是按插件 ID 的显式覆盖；`summary` 是独立的 prompt 摘要策略（默认全关，插件覆盖不继承 `auto_report_default`）；重置传默认值及空覆盖。`GET /api/plugins/message-sources` 返回消息能力插件及声明的 `defaultEnabled`/有效 `effectiveEnabled`，另附 `effectiveSummaryEnabled`（无用户覆盖时恒为 false）。插件以可选 `message_source` 对象声明消息能力，`auto_report_default` 可省略，省略为 false；没有消息能力对象的普通注册插件不出现在此列表。
 
-`POST /api/plugins/{plugin_id}/messages` 接受 `{sessionId, text, clientMessageId?}`；要求该插件声明消息能力，持久化 `source=plugin`/`sourcePluginId`，使用原有队列 gate。它与 `/api/send` 同属本地信任边界，不授予额外访问能力。详细快照、旧 QQ 兼容、Stop reports 和防循环规则见 [设计契约](../../../source-aware-auto-report.md)。
+`POST /api/plugins/{plugin_id}/messages` 接受 `{sessionId, text, clientMessageId?}`；要求该插件声明消息能力，持久化 `source=plugin`/`sourcePluginId`，使用原有队列 gate。它与 `/api/send` 同属本地信任边界，不授予额外访问能力。详细快照、旧 QQ 兼容、Stop reports 和防循环规则见 设计契约（仓库 source-aware-auto-report.md）。
 
 # Pan HTTP API 速查（引用文档）
 
@@ -38,16 +38,16 @@ status 仍为 error；不能用助手正文替代诊断或改成 done。done/can
 
 - `GET /api/main/identity`：当前进程 `pid`、`createdAt`、`root`、运行 `version` 与 `console={state, hwnd, managed, pid, interactive}`；非 Windows console 为 unsupported。
 - `POST /api/main/console`：`{action:"show"|"hide", pid, createdAt}`，目标身份不符或共享/不可控窗口返回 409。只控制 Pan 自己的交互 console，不控制 Worker/Job 终端，不写启动配置。返回 `{ok:true, console:{...}}`；无法核验可见状态时拒绝。
-- 用户 CLI 对 `POST /api/main/exit|restart` 附带 `X-Pan-Expected-Pid` / `X-Pan-Expected-Created-At`，服务端拒绝查询后已更换的实例；未附 header 的现有 UI/console 调用契约不变。CLI 等持久 Job 终态及进程事实，不将 scheduled/accepted 当作完成。日常命令和注册详见 [Pan CLI](../../../PAN_CLI.md)。
+- 用户 CLI 对 `POST /api/main/exit|restart` 附带 `X-Pan-Expected-Pid` / `X-Pan-Expected-Created-At`，服务端拒绝查询后已更换的实例；未附 header 的现有 UI/console 调用契约不变。CLI 等持久 Job 终态及进程事实，不将 scheduled/accepted 当作完成。日常命令和注册详见 Pan CLI（仓库 PAN_CLI.md）。
 
 Action/Group 创建：`POST /api/actions/actions` 或 `/api/actions/groups`，body 为
 `{item: {...}, expectedRevision?: number}`。省略 `item.id` 时由服务端生成，返回 registry
 及 `item`（含权威 ID）；显式合法 ID 兼容，但创建不覆盖已有 ID。原 PUT 更新路径仍要求
 URL 与 item 的原 ID 一致。`action_drafts` put 同样支持省略 ID 并返回 item，Action
 仍强制 disabled。创建响应不明时先 list 核对，不盲目重放。完整字段见
-[Actions](../../../plugins/ACTIONS.md)。
+Actions（仓库 plugins/ACTIONS.md）。
 
-> 供 `docs/skills/pan/SKILL.md` 引用。**MA 编排一律走 MCP 工具**（见 SKILL.md §5）；本文件是 HTTP 直调与排查用的技术细节，含 MCP 覆盖不到的端点（rename / branch）、以及直调/排查所需的请求体与字段约定。
+> 供 `docs/skills/pan/SKILL.md` 引用。**MA 编排一律走 MCP 工具**（见 [入口](../SKILL.md)）；本文件是 HTTP 直调与排查用的技术细节，含 MCP 覆盖不到的端点（rename / branch）、以及直调/排查所需的请求体与字段约定。
 
 Pan 的 HTTP API 在 `packages/web/server.py`，基址 `http://127.0.0.1:<port>`（代码默认 **8768**；main/test 测试或隔离运行使用 8767 或 8765；由 `config.json` 的 `port` 字段或 `PAN_PORT` 环境变量覆盖）。全部返回 JSON；错误通常返回 `{"error": "..."}`。**API 无鉴权、绑 loopback（127.0.0.1）**——不要在非本机环境暴露端口。
 
@@ -119,7 +119,7 @@ CBC native TUI 与 Oneshot 不因此获得 stream 控制协议能力，不能盲
 | 方法 | URL | Body / 参数 | 返回 |
 |------|-----|------------|------|
 | `POST` | `/api/sessions/batch-delete` | `{"sessionIds": ["ses_a", "ses_b"]}` | `{"deleted": 2}`（含 kill worker、清理其他 session 的 report_subscriptions/managed 引用）。**MCP 等价工具：`session_batch_delete`（已有，逐个过 managed 隔离检查）** |
-| `PATCH` | `/api/sessions/{id}` | `{"model": "...", "permissionMode": "...", "alwaysThinkingEnabled": true, "effort": "high", "maxThinkingTokens": 8192, "modelContextWindow": 262144, "modelAutoCompactTokenLimit": 200000, "mcpServers": ["pan"], "forceMcp"?: true, "outputMode": "stream", "gameId": "..."}` | 更新后 session（设置**即时持久化**，worker 下次 (re)spawn 生效；**可中途更新 `mcpServers`**，中途换 adapter 才需 handoff）。`modelContextWindow`/`modelAutoCompactTokenLimit` 是可选正整数 Codex 覆盖值；传 `null` 可清除。`mcpServers` 传 manifest 中声明的**服务名列表**（服务端解析为完整配置）：非空即启用、`[]` 清空/禁用、**省略该字段 = 保持不变**（部分更新；`mcpEnabled` 仅是响应字段，请求体里传了会被忽略）；未知或不可用的 MCP server 返回 `error`，不会生成无效配置；模板 `mcp_mode=always/never` 锁死增删，body 带 `forceMcp: true` 跳过锁（UI 确认后使用）。改上下文覆盖值、`mcpServers`/`outputMode`（或有活 worker 时改其他进程相关字段：model/permission/effort/thinking/MCP/outputMode）时带 `requireRestart: true`，重启自动完成：**idle worker 自动 respawn 生效、running worker 回 idle 时自动 respawn、无 worker 下次 spawn 生效**——想立即切换仍可手动 agent_kill + agent_spawn（别名 worker_*）。**MCP 等价工具：`session_update`** |
+| `PATCH` | `/api/sessions/{id}` | `{"model": "...", "permissionMode": "...", "alwaysThinkingEnabled": true, "effort": "high", "maxThinkingTokens": 8192, "modelContextWindow": 262144, "modelAutoCompactTokenLimit": 200000, "mcpServers": ["pan"], "forceMcp"?: true, "outputMode": "stream", "gameId": "..."}` | 更新后 session（设置**即时持久化**，worker 下次 (re)spawn 生效；**可中途更新 `mcpServers`**，中途换 adapter 才需 handoff）。`modelContextWindow`/`modelAutoCompactTokenLimit` 是可选正整数 Codex 覆盖值；传 `null` 可清除。`mcpServers` 传 manifest 中声明的**服务名列表**（服务端解析为完整配置）：非空即启用、`[]` 清空/禁用、**省略该字段 = 保持不变**（部分更新；`mcpEnabled` 仅是响应字段，请求体里传了会被忽略）；未知或不可用的 MCP server 返回 `error`，不会生成无效配置；`mcp_mode=always/never` 锁死增删，body 带 `forceMcp: true` 跳过锁（UI 确认后使用）。改上下文覆盖值、`mcpServers`/`outputMode`（或有活 worker 时改其他进程相关字段：model/permission/effort/thinking/MCP/outputMode）时带 `requireRestart: true`，重启自动完成：**idle worker 自动 respawn 生效、running worker 回 idle 时自动 respawn、无 worker 下次 spawn 生效**——想立即切换仍可手动 agent_kill + agent_spawn（别名 worker_*）。**MCP 等价工具：`session_update`** |
 | `POST` | `/api/sessions/{id}/rename` | `{"name": "new-name"}` | `{"sessionId","name","status":"renamed"}`。**无 MCP 工具，需 HTTP 直调** |
 | `POST` | `/api/sessions/{id}/branch` | `{"name": "fork-name"}` | 复制 adapter transcript 新建 session（保留 workdir/character/MCP 绑定）。**无 MCP 工具，需 HTTP 直调** |
 | `POST` | `/api/sessions/{id}/handoff` | `{"handoffPrompt":"...", "targetSessionId"?:"ses_B", "copySettings"?:bool, "overrideOriginalPrompt"?:false, "originalPrompt"?:"...", "adapter"?:"...", "model"?:"...", "permissionMode"?:"..."}` | URL id=来源 A；省略 target 才新建 B，旧 copy 默认true（false 时 adapter 必填）。指定 target 必须为已有 B：copy 省略/false 保留 B 设置，true/adapter覆写拒绝；model/permissionMode 仅无活/native Worker 可显式改。original 元数据默认覆盖为 A.original，override=true 用本次字符串（允许空串），false 忽略残留文本。已有 B 的有效 systemPrompt 逐字冻结，任何当前/后续 spawn 均不从新元数据合成；简报唯一普通入队，返回 briefDelivery.queueItemId，与 A.handoffReceipt 可核对，queued 不代表已读，未知不得自动重投。B history/CLI ID/name/绑定保留；关系合并与冲突零修改拒绝见 [完整字段表](handoff.md)。新建模式才合成本次简报+original |
@@ -139,9 +139,9 @@ CBC native TUI 与 Oneshot 不因此获得 stream 控制协议能力，不能盲
 | `POST` | `/api/sessions/broadcast` | `{"sessionIds":["..."], "text":"...", "source"?:"agent", "sourceSessionId"?:"..."}` | 对选定 Session 逐个复用普通 send 入队；返回每个目标结果 |
 | `GET` | `/api/main/restart/status` | — | 读取当前 checkout/port 的持久化 main-lifecycle Job；`pending` 只表示 requested/stopping/stopped/starting，终态含 `ready`/`failed`/`timed_out` 与 PID/错误字段 |
 | `POST` | `/api/main/restart` | — | 原子登记 service lifecycle Job 后返回 `status:"scheduled"`, `accepted:true`, `phase:"requested"`；重复请求返回 `busy` 与已有 `requestId`/`jobId`，不会绑定 Session 或进入 `queue_pending` |
-| `POST` | `/api/report-subscribe` | `{"managerId": "<MA session id>", "sessionId": "<managed session id>"}` | `{"subscribed": true, "reportSubscriptions": [...]}`。**等价 MCP 工具：`report_subscribe`（编排首选）** |
+| `POST` | `/api/report-subscribe` | `{"managerId": "<MA session id>", "sessionId": "<managed session id>"}` | `{"subscribed": true, "reportSubscriptions": [...]}`。兼容接口，会修改报告路由。 |
 | `POST` | `/api/report-unsubscribe` | 同上 | `{"subscribed": false, ...}`。等价 MCP 工具：`report_unsubscribe` |
-| `POST` | `/api/claim` | `{"managerId": "...", "sessionId": "..."}` | 认领会话建立 managed 关系（带 `_check_access(claim=True)` 隔离检查；目标已被他人管理则拒绝）。等价 MCP 工具：`session_claim`（claim 自动 report_subscribe） |
+| `POST` | `/api/claim` | `{"managerId": "...", "sessionId": "..."}` | 认领会话建立 managed 关系（带 `_check_access(claim=True)` 隔离检查；目标已被他人管理则拒绝）。等价 MCP 工具：`session_claim`（建立默认报告路由） |
 | `POST` | `/api/unclaim` | `{"managerId": "...", "sessionId": "..."}` | 解除 managed 关系（同时退订该 session 报告）。等价 MCP 工具：`session_unclaim` |
 | `POST` | `/api/worker/{worker_id}/restart` | — | 终止并重新 spawn worker 进程。force-send 经 `/api/send` 按能力路由，不直接调用此端点 |
 | `POST` | `/api/sessions/{id}/worker/delayed-restart` | — | 返回 `delayedRestart`：`sessionId`、捕获的 `workerId/generation`、单调 `revision`、`action:start/restart`、`status:pending/restarting/completed/failed/cancelled`、`error`。running 时等待当前任务的终态持久化、结果/报告与队列清理全部完成；有效 idle 边界先同步封住旧 Worker，再按既有配置 respawn，优先于队列续派。已 idle（含尚未交接的 queued）立即调度；无 Worker 与 Restart 一致，调度 start。重复请求/settings 自动重启合并为一个意图。held/takeover 拒绝，立即 kill/restart 取消旧代意图；force/self-consume 保留已有 delayed intent。意图仅在本次 Pan 进程内有效，不跨服务重启恢复。MCP `agent_restart_delayed(session_id)` 使用 `?existing_worker_only=true`：服务端同步拒绝无活 Worker 或 Illegal Session（已接受 restart 的退役间隙只返回原回执），不启动离线 Worker、不授权恢复；原 HTTP 默认 start 语义不变。不是按秒定时重启。 |
@@ -153,13 +153,13 @@ CBC native TUI 与 Oneshot 不因此获得 stream 控制协议能力，不能盲
 | `POST` | `/api/qq/subscribe` | `{"sessionId": "...", "target_type": "user"/"group", "target_id": "..."}` | Pan session 订阅某 QQ 会话 inbox 提醒（`@@@@by qq` 推送到 queue_pending）；等价 MCP 工具 `session_qq_subscribe`（pan server） |
 | `POST` | `/api/qq/unsubscribe` | 同上 | 退订（等价 `session_qq_unsubscribe`） |
 
-> **OS 进程后台 Job 使用政策**（仅 `agent_background_*` 对应的 OS 命令 Job；不适用 Session 消息/群发 Job、Scheduler 与普通派发）：**MA/TA 均适用，执行前自主判断、不需 MA 提醒或另行授权**（命令本身仍遵守既有权限）；一般预计**超过 3 分钟**的命令才用（一般门槛，非运行 timeout、非硬性禁止短任务）；启动后**不轮询**——不循环 GET `/api/background-jobs*`、不 tail 日志、不 sleep/watch/PID 等待，确认启动成功后结束回合进入 idle，等终态通知（`noticeKind=background_job_terminal`）唤醒再核验 status/exitcode 与日志；需要实时观察进度或命令需交互式 stdin 请改前台执行。GET/cancel/retry 保留用于终态后核验与用户明确要求的一次性诊断。详见 SKILL.md §5「持久后台 Job、通知与报告订阅」。
+> 后台命令的使用规则见 [Job 与通知](jobs.md)。
 
 ### 查询
 
 | 方法 | URL | 参数 | 返回 |
 |------|-----|------|------|
-| `GET` | `/api/sessions` | — | `{"sessions": [...]}`（history 截断为最近 50 条，带 `historyTruncated`/`historyTotal`）——**轮询兜底用** |
+| `GET` | `/api/sessions` | — | `{"sessions": [...]}`（history 截断为最近 50 条，带 `historyTruncated`/`historyTotal`），用于定向状态核查 |
 | `GET` | `/api/sessions/{id}` | — | 单个 session 完整（含 `lastResult`、`workerStatus`、`managedBy`、`reportSubscriptions`） |
 | `GET` | `/api/sessions/{id}/history` | `?limit=50&before=<index>` | `{"history", "total", "hasMore", "start"}` 分页 |
 | `GET` | `/api/sessions/{id}/usage` | — | 只读稳定用量视图：`{"ok":true,"sessionId","adapter","input","output","cache":{"read","write","total"},"total":{"tokens","credit"},"source","updatedAt"}`。值优先从持久化 `Session.rawUsage` 按 adapter 别名投影，旧会话无 raw 时回退 `Session.totalUsage`；不暴露历史 raw payload，不刷新 provider。缺失字段为 `null`，真实数值零为 `0`；`total.tokens=input+output`，cache 单独统计且不重复相加；`updatedAt` 是 Pan Session 持久化时间，不是 provider 事件时间。不存在返回 `session_not_found`。等价 MCP 工具：`session_usage` |
@@ -213,7 +213,6 @@ Codex 的 live 增量游标仍由 adapter 的 `codex_prev_usage` 负责；本查
 | `PUT` | `/api/workspaces/{id}/sessions` | `{"sessionIds":[...], "actorSessionId"?:"..."}` | 设置该 Workspace 的成员集合（**move 语义**：成员被移入、移出的根变 ungrouped）；被管理的 session 返回 `managed_session`，须先分离；可选 `actorSessionId` 触发 managed 写权限校验。广播 `workspace.membershipUpdated` |
 | `PUT` | `/api/sessions/{id}/workspaces` | `{"workspaceIds":[...], "actorSessionId"?:"..."}` | 移动单个 session 到至多一个 Workspace（`[]` = ungrouped）。`workspaceIds` 必须唯一且都存在（`invalid_workspace_ids` / `workspace_not_found`）；**`managed_by` 非空的 session 返回 `managed_session`**（硬约束：先 `POST /api/unclaim` 分离，与 Dashboard 拖拽一致）。广播 `session.workspaceUpdated`。**MCP：`session_update(session_id, workspace_ids=[...])`** |
 
-
 ### 导入 / 设置 / Manifest（排查 / 维护用，2026-08-27 补录）
 
 | 方法 | URL | 说明 |
@@ -223,9 +222,9 @@ Codex 的 live 增量游标仍由 adapter 的 `codex_prev_usage` 负责；本查
 | `GET` | `/api/opencode/sessions` / `POST /api/opencode/sessions/import` | opencode 会话导入 |
 | `GET` / `POST` | `/api/adapters/{adapter}/sessions[/import]` | **通用导入端点**（claude/codex 等走此端点；各 adapter 的 sessions provider 化产物） |
 | `GET` / `PUT` | `/api/settings/ui` | 全局显示设置读写 |
-| `GET` | `/api/session-templates` | manifest 中的 Session 模板列表 |
+
 | `GET` | `/api/mcp/servers` | manifest 中可选 MCP Server 列表（含 stdio command / HTTP URL 元数据；不含 env） |
-| `POST` | `/api/manifest/reload` | 强制热重载 manifest（新增/修改 session template 后立即生效） |
+| `POST` | `/api/manifest/reload` | 重载 manifest |
 | `GET` | `/api/manifest/command-routes` | QQ 前缀命令路由列表 |
 | `GET` | `/api/worker/{id}/takeover-command` | 生成终端接管命令 |
 | `POST` | `/api/qq/notify` / `GET /api/qq/contacts` | QQ 插件上报 inbox 更新 / 最近 QQ 联系人（QQ 通道内部使用） |
@@ -240,7 +239,7 @@ Codex 的 live 增量游标仍由 adapter 的 `codex_prev_usage` 负责；本查
 
 ## 核心编排端点请求体（直调 / 排查用）
 
-冷启动主链路端点（对应 SKILL.md §2.1 流程）：
+以下端点供接口联调和故障定位。
 
 | 方法 | URL | Body | 返回 |
 |------|-----|------|------|
@@ -250,9 +249,9 @@ Codex 的 live 增量游标仍由 adapter 的 `codex_prev_usage` 负责；本查
 | `DELETE` | `/api/sessions/{id}` | —（无 body） | `{"sessionId","status":"deleted"}` |
 
 字段说明：
-- `POST /api/sessions`：`name` 省略默认 `'default'`（建议始终显式命名），且全局唯一（不能含空格、≤64 字符）；其余字段均可省略。`adapter` 默认 `cbc`；`workdir` 默认取 name（相对基准见 SKILL.md §7.1）；`permissionMode` 默认取 config；`characterId` 会给定时覆盖 adapter/model/permissionMode（见 `packages/web/server.py` `_build_session_params`）。
+- `POST /api/sessions`：`name` 省略默认 `'default'`（建议始终显式命名），且全局唯一（不能含空格、≤64 字符）；其余字段均可省略。`adapter` 默认 `cbc`；`workdir` 默认取 name（相对基准见 [入口](../SKILL.md)）；`permissionMode` 默认取 config；`characterId` 会给定时覆盖 adapter/model/permissionMode（见 `packages/web/server.py` `_build_session_params`）。
 - `POST /api/spawn`：已有 worker 会**先 kill 再新建**（一个 session 一个 worker）；`sessionId` 省略时等同 create+spawn（body 同 create 字段）。
-- `POST /api/assign`：`sessionId`、`text` **均必填**；缺参返回 `{"ok":false,"error":{...}}`。worker 不存在时自动 spawn。完成异步经报告订阅 / `lastResult` 返回。
+- `POST /api/assign`：`sessionId`、`text` **均必填**；缺参返回 `{"ok":false,"error":{...}}`。worker 不存在时自动 spawn。返回任务受理状态。
 - `DELETE /api/sessions/{id}`：删除 session 并 kill 其 worker。
 
 其余端点（`POST /api/task`、`POST /api/kill/{worker_id}`、`GET /api/list`）均有对应 MCP 工具，编排用 MCP 即可；HTTP 形态见 `packages/web/server.py`。
@@ -284,21 +283,9 @@ Windows 下 `curl -d '{"text":"中文…"}'` 内联中文 body 会报 `{"detail"
 
 纯 ASCII body 内联安全；中文/特殊符号一律走文件或脚本。
 
-## 轮询兜底策略（report_subscribe 不可用时的 fallback）
-
-> **编排首选是内部订阅（`report_subscribe` → `queue_pending`，见 SKILL.md §3）**。仅当该路径不可用时（如 SKILL.md §10.2 G9 跨端口 / G10 版本落后）才用 `session_get` 轮询兜底。
-
-`GET /api/sessions/{id}` 看 `lastResult.status`（或 `session_list` 扫描全部 session，对 `done` 的读结果）。轮询粒度建议 ≥5s。
-
-**放弃/超时策略**：
-- **结束条件**：`lastResult.status` 变为 `done`（读 `result`）或 `error`（读 `result` 排查）→ 停止轮询。
-- **放弃条件一（worker 已死）**：轮询中发现 `workerStatus` 变 `null` 且 `lastResult.status` 仍是 `queued`/`running` → watchdog 已回收或进程已死，任务不会继续 → 停止本轮，`agent_spawn` 后重新 assign。
-- **放弃条件二（超时预算）**：为每轮任务设总预算。stream running 卡死判定基于**任务运行时长**（`worker.task_timeout_sec` 默认 1800s，见 SKILL.md §7.3），queued 静默超时 300s（`config.example.json`）、运行环境 config.json 实测 1200s——**轮询超过任务时长上限没有意义**：worker 要么已产出结果，要么已被 watchdog 判定卡死 kill。简单任务预算 60–120s；复杂任务预算取 `worker.task_timeout_sec` + 余量。到点仍无结果且 worker 存活 → 停止盲目轮询，先查卡死原因再决定重发。
-
 ## 插件面板（pan-plugin/v1 扩展）
 
-`GET /api/plugins/panels` 返回注册的全局 View Entry；`POST /api/plugins/{plugin}/panels/{panel}/actions/{action}` 调用该面板声明的 capability，body 为 `arguments` 与可选 `requestId`。`write_external` 必须使用稳定 requestId，结果未知时先核对状态，不能自动重放。面板与 Session 的 MCP 勾选互相独立，不为面板启动 Worker。数据目录、版本与 Agent 能力白名单见 [面板协议](../../../design/Pan-Plugin-Panels-v1.md)。
-
+`GET /api/plugins/panels` 返回注册的全局 View Entry；`POST /api/plugins/{plugin}/panels/{panel}/actions/{action}` 调用该面板声明的 capability，body 为 `arguments` 与可选 `requestId`。`write_external` 必须使用稳定 requestId，结果未知时先核对状态，不能自动重放。面板与 Session 的 MCP 勾选互相独立，不为面板启动 Worker。数据目录、版本与 Agent 能力白名单见 面板协议（仓库 design/Pan-Plugin-Panels-v1.md）。
 
 ### Orphan workdir retention
 
@@ -315,7 +302,6 @@ Windows 下 `curl -d '{"text":"中文…"}'` 内联中文 body 会报 `{"detail"
 
 The shared `GET/PUT /api/settings/session-lifecycle` now includes `wakeMessage` (nonblank, maximum 32000 characters, default `继续`). Scheduled recovery resolves it at fire time. Ordinary broadcast/send/notify/assign remain ordinary messages: while Illegal they acquire Illegal locks, including plugin and Job notices, and cannot recover the Session by themselves. Manual Start or an explicitly unlocked message permits a ready successor to restore the incident; startup failure never clears it. An empty Illegal Session also remains dormant.
 
-
 ### Filtered Session history reads (2026-10-21)
 
 - `GET /api/sessions/{session_id}?historyRoles=user,assistant,tool&toolOutput=command_only&historyLimit=50&before=0` activates the MCP body projection. Omitting `historyRoles` preserves the existing Dashboard/full API. An empty `historyRoles=` selects no bodies. Valid roles: user, assistant, tool, thinking. Valid tool modes: command_only, include_output.
@@ -323,7 +309,6 @@ The shared `GET/PUT /api/settings/session-lifecycle` now includes `wakeMessage` 
 - Positive limits apply after filtering and cap at 200; 0 preserves full selected history compatibility. Prefer 50 for bounded JSONL reads. Retained page references are O(limit); scans remain O(history rows), and a legacy embedded JSON file must be parsed in full. `historyTotal` is canonical total; `historyFilteredTotal` is selected total. `historyStart`/`nextBefore` are canonical exclusive pagination positions, never message identities. Continue with unchanged options until nextBefore is null. Restart after epoch/revision changes; appends preserve older positions, replacements may not. A concurrent disk mutation yields history_changed.
 - Body rows expose role/content/messageIndex, existing canonical messageId with identityKind=persistent, or identityKind=legacy_unaddressable without a fabricated ID. No parts/rawContent/output passthrough. command_only exposes a canonical tool name and explicit command/cmd strings only; opaque/truncated calls omit arguments. include_output returns stored content only. Result metadata omits body previews and provider extras; lastResult.result is present only when assistant is selected.
 - Errors are explicit `{ok:false,error:{code,message}}`: invalid_params, invalid_message_id, session_not_found, message_not_found (including cross-Session and ambiguous IDs), message_filtered, history_changed, history_unavailable. HTTP remains a trusted local admin interface. MCP session_get/session_message_get enforce existing managed access before any target read; do not invent an HTTP manager parameter as authentication.
-
 
 ### Agent Session history search (2026-10-21)
 
@@ -337,7 +322,6 @@ Reuse nextCursor with the same scope/query/limit/roles/tool mode until null. The
 
 Schema 4 adds an internal tool_command FTS partition and permits raw/projected rows for the same persisted ID. It rebuilds only the disposable search index through the existing lazy schema path. Canonical history, Session persistence, verified append proofs, query reference bounds and existing FTS/short-literal matching engine remain authoritative/unchanged. No new database file, background indexing task or polling is introduced. Initial/rebuild indexing can load full Session history; result output alone is bounded.
 
-
 ### Model catalog (2026-10-21)
 
 `model_catalog(adapter=None, session_id=None)` wraps `GET /api/model-catalog?adapter=<registered-name>`. Omit adapter for separate directories of all registered adapters. MCP checks the explicit Session or bound PAN_AGENT_SESSION_ID with existing managed-access logic before requesting metadata; HTTP remains trusted local admin. An unknown adapter returns unknown_adapter; blank explicit MCP adapter returns invalid_params. The original model_list, /api/models and /api/adapter/config interfaces are unchanged.
@@ -349,7 +333,6 @@ Only already populated process `_cached_models` or literal supported_models are 
 modelList.source names the projected adapter cache/declaration; modelList.origin is unknown when the cache did not retain original provenance. `freshness.status` is fresh/stale only when an existing monotonic cache timestamp and TTL are available; ageSeconds/ttlSeconds describe the process cache, and sourceUpdatedAt remains null rather than inventing an upstream timestamp. Other freshness is unknown. Dynamic CBC credit multiplier refresh reads credentials to bind current-account data; this endpoint never calls it or exposes its unbound warm cache. Its multiplier value/source/freshness therefore remain unknown, without a default x1. Existing literal multiplier maps may be projected with unknown freshness. These are metadata declarations rather than live availability or pricing guarantees.
 
 The read runs off the event loop, does not mutate/invalidate caches, does not launch CLI/provider/model requests, and introduces no new polling or database. Unsafe/missing sources and safe hook errors degrade to unknown without raw exception strings. A whole adapter projection failure returns that adapter with status=unknown and empty models, preserving other directories.
-
 
 ### Own report status and consumption (A8, 2026-10-21)
 
@@ -371,17 +354,13 @@ Consumption can hydrate the existing own Session history before taking row refer
 
 No response contains report result/body/snippet/parts/attachment text. `self_queue_read` now projects TA reports as identity/type/source only; non-report messages retain existing read behavior. Use consume first, then real handoff/history to determine when report text entered agent context. No ack, parallel inbox, polling, queue deletion/unlock or history rewrite is added.
 
+### Session Operation query
 
-### Session Operation query template
-
-`GET /api/actions/session-operation-template` 返回 disabled 普通 Action 模板、
-`queryFields/queryPredicateSchema/limits`，不读取 Session 或执行操作。
 现有 Action draft/source 接口接受 `execution:{kind:"session_operation",
 operation:"pause_everything",selector:{mode:"query",query:Predicate}}`。
 Predicate 使用 and/or/not 或 field/op/value；七字段、类型约束与 8/64/2048/256
 深度/节点/候选/结果限制见 `docs/design/Event-Trigger-Action-v0.1-core-contract.md`。
 Agent 草稿强制关闭、Trigger token 管理与 Group/provider 安全门禁不变。
-
 
 ## Durable Automation Events
 
@@ -404,21 +383,14 @@ Event+Trigger dedup. Live plugin subscriptions remain best effort. Capacity bloc
 new admission rather than dropping pending facts/uncertain Runs. Details and
 migration risks: `docs/design/Event-Trigger-Action-v0.2-event-store.md`.
 
-
 ## Automation scheduling and uncertainty recovery
 
-Complete Job Template backend routes are distinct from schedule presets:
+Action Job routes include
 `GET /api/jobs/action-jobs/schema?actionId=...`, `GET/POST /api/jobs/action-jobs`,
-`PUT/DELETE /api/jobs/action-jobs/{id}`, revision-checked user `run-now`/`cancel`,
-`GET/POST /api/jobs/job-templates`, `PUT/DELETE /api/jobs/job-templates/{id}` and
-user-only `POST /api/jobs/job-templates/{id}/instantiate`. Instantiate accepts only
-`{expectedRevision,idempotencyKey,overrides?:{name?,description?}}`. Agent writes
-disabled complete drafts only; no arbitrary Action fields or API dispatch escape.
-Persist the idempotency key across an unknown response;503 pending includes jobId.
+`PUT/DELETE /api/jobs/action-jobs/{id}` and revision-checked user `run-now`/`cancel`.
+Agents may only write disabled drafts. No arbitrary Action fields or API dispatch escape.
 GET `/api/jobs/action-references/{actionId}` gives deletion reference locations.
-Generic legacy mutations reject these protected Jobs. Full body/schema/default,
-snapshot cleanup and migration rules are in
-[`Event-Trigger-Action-v0.4-job-templates.md`](../../../design/Event-Trigger-Action-v0.4-job-templates.md).
+Generic legacy mutations reject these protected Jobs.
 
 Unified Job policies are part of the complete `config`, not extra Action fields:
 `trigger:{kind:immediate|once|interval|cron|event|schedule,query?,eventTypes?}`,
@@ -439,7 +411,7 @@ All Job edits use returned `configRevision`; terminal status is withheld while
 from business arguments; existing durable notice gates remain in force.
 
 Agent MCP `job_config_drafts(operation:list|schema|put|runs,...)` exposes the same
-backend schema and disabled Job/complete Template draft path. It rejects enabled
+backend schema and disabled Job draft path. It rejects enabled
 configs and offers no instantiate/run/recovery or privileged lifecycle capability.
 Old Job MCP/HTTP entry points remain compatibility adapters and report `unified`
 with product System Action references; unknown historical kinds never gain recovery.
@@ -493,7 +465,7 @@ from capacity `excluded`. No reset/recovery can clear user-disabled accounts.
 Changed lists increment epoch and fence pending recovery commands/Jobs. Product
 defaults contain no user IDs. Adapter/Worker command contract is v2; missing owner,
 process birth or unfinished-task evidence blocks recovery rather than guessing.
-See [quota policy safety](../../../design/quota-policy-v0.3-safety.md) for the exact
+See quota policy safety（仓库 design/quota-policy-v0.3-safety.md） for the exact
 inventory/receipt contract and production wiring boundary.
 
 ### Default-off quota host projection
@@ -513,13 +485,13 @@ fiveHour/week windows with future reset. GET does not run a new query; use the
 existing once/monitor95 query Job API after opt-in. No CLI args, credentials,
 account binding, mutation port or effects-enable flag can be provided by clients.
 Production switch/model/restart/send effects remain unbound. See the exact
-[host adapter contract and remaining wiring](../../../design/quota-host-v0.3.md).
-The [provider source contract](../../../design/quota-provider-identity-v0.3.md)
+host adapter contract and remaining wiring（仓库 design/quota-host-v0.3.md）.
+The provider source contract（仓库 design/quota-provider-identity-v0.3.md）
 defines bounded all-official sampling, disabled exclusions, strict window/time
 validation, provider before/after checks and the pending explicit launch binding.
 
 Trusted fixed new-Worker binding is an internal opt-in lifecycle path, not an HTTP
-verified flag. See [launch binding](../../../design/provider-launch-binding-v0.3.md).
+verified flag. See launch binding（仓库 design/provider-launch-binding-v0.3.md）.
 Existing Session execution-operation persistence may include a completed safe
 provider-launch operation with providerLaunchBinding (domain/ID, digests, epoch,
 Worker/generation, process birth and thread receipt); no config body/capability.
@@ -527,12 +499,11 @@ Host inventory consumes only its matching live owner. A copied historical record
 does not grant startup identity or unfinished-task eligibility. No new effect or
 launch-export endpoint is exposed in this batch.
 
-
 ## Agent Inbox / Router / Locker v1
 
-Unified Job compatibility keeps these containers separate: `/api/jobs/action-jobs`
-and `/job-templates` retain user-Bearer enable/instantiate/recovery; Agent Template
-drafts require both outer `enabled:false` and `config.enabled:false`. Inbox MCP
+User-Bearer authorization is required for privileged Job operations.
+Agent-created disabled drafts
+require both outer `enabled:false` and `config.enabled:false`. Inbox MCP
 self/managed access does not grant these operations. Job result notices use their
 existing per-Attempt queue event ID, never Locker shared consume/subscribe APIs.
 Legacy Job `unified.config` is a disabled review projection, with typed schedule
@@ -552,8 +523,8 @@ Notification 不携正文、不消费；开订阅及变更模式默认只收新�
 历史积压不自动回放，QQ history 独立保留。
 
 参数、响应、迁移及恢复边界见
-[Agent Inbox API 与冻结设计](../../../design/Agent-Inbox-Router-Locker.md)，前端结构见
-[JSON Schema](../../../design/Agent-Inbox-Router-Locker.schema.json)。
+Agent Inbox API 与冻结设计（仓库 design/Agent-Inbox-Router-Locker.md），前端结构见
+JSON Schema（仓库 design/Agent-Inbox-Router-Locker.schema.json）。
 
 ## User Inbox / Interaction Card 后端契约
 
@@ -561,15 +532,13 @@ Notification 不携正文、不消费；开订阅及变更模式默认只收新�
 `/api/user-inbox` 用户读取/一次性答复接口。用户端在未注入受信登录验证器时明确503关闭；
 MCP `interaction_card` 导出 create/get/receipt/list_pending/no_answer_needed，不导出用户答复。可选answerInput、可选choice
 triggerRef、通知元数据、幂等与Job/Trigger接纳边界见
-[Interaction Card契约](../../../design/User-Inbox-Interaction-Card-Contract.md)，
-[完整Schema](../../../../packages/interactions/schema.json)。此接口不会自动继续/完成Job，
+Interaction Card契约（仓库 design/User-Inbox-Interaction-Card-Contract.md），
+完整Schema（仓库 packages/interactions/schema.json）。此接口不会自动继续/完成Job，
 也不改变QQ/Agent Inbox/Locker消费状态。
-
 
 ### 用户 Locker / Interaction Card 增量（2026-10-23）
 
 `GET /api/user-inbox` 的 cards、`GET /api/user-locker-messages` 的 messages 及对应单条/producer 回执均返回 `relatedMessageId: string | null`。新字段由可信本地 `/api/interaction-card-tools/create`、`/api/locker-message-tools/create` 自动确定，客户端不能传入。卡片 owner 可以是 caller 的受管 Session，定位读取 owner 而非 producer；普通 message 沿用自身 caller owner。普通 HTTP/Router/Job/internal 非 agent 创建保持 null。原 requestKey / messageId+签名命中返回原行，字段不参与签名，不追溯更新。SQLite cards 与 locker_messages 分别 ALTER TABLE 新增可空 related_message_id，既有行保持 NULL。
-
 
 User Inbox 是独立 `/react/locker` panel，页面只称 Locker；不与 Session Chat History 或 Agent Inbox 的消费语义混用。
 `GET /api/user-lockers` 返回 recipient 的真实来源容器和当前 Workspace IDs；聚合 Locker 只是前端按 Workspace 合并原消息的视图。
@@ -595,14 +564,13 @@ User Bearer 认证接口。
 User Bearer management is independent of the profile-wide Agent grant matrix.
 `GET /api/automation/authorization` returns `authorizationRevision`/`permissions`;
 `PUT /api/automation/authorization/permissions` requires user Bearer and
-`{expectedRevision,permissions}`. Defaults are all false. The four objects are
-Trigger, Action, passive Job Template and Action-reference Job only.
+`{expectedRevision,permissions}`. All permissions default to false.
 
 Core MCP `authorization_objects` and existing four-object draft tools use the
 existing private plugin IPC transport, never the user's password/Bearer or a
 self-reported HTTP identity header. Operation mappings, CAS, system immutability,
 revocation and fixture contracts are documented in
-[`Authorization-Profile-Agent-Matrix.md`](../../../design/Authorization-Profile-Agent-Matrix.md).
+`Authorization-Profile-Agent-Matrix.md`（仓库 design/Authorization-Profile-Agent-Matrix.md）.
 
 ### Ordinary Locker Message producer (2026-10-24)
 
@@ -613,8 +581,7 @@ identity: `locker_message(operation="get", message_id="...")`. Same ID/document
 is idempotent; changed contents conflict. Unknown outcomes require lookup, never
 automatic resend. The existing schema endpoint declares LockerMessageProducer.
 The same-user loopback bridge rejects remote/SSE/browser callers and source or
-recipient overrides. See [ordinary Locker contract](../../../design/user-locker-messages-internal-v1.md).
-
+recipient overrides. See ordinary Locker contract（仓库 design/user-locker-messages-internal-v1.md）.
 
 ### Interaction Card 生产者待答清理
 

@@ -1,20 +1,6 @@
----
-name: pan-ws-protocol
-description: Pan /ws/agent 订阅协议与 monitor_workers.py 盯梢模板（测试/排障用引用文档，配合 docs/skills/pan/SKILL.md 使用）。MA 编排完成通知一律走内部 report_subscribe → queue_pending（SKILL.md §3），本文件仅记录 WS 广播协议与外部盯梢工具供测试/排障/外部协调者使用。
----
+# WebSocket 客户端协议
 
-# Pan /ws/agent 订阅协议与盯梢模板（测试/排障用）
-
-> **重要**：MA 编排 TA（的 Session/Worker）时，完成通知**一律走内部订阅**（MCP `report_subscribe` → 报告入自己的落盘队列 `queue_pending`，见 `docs/skills/pan/SKILL.md` §3），**不依赖 /ws/agent**。本文件只记录 WS 广播协议与 `monitor_workers.py` 盯梢脚本，供**测试 / 排障 / 外部（非 MA）协调者**使用。
-
-## 与内部 report_subscribe 的区别
-
-| 维度 | 内部报告（report_subscribe） | WS 广播（/ws/agent） |
-|------|------------------------------|----------------------|
-| 送达 | 报告 append 到 MA 落盘队列 `queue_pending`（跨服务重启不丢） | 实时推送，无落盘；断线需 `reconnect` 补发 |
-| 关系 | **订阅即接管**：自动建立 managed 关系（claim） | **不建立** managed 关系，只是广播监听 |
-| 适用 | MA 编排自己的 TA（**首选**） | 外部 CodeBuddy 会话 / 测试脚本实时盯梢 |
-| 异常感知 | zombie 报告也入 queue_pending（`{"status":"error","type":"zombie",...}`） | `worker.zombie` 事件广播 |
+仅用于客户端开发和协议排障。MA 协作见 [MA 规则](ma.md)。
 
 ## /ws/agent 订阅协议
 
@@ -81,45 +67,3 @@ Dashboard 端其它入站消息（浏览器发送即**持久化入队**，`accep
 最新的原生 thread status 与 token usage。也可传
 `sessionIds` 数组限制范围。该机制只恢复 UI 快照；原生 JSON-RPC 请求仍在原 worker
 进程中，worker 已重启或死亡的请求不会伪造恢复，避免把旧 response 发给新进程。
-
-## monitor_workers.py 盯梢模板
-
-**监督脚本**（随项目维护，`packages/mcp/monitor_workers.py`）——**双通道**：
-
-1. **WS 事件**（实时）：订阅 `worker.result`（正常完成）**和** `worker.zombie`（意外死亡 / watchdog 回收 / 进程退出）——worker 意外丢失对协调者可见。
-2. **健康检查**（防「假 running」，每 30s 一次）：轮询 HTTP `GET /api/sessions/{id}` + 检查 transcript 文件 mtime（`~/.codebuddy/projects/<d-project-<workdir>/*.jsonl`，即 workdir 绝对路径 slug 化后的项目目录）。Pan 报 `running` 但 session `updatedAt` 与 transcript **均**超过 3 分钟无更新 → 输出一行 `STALE`（假 running / 卡死）。**去重冷却**：STALE 只在进入卡死时输出一次；恢复活跃后输出 `RECOVERED`，若再次卡死会再次 STALE。
-
-```bash
-# 用 Pan 服务 .venv 的 python 运行（已含 websockets）
-python packages/mcp/monitor_workers.py
-# 通过 PAN_WS_URL 环境变量指定端口（默认 ws://127.0.0.1:8768/ws/agent；HTTP 基址自动由它推导）
-PAN_WS_URL=ws://127.0.0.1:8767/ws/agent python packages/mcp/monitor_workers.py
-# 按 sessionId 过滤订阅与健康检查（只盯自己派发的 session，避免其他 session 的事件打扰）
-PAN_SESSION_IDS=ses_a,ses_b python packages/mcp/monitor_workers.py
-```
-
-- **`PAN_SESSION_IDS` 按 session 过滤**（逗号分隔）；省略 = 订阅/检查所有。**实践：派发 worker 后用 `PAN_SESSION_IDS` 只订阅自己派发的 session**——否则同一服务上其他协调者/测试 session 的事件会频繁唤醒你（噪音）。
-- 健康检查可选环境变量：`PAN_API_URL`（HTTP 基址，默认由 `PAN_WS_URL` 推导）、`PAN_HEALTH_INTERVAL`（检查间隔，默认 30s）、`PAN_STALE_AFTER`（静默阈值，默认 180s）。
-- 每事件输出一行（flush），一行一事件，兼容 Monitor 增量输出协议：
-
-```
-MONITOR_CONNECTED
-MONITOR_SUBSCRIBED
-DONE session=ses_... status=done worker=worker-1
-DIE  session=ses_... worker=worker-2 returncode=1
-STALE session=ses_... worker=worker-3 status=running stale_for=220s   # 假 running：3 分钟无任何活动
-RECOVERED session=ses_... worker=worker-3 status=running              # 恢复活跃
-MONITOR_DISCONNECTED: ...   # 断线自动 5s 后重连
-```
-
-**Monitor 启动**（CodeBuddy Monitor 工具，command 模式）：
-
-```
-Monitor(command="python packages/mcp/monitor_workers.py", persistent=true)
-```
-
-每次脚本输出一行 → Monitor 唤醒协调者（秒级感知，替代长轮询）。
-
-**为什么脚本中转，不直接用 Monitor 的 `ws` 模式**：Monitor 的 `ws` 模式**拒绝连接私有/内部地址**（`127.0.0.1`/`localhost` 都被拒）——CodeBuddy 的 WebSocket 安全限制。所以用 `command` 模式跑 python 脚本，由脚本连本机 WS（无此限制），再经 stdout 中转给 Monitor。
-
-依赖：`websockets` 库（Pan 服务 `.venv` 已含，如 `D:/project/Pan/.venv`；缺失时先 `pip install websockets`）。

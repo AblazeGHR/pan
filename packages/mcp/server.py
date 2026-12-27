@@ -52,12 +52,10 @@ Tools exposed:
     - session_history: Get paginated conversation history
     - model_list: List available AI models
     - codex_quota: Query the latest cached/live Codex account quota windows
-    - report_subscribe: Subscribe to completion reports (auto-claims the session if unmanaged — 订阅即接管)
-    - report_unsubscribe: Unsubscribe from completion reports only (keeps the managed relationship; use session_unclaim to fully release)
     - permission_prompt: Bridge a Claude Code non-interactive permission request to the Pan dashboard
     - session_qq_subscribe: Subscribe the calling session to a QQ chat's inbox reminders
     - session_qq_unsubscribe: Unsubscribe the calling session from a QQ chat's inbox reminders
-    - pan_handbook: Return the full Pan orchestration handbook (reads docs/skills/pan/SKILL.md)
+    - pan_handbook: Read a fixed Pan skill entry, role or topic
 
 Environment variables:
     PAN_API_URL: Pan API base URL (default: http://127.0.0.1:8768)
@@ -73,15 +71,26 @@ import os
 import urllib.request
 import urllib.error
 from contextvars import ContextVar
-from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
+from packages.mcp.handbook import PAN_SKILL_INSTRUCTIONS, PAN_SKILL_POINTER, read_section
+
 _pan_api_url = os.environ.get("PAN_API_URL", "http://127.0.0.1:8768")
 
-mcp = FastMCP("Pan")
+
+class PanMCP(FastMCP):
+    async def list_tools(self):
+        # Clients may expose tools without forwarding initialize.instructions.
+        tools = await super().list_tools()
+        return [tool if tool.name == "pan_handbook" else tool.model_copy(update={
+            "description": f"{tool.description or ''}\n\n{PAN_SKILL_POINTER}".strip(),
+        }) for tool in tools]
+
+
+mcp = PanMCP("Pan", instructions=PAN_SKILL_INSTRUCTIONS)
 _terminal_transport = "stdio"
 # Request-local evidence; never a local Session or process-wide identity.
 _remote_access_token = ContextVar('pan_remote_access_token', default=None)
@@ -141,7 +150,6 @@ def self_queue_read() -> dict:
     handoff. Prefer report_consume() for reports; non-report bodies are unchanged.
     Locked, paused and unavailable messages are hidden. Reading does not consume.
     Caller identity is bound by Pan; no session selection is accepted.
-    完整编排流程见 /pan skill。
     """
     return _self_queue_api("read")
 
@@ -156,7 +164,6 @@ def self_queue_consume(item_id: str) -> dict:
     an explicit retry with the same original ID. Unknown results are not retried.
     Locked or paused IDs are unavailable even if previously read. No session
     selection is accepted. Original message identity and metadata are retained.
-    完整编排流程见 /pan skill。
     """
     return _self_queue_api("consume", item_id)
 
@@ -427,7 +434,6 @@ def system_fields() -> dict:
     event payload keys never create or override them, and IDs are never guessed
     from message text. Input aliases such as session_id are accepted only while
     admitting an Event; stored Events use canonical camelCase names.
-    完整编排流程见 /pan skill。
     """
     return _api("GET", "/api/automation/system-fields")
 
@@ -493,9 +499,9 @@ def session_create(
     which in turn override built-in defaults (model / permission_mode also
     fall back to the adapter's config.json settings).
 
-    调用链（编排主链第 1 步·创建）：返回的 `id` 即后续所有请求的 `session_id` 入参，
-    记下它再 `agent_assign`（兼容别名 `worker_assign`）派发任务。workdir 默认 data/workdirs/<name>（Pan 外目录用绝对路径）。
-    完整编排流程见 /pan skill。
+    Returns a Session id. Creation does not start a Worker. Omitted workdir
+    defaults to data/workdirs/<name>. With an eligible caller, autoClaimCreated
+    can establish management automatically. Confirm the returned outcome as needed.
     """
     body: dict = {"name": name, "adapter": adapter}
     if model:
@@ -521,7 +527,7 @@ def session_create(
     if plugin_bindings is not None:
         body["pluginBindings"] = plugin_bindings
     result = _strip_usage(_api("POST", "/api/sessions", body))
-    # meta-agent 创建的 session 自动归其管理（立项 4.2）
+    # Creation can establish management when autoClaimCreated is enabled.
     if isinstance(result, dict) and result.get("id"):
         _auto_claim(result["id"])
     return result
@@ -560,17 +566,11 @@ def session_import(
         pan_access: Capability flags {restrictToManaged, canClaimUnmanaged,
             autoClaimCreated}
 
-    调用链（导入历史会话）：
-    1. session_import(action="list_projects") 或 (action="list_workspaces") 发现可导入来源；
-    2. session_import(action="list_sessions", project_dir=...) 按项目/工作区列出候选会话；
-    3. session_import(action="import", session_id=..., project_dir=.../cwd=...,
-       name?/session_template?/pan_access?) 导入成 Pan session —— 仅建 session 不
-       spawn worker；workdir 为外部项目路径。同一 cli_session_id 重复导入 = reimport，
-       覆盖原 Pan session 历史（受限 caller 只能覆盖自己管理的）。AGY 仅允许首次导入，
-       加载旧 ACP 历史时官方 CLI 可能迁移对话。
-    4. 接编排主链：report_subscribe（订阅完成报告）→ agent_assign（派发任务，
-       兼容别名 worker_assign）→ session_get（查结果）→ session_delete（收尾）。
-       完整编排流程见 /pan skill。
+    Import creates a Pan Session without starting a Worker. Reimport may
+    replace existing history for the external CLI session. Preserve the
+    existing access restrictions and check the import result.
+    AGY supports first-time import. Loading older ACP history can migrate it
+    through the official CLI.
     """
     if action not in ("list_projects", "list_workspaces", "list_sessions", "import"):
         return {"ok": False, "error": {
@@ -678,7 +678,6 @@ def session_list(summary: bool = False) -> list[dict] | dict:
 
     默认返回全量（含 history，最多 50 条截断）。summary=True 适合巡检/编排前的
     状态扫查；单 session 明细用 session_get。
-    完整编排流程见 /pan skill。
     """
     if summary:
         result = _api("GET", "/api/sessions?summary=1")
@@ -725,8 +724,6 @@ def codex_quota(window: str = "all", session_id: str | None = None) -> dict:
     Errors use explicit ``ok:false`` codes: ``invalid_window``,
     ``session_not_found``, ``unsupported_provider``, ``quota_unavailable``,
     ``quota_ambiguous``, ``permission_denied``, or ``api_error``.
-
-    完整编排流程见 /pan skill。
     """
     if window not in ("all", "first", "secondary"):
         return {"ok": False, "error": {
@@ -759,8 +756,6 @@ def session_managed() -> list[dict] | dict:
     - Caller not restricted to managed (restrictToManaged false) → [] — there
       is no managed boundary to report; use session_list for the full view.
     - Otherwise → the managed sessions summary, or [] when the list is empty.
-
-    完整编排流程见 /pan skill。
     """
     caller = _caller_identity()
     if not caller:
@@ -798,8 +793,6 @@ def manager_chain() -> dict:
 
     Caller must be a Pan session (PAN_AGENT_SESSION_ID injected) — otherwise
     {"ok": false, "error": {code: "missing_identity", ...}}.
-
-    完整编排流程见 /pan skill。
     """
     sid = os.environ.get("PAN_AGENT_SESSION_ID")
     if not sid:
@@ -836,10 +829,7 @@ def session_get(session_id: str, limit: int = 0, roles: list[str] | None = None,
     historyFilteredTotal counts selected bodies. lastResult retains terminal
     metadata and final result text only when assistant is selected. For large histories always use limit=50.
 
-    调用链（编排主链第 3 步·查结果）：读 lastResult.status——"done" 取 result，
-    "error" 读错误排查；完成后 `session_delete` 收尾。巡检用 limit 截断
-    （如 limit=15），避免全量 history 撑爆工具输出。
-    完整编排流程见 /pan skill。
+    Use roles=[] for metadata without history bodies.
     """
     denied = _check_access(session_id)
     if denied:
@@ -871,7 +861,6 @@ def session_message_get(session_id: str, message_id: str,
     row returns message_filtered. No identity is generated or persisted by read.
     Managed-session checks run before reading; denial returns permission_denied.
     HTTP is trusted-local admin; MCP owns the caller's managed read boundary.
-    完整编排流程见 /pan skill。
     """
     denied = _check_access(session_id)
     if denied:
@@ -914,7 +903,6 @@ def session_history_search(session_id: str, query: str, limit: int = 50,
     permission checks run before search; denial returns permission_denied.
     Uses the existing lazy disposable SQLite index, with no background worker
     or polling. Cold indexing can load history; only result output is bounded.
-    完整编排流程见 /pan skill。
     """
     if not session_id or not session_id.strip():
         return {"ok": False, "error": {"code": "invalid_params", "message": "session_id is required; global search is not exposed"}}
@@ -953,8 +941,6 @@ def session_usage(session_id: str | None = None) -> dict:
     ``updatedAt`` is Pan's Session persistence time, not a fabricated provider
     event timestamp. Errors use ``missing_identity``, ``permission_denied``,
     ``session_not_found``, or the underlying API error shape.
-
-    完整编排流程见 /pan skill。
     """
     target_session_id = session_id or os.environ.get("PAN_AGENT_SESSION_ID")
     if not target_session_id:
@@ -978,9 +964,7 @@ def session_delete(session_id: str) -> dict:
     Args:
         session_id: Session ID to delete
 
-    调用链（编排主链第 4 步·收尾）：删除 session 并 kill worker；
-    workdir 磁盘目录残留，批量删除用 HTTP POST /api/sessions/batch-delete。
-    完整编排流程见 /pan skill。
+    Workdir retention is separate.
     """
     denied = _check_access(session_id)
     if denied:
@@ -1002,9 +986,6 @@ def session_batch_delete(session_ids: list[str]) -> dict:
 
     Returns:
         {"deleted": n} on success, or an error dict.
-
-    批量收尾用：多个一次性会话一次删完（比逐个 session_delete 省轮次）。
-    完整编排流程见 /pan skill。
     """
     if not session_ids:
         return {"ok": False, "error": {
@@ -1062,7 +1043,7 @@ def session_handoff(
     两种模式都转移 A 关系网、归档 A、B 管理 A。已有模式重复相同请求只查原回执，
     更改参数拒绝；结果未知先查询 A.handoffReceipt 与 B 原 queueItemId/history，
     禁止自动重投、换 ID 或降级为新建。source 和 target 都须有管理访问权限，
-    访问检查不会预先 claim 修改关系。详细逐字段来源见 /pan skill §2.7。
+    访问检查不会预先 claim 修改关系。详见 Pan skill 的 handoff 专题。
 
     Args:
         session_id: 来源 A，交接后归档；不是接班者。
@@ -1074,8 +1055,6 @@ def session_handoff(
         adapter: 只支持新建模式；copy_settings=false 时必填。
         model: 显式覆盖模型，已有模式要求无活/native Worker。
         permission_mode: 显式覆盖权限模式，已有模式要求无活/native Worker。
-
-    完整编排流程见 /pan skill。
     """
     # Validate before access checks: claim=True may establish managed relationships.
     if type(override_original_prompt) is not bool or (
@@ -1118,23 +1097,10 @@ def session_handoff(
 
 @mcp.tool()
 def session_claim(session_id: str) -> dict:
-    """Claim a session for the calling agent (establish managed relationship).
+    """Establish a management relationship for the calling Session.
 
-    Establishes manager.managed += [session_id] / session.managed_by =
-    manager_id (立项 4.2). Claim 自动 report_subscribe（订阅即接管）：本 agent
-    会收到该 session 的完成报告（后端已实现）。目标若已被其他 manager 认领则拒绝。
-
-    ⚠️ 反向操作：session_unclaim 解除整个 managed 关系（连带退订，session 变无主）；
-    若只想停止完成报告推送、仍保留管理 → 用 report_unsubscribe。
-
-    Args:
-        session_id: Session ID to claim
-
-    调用链：走 POST /api/claim（带 _check_access(claim=True) 隔离检查：
-    受限 caller 可自动 claim 无主/自己可认领的 session；不受限 caller 放行后
-    工具显式调 POST /api/claim 返回统一结果，幂等）。claim 后即建立 managed
-    关系并订阅完成报告，可直接 agent_assign（兼容别名 worker_assign）派活。
-    完整编排流程见 /pan skill。
+    Management admission applies. Successful claim also establishes the
+    target's default automatic report route to the manager.
     """
     manager_id = os.environ.get("PAN_AGENT_SESSION_ID")
     if not manager_id:
@@ -1161,9 +1127,6 @@ def session_claim_many(session_ids: list[str]) -> dict:
 
     Returns:
         {"ok": True, "claimed": [...], "failed": [{"sessionId": ..., "error": ...}]}
-
-    批量接管用：多个一次性会话一次性建立 managed 关系（比逐个 session_claim
-    省轮次）。完整编排流程见 /pan skill。
     """
     if not session_ids:
         return {"ok": False, "error": {
@@ -1183,22 +1146,9 @@ def session_claim_many(session_ids: list[str]) -> dict:
 
 @mcp.tool()
 def session_unclaim(session_id: str) -> dict:
-    """Release the calling agent's managed relationship with a session.
+    """Release the calling Session's management relationship with the target.
 
-    Removes session from the caller's managed list and clears the session's
-    managed_by — 解除整个 managed 关系，session 变无主，并自动连带退订完成报告
-    (auto-unsubscribes completion reports, 后端已实现). Only the current
-    manager may unclaim — the backend validates that.
-
-    ⚠️ 若只想停止完成报告推送、仍保留 managed 关系 → 用 report_unsubscribe，
-    **不是**本工具（本工具会连管理关系一起解除）。
-
-    Args:
-        session_id: Session ID to unclaim
-
-    调用链：走 POST /api/unclaim（带 _check_access 隔离检查：受限 caller 只能
-    解除自己 managed 列表内的 session）。unclaim 不删除 session，仅解除管理。
-    完整编排流程见 /pan skill。
+    This also removes the target's automatic report route to that manager.
     """
     manager_id = os.environ.get("PAN_AGENT_SESSION_ID")
     if not manager_id:
@@ -1224,9 +1174,6 @@ def session_unclaim_many(session_ids: list[str]) -> dict:
 
     Returns:
         {"ok": True, "unclaimed": [...], "failed": [{"sessionId": ..., "error": ...}]}
-
-    批量收尾用：多个一次性会话一次解除 managed 关系（比逐个 session_unclaim
-    省轮次）。完整编排流程见 /pan skill。
     """
     if not session_ids:
         return {"ok": False, "error": {
@@ -1256,8 +1203,6 @@ def session_readonly(session_id: str, enabled: bool = True) -> dict:
 
     This operation never claims a session: the caller must be its current
     manager. Use ``enabled=False`` to unreadonly it.
-
-    完整编排流程见 /pan skill。
     """
     manager_id = os.environ.get("PAN_AGENT_SESSION_ID")
     if not manager_id:
@@ -1342,8 +1287,6 @@ def session_update(
     权限边界：_check_access 管理隔离——受限 caller（restrictToManaged）只能
     更新自己管理的 session；workspace 变更复用 Dashboard 使用的同一后端端点
     （PUT /api/sessions/{id}/workspaces），规则、校验、权限边界完全一致。
-
-    完整编排流程见 /pan skill。
     """
     denied = _check_access(session_id)
     if denied:
@@ -1461,8 +1404,6 @@ def workspace_list() -> dict:
     被管理的后代通过 managedBy 链**继承**，不单独持有 workspace id。因此同一
     管理树的根与全部后代始终落在同一个 Workspace；不存在跨 Workspace 的管理
     关系。``[]`` 表示 ungrouped（不属于任何 Workspace，没有 "default" 分区）。
-
-    完整编排流程见 /pan skill。
     """
     result = _api("GET", "/api/workspaces")
     if not isinstance(result, dict):
@@ -1490,7 +1431,7 @@ def workspace_create(name: str) -> dict:
         name: Workspace name (trimmed, non-empty, ≤128 chars, unique)
 
     Error codes mirror the UI: ``invalid_name`` (empty/too long),
-    ``name_taken`` (duplicate). 完整编排流程见 /pan skill。
+    ``name_taken`` (duplicate).
     """
     result = _api("POST", "/api/workspaces", {"name": name})
     if isinstance(result, dict) and result.get("ok") and isinstance(result.get("workspace"), dict):
@@ -1514,7 +1455,6 @@ def workspace_delete(workspace_id: str) -> dict:
         workspace_id: Workspace id from workspace_list
 
     Returns ``{"ok": true, "workspaceId": <id>}`` or ``workspace_not_found``.
-    完整编排流程见 /pan skill。
     """
     return _api("DELETE", f"/api/workspaces/{quote(workspace_id, safe='')}")
 
@@ -1527,8 +1467,6 @@ def session_history(session_id: str, limit: int = 50, before: int | None = None)
         session_id: Session ID
         limit: Max history entries to return (default 50)
         before: Only return entries before this index (for pagination)
-
-    完整编排流程见 /pan skill。
     """
     denied = _check_access(session_id)
     if denied:
@@ -1552,7 +1490,6 @@ def report_status() -> dict:
     report was delivered. Does not claim, subscribe, repair, count hidden queue
     rows, or read other Sessions. Bound local stdio identity only; no Session
     argument and no identity lending to remote/SSE MCP clients.
-    完整编排流程见 /pan skill。
     """
     return _self_queue_api("report-status")
 
@@ -1576,31 +1513,16 @@ def report_consume(item_id: str | None = None) -> dict:
     never regrouped or automatically replayed after an uncertain write.
     Bound local stdio own Session only. report_ack/report_next are not offered.
     The spelling report_comsume refers to this tool; there is no alias.
-    完整编排流程见 /pan skill。
     """
     return _self_queue_api("report-consume", item_id)
 
 
 @mcp.tool()
 def report_subscribe(session_id: str) -> dict:
-    """Subscribe to completion reports for a session.
+    """Compatibility operation for changing the caller's report routing.
 
-    Opt-in report delivery (立项 4.3): after subscribing, every time the
-    managed session finishes a task (done/error) its report dict — shape
-    {status/result/sessionId/taskId/workerId} — is appended
-    to this meta-agent's persisted queue_pending and delivered as one batched
-    message to this session's worker (concatenated with a visible separator
-    when multiple reports accumulate). Unsubscribed sessions only keep the
-    existing worker.result broadcast for external coordinators.
-
-    ⚠️ 订阅即接管：若目标 session 尚未被管理，本调用会**自动建立 managed 关系**
-    （自动 claim，claim=True）；已归本 manager 管理则仅确保订阅。仅退订而保留
-    管理 → report_unsubscribe；解除整个管理关系 → session_unclaim。
-
-    Args:
-        session_id: Session ID to subscribe to reports for
-
-    完整编排流程见 /pan skill。
+    Can establish management for an unmanaged Session. This operation changes
+    persisted configuration.
     """
     manager_id = os.environ.get("PAN_AGENT_SESSION_ID")
     if not manager_id:
@@ -1617,20 +1539,9 @@ def report_subscribe(session_id: str) -> dict:
 
 @mcp.tool()
 def report_unsubscribe(session_id: str) -> dict:
-    """Unsubscribe from completion reports for a managed session.
+    """Compatibility operation that disables report routing for a managed Session.
 
-    Stops report delivery for the session — **仅此而已，保留 managed 关系**
-    (该 session 仍归本 manager 管理，仍可 session_get / 之后随时再
-    report_subscribe). Existing worker.result broadcasts are unaffected
-    (they were never gated by subscription).
-
-    ⚠️ 想解除整个管理关系（session 变无主）→ 用 session_unclaim（会连带退订），
-    不是本工具。
-
-    Args:
-        session_id: Managed session ID to unsubscribe from
-
-    完整编排流程见 /pan skill。
+    The management relationship remains in effect.
     """
     manager_id = os.environ.get("PAN_AGENT_SESSION_ID")
     if not manager_id:
@@ -1658,8 +1569,6 @@ def permission_prompt(tool_name: str, input: dict | None = None) -> CallToolResu
     This is intentionally a narrow bridge: it resolves the Worker belonging to
     ``PAN_AGENT_SESSION_ID`` and never exposes arbitrary worker controls to the
     Claude process.
-
-    完整编排流程见 /pan skill。
     """
     session_id = os.environ.get("PAN_AGENT_SESSION_ID")
     if not session_id:
@@ -1711,10 +1620,6 @@ def session_qq_subscribe(target_type: str, target_id: str) -> dict:
             accepted (backend validates)
         target_id: QQ 号 / 群号 (passed as str; the backend needs a string
             for its .strip() handling)
-
-    调用链：走 POST /api/qq/subscribe（操作 caller 自己的 session，body
-    sessionId = PAN_AGENT_SESSION_ID，无需 _check_access，但需环境变量）。
-    完整编排流程见 /pan skill。
     """
     session_id = os.environ.get("PAN_AGENT_SESSION_ID")
     if not session_id:
@@ -1735,10 +1640,6 @@ def session_qq_unsubscribe(target_type: str, target_id: str) -> dict:
             accepted (backend validates)
         target_id: QQ 号 / 群号 (passed as str; the backend needs a string
             for its .strip() handling)
-
-    调用链：走 POST /api/qq/unsubscribe（操作 caller 自己的 session，body
-    sessionId = PAN_AGENT_SESSION_ID，无需 _check_access，但需环境变量）。
-    完整编排流程见 /pan skill。
     """
     session_id = os.environ.get("PAN_AGENT_SESSION_ID")
     if not session_id:
@@ -1779,8 +1680,6 @@ def agent_spawn(session_id: str, adapter: str | None = None, model: str | None =
             传入与 session 不同的 adapter 会被拒绝——切换 adapter 必须用
             session_handoff（替身交接），不允许在 spawn 时静默切换。
         model: Model override（须在该 adapter 的 supported_models 内）
-
-    完整编排流程见 /pan skill。
     """
     # spawn 即接管：meta-agent 首次 spawn 某 agent 时自动建立 managed 关系
     denied = _check_access(session_id, claim=True)
@@ -1802,8 +1701,6 @@ def agent_task(session_id: str, text: str, source: str = "agent") -> dict:
         session_id: Agent（= session）ID
         text: Task text / prompt
         source: Source label (default "agent")
-
-    完整编排流程见 /pan skill。
     """
     # 派任务即接管（与 agent_assign 一致）
     denied = _check_access(session_id, claim=True)
@@ -1820,11 +1717,6 @@ def agent_task(session_id: str, text: str, source: str = "agent") -> dict:
 def agent_assign(session_id: str, text: str, task_id: str | None = None) -> dict:
     """Dispatch a task to an agent asynchronously and return immediately.
 
-    Async orchestration primitive: returns {"status": "queued", ...}
-    right away. Completion is delivered via the worker.result event —
-    subscribe to /ws/agent with eventTypes=["worker.result"] to catch it.
-    Use for parallel fan-out.
-
     Idempotency: pass the same `task_id` when retrying a task (e.g. after a
     timeout or network error) — the server won't re-enqueue if that taskId is
     already known. It returns the cached result if already completed, or
@@ -1836,12 +1728,9 @@ def agent_assign(session_id: str, text: str, task_id: str | None = None) -> dict
         text: Task text / prompt
         task_id: Optional caller-supplied idempotency key (uuid-like string)
 
-    调用链（编排主链第 2 步·派发）：立即返回 queued（worker 自动 spawn）；
-    完成信号经 /ws/agent 的 worker.result 事件推送，或轮询 session_get 到
-    lastResult.status=="done"。完成后 `session_delete` 收尾。
-    完整编排流程见 /pan skill。
+    A queued response acknowledges admission, not completion.
     """
-    # 派任务即接管：meta-agent 首次 assign 目标 agent 时自动建立 managed 关系
+    # Access policy determines whether this check also claims the target.
     denied = _check_access(session_id, claim=True)
     if denied:
         return denied
@@ -1858,11 +1747,6 @@ def agent_assign(session_id: str, text: str, task_id: str | None = None) -> dict
 def agent_send(session_id: str, text: str = "") -> dict:
     """Deferred follow-up: handle only after the agent's current task finishes.
 
-    仅用于明确允许当前任务结束后处理的独立后续事项，消息排队，不打断当前任务。
-    向正在执行任务的 TA 更新当前任务（需求补充、用户澄清、实现纠正、约束或
-    验收条件变化、影响当前工作的证据）必须使用 `agent_send_force`，不要使用
-    本工具；不以消息长短、语气或是否称为“补充”判断。
-
     无活 worker 时**不报错**——消息入该 agent 的持久队列（返回含
     pendingSpawn=true），由全局 watchdog 自动 spawn worker 后分发
     （「send = 写给 agent，进程是顺带的」）。
@@ -1874,9 +1758,6 @@ def agent_send(session_id: str, text: str = "") -> dict:
     Args:
         session_id: Agent（= session）ID
         text: Task text / prompt
-
-    调用链：POST /api/send（无活 worker 时入队待投）。
-    完整编排流程见 /pan skill。
     """
     text = _agent_message_prefix(text)
     caller = _caller_identity()
@@ -1897,8 +1778,6 @@ def agent_send_many(session_ids: list[str], text: str = "") -> dict:
     Dashboard.  Each target uses the ordinary ``agent_send`` queue semantics;
     use ``agent_message_job_create`` with ``target_session_ids`` for a durable
     scheduled fan-out.
-
-    完整编排流程见 /pan skill。
     """
     if not isinstance(session_ids, list) or not session_ids:
         return {"ok": False, "error": {"code": "missing_session_ids",
@@ -1919,19 +1798,14 @@ def agent_send_many(session_ids: list[str], text: str = "") -> dict:
 def agent_send_force(session_id: str, text: str = "", client_message_id: str | None = None) -> dict:
     """Default for sending updates to the agent's current task.
 
-    向正在执行任务的 TA 更新当前任务时默认用本工具：需求补充、用户澄清、
-    实现纠正、约束或验收条件变化、影响当前工作的证据，无须额外判断是否紧急。
-    只有明确留到当前任务结束后处理的独立后续事项才使用 `agent_send`。
     Pan 自动处理投递方式；本工具不绕过暂停、锁或其他发送限制。
-    返回接受或入队不代表任务已完成。回执不明时不要重复发送；
-    client_message_id 标识同一发送事务，对账时保留原 ID。
+    client_message_id 标识同一发送事务。
     自动附加 ////by agent，保留原 task 归属。
 
     Args:
         session_id: Agent（= session）ID
         text: Task text / prompt
         client_message_id: Stable transaction ID; reuse for reconciliation, never replay unknown input.
-    完整编排流程见 /pan skill。
     """
     text = _agent_message_prefix(text)
     denied = _check_access(session_id, claim=True)
@@ -1949,33 +1823,10 @@ def agent_send_force(session_id: str, text: str = "", client_message_id: str | N
 
 @mcp.tool()
 def agent_notify(target_session_id: str, text: str = "") -> dict:
-    """Persistently deliver a notification for work detached from this worker.
+    """Persist a notification for the calling or a managed Session.
 
-    核心用途是异步、安全地执行脱离当前 Agent/worker 生命周期的后台命令或
-    长时间任务：例如 nohup、长时测试、编译或外部脚本。后台命令完成后调用
-    agent_notify 持久化回报；不要求 SMA 轮询或阻塞等待。通知写入目标 Agent
-    的 queue_pending，原 worker 退出也不会丢失；没有活 worker 时会自动唤醒
-    / spawn 目标 worker。
-
-    与 agent_send 的区别：agent_send 发的是待处理任务消息（排队等空闲处理）；
-    agent_notify 发的是提醒通知（目标以「通知」形态消费，不排入任务序列）。
-    它不是普通任务派发的替代品：普通任务继续使用 agent_assign 或
-    agent_send。后台命令本身仍必须遵守权限、审批、安全和结果验证规则，不能
-    通过 agent_notify 绕过审批或 managed 隔离。
-
-    与 agent_background_start 的分工：需要完成通知的长命令优先用
-    agent_background_start（独立 Runner 自带终态通知，启动后不轮询、idle 等
-    通知）；agent_notify 只做手动事后回报，不执行命令、不提供完成通知链路。
-
-    仅限投递给自己或自己 managed 的 session，越权目标返回 permission_denied。
-
-    Args:
-        target_session_id: 目标 Agent（= session）ID
-        text: 提醒正文
-
-    调用链：隔离检查（_check_access，仅自己/managed，不含 claim）→
-    POST /api/notify。
-    完整编排流程见 /pan skill。
+    If no Worker is live, the normal wake/admission rules apply. This tool
+    delivers the supplied text and provides no process or Job terminal receipt.
     """
     denied = _check_access(target_session_id)
     if denied:
@@ -1999,8 +1850,6 @@ def reminding_card(operation: str, card_id: str = "", body: str = "", expected_r
     expected_revision. Questions require nonblank answers; tasks allow empty.
     First answer is terminal; retries conflict, never overwrite. No reject,
     managed-owner override, user authorization, Trigger or interaction response.
-
-    完整编排流程见 /pan skill。
     """
     if operation == "list_pending":
         if card_id or body or expected_revision is not None:
@@ -2024,8 +1873,6 @@ def locker_message(operation: str, message: dict | None = None, message_id: str 
     changed content conflicts, deleted IDs stay tombstoned. On unknown, use get with
     the original message_id to inspect persistence; never automatically resend.
     Schema: GET /api/interaction-cards/schema ($defs.LockerMessageProducer).
-
-    完整编排流程见 /pan skill。
     """
     if operation not in {"create", "get"}:
         return {"ok": False, "error": "invalid_operation"}
@@ -2085,8 +1932,6 @@ def interaction_card(operation: str, owner_session_id: str | None = None, card_i
 
     V1 card supports optional answerInput, choices with optional triggerRef, and
     notification metadata. A recorded response is not Job/Trigger completion.
-
-    完整编排流程见 /pan skill。
     """
     if operation in {"list_pending", "no_answer_needed"}:
         if owner_session_id is not None:
@@ -2121,8 +1966,6 @@ def agent_inbox(operation: str = "list", locker_id: str = "", message_ids: list[
     Full mode consumes after durable Session Queue acceptance. Subscriptions start
     at new messages. backlog explicitly forwards old pending messages to the
     fixed matching full subscribers. Notification never contains message bodies.
-
-    完整编排流程见 /pan skill。
     """
     if operation not in {"list", "read", "consume", "subscriptions", "subscribe", "mode", "backlog", "recover"}:
         return {"error": "unsupported inbox operation"}
@@ -2141,8 +1984,6 @@ def agent_inbox(operation: str = "list", locker_id: str = "", message_ids: list[
 @mcp.tool()
 def notification_send(title: str, body: str = "", session_id: str | None = None) -> dict:
     """Send a best-effort Pan system notification; separate from agent_notify.
-
-    完整编排流程见 /pan skill。
     """
     caller, error = _require_caller()
     if error: return error
@@ -2157,8 +1998,6 @@ def notification_send(title: str, body: str = "", session_id: str | None = None)
 @mcp.tool()
 def reminder_register(due_at: str, title: str, body: str = "", session_id: str | None = None) -> dict:
     """Register a durable one-shot absolute ISO-8601 reminder.
-
-    完整编排流程见 /pan skill。
     """
     caller, error = _require_caller()
     if error: return error
@@ -2172,8 +2011,6 @@ def reminder_register(due_at: str, title: str, body: str = "", session_id: str |
 @mcp.tool()
 def reminder_list(session_id: str | None = None) -> dict:
     """List pending durable reminders for self or a managed Session.
-
-    完整编排流程见 /pan skill。
     """
     caller, error = _require_caller()
     if error: return error
@@ -2186,8 +2023,6 @@ def reminder_list(session_id: str | None = None) -> dict:
 @mcp.tool()
 def reminder_cancel(reminder_id: str, session_id: str | None = None) -> dict:
     """Cancel a pending durable reminder for self or a managed Session.
-
-    完整编排流程见 /pan skill。
     """
     caller, error = _require_caller()
     if error: return error
@@ -2214,14 +2049,8 @@ def agent_background_start(argv: list[str], cwd: str, target_session_id: str | N
     not give the caller an interactive stdin or suppress windows created by
     the command itself.
 
-    使用政策：这类带终态通知的持久后台 Job 一般用于预计**超过 3 分钟**的
-    OS 命令（3 分钟是一般选择门槛，不是运行 timeout，也不硬性禁止短任务）。
-    启动后**不要轮询**：确认启动成功、通知目标和必要状态记录后，若没有其它
-    可独立推进的任务，立刻结束回合进入 idle，等终态通知唤醒再读取结果/日志
-    验收；不要循环 background_get/list、读日志/tail、sleep/watch/PID 等待。
-    需要实时观察进度就不要选后台 Job，改用前台/交互执行方式。
-
-    完整编排流程见 /pan skill。
+    See the jobs topic for when to start a background Job and how to act on
+    its terminal notice.
     """
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
         return {"ok": False, "error": {"code": "invalid_job", "message": "name must contain 1 to 200 characters"}}
@@ -2257,8 +2086,6 @@ def agent_message_job_create(text: str, schedule: dict,
     in stable order. The text is sent through normal agent-send semantics,
     never executed as an operating-system command. The caller identity and
     Pan ``////by agent`` prefix are persisted for later delivery.
-
-    完整编排流程见 /pan skill。
     """
     caller = _caller_identity()
     if target_session_id is not None and target_session_ids is not None:
@@ -2291,8 +2118,6 @@ def agent_message_job_create(text: str, schedule: dict,
 @mcp.tool()
 def agent_message_job_get(job_id: str) -> dict:
     """Read one durable Session-message or scheduled broadcast Job.
-
-    完整编排流程见 /pan skill。
     """
     job = _api("GET", f"/api/background-jobs/{quote(job_id, safe='')}")
     if (isinstance(job, dict) and not job.get("error")
@@ -2314,8 +2139,6 @@ def agent_message_job_get(job_id: str) -> dict:
 @mcp.tool()
 def agent_message_job_list(target_session_id: str | None = None) -> dict:
     """List durable Session-message Jobs for self or a managed Session.
-
-    完整编排流程见 /pan skill。
     """
     caller = _caller_identity()
     target = target_session_id or (caller or {}).get("id")
@@ -2339,8 +2162,6 @@ def agent_message_job_update(job_id: str, schedule: dict | None = None,
                              description: str | None = None,
                              target_session_ids: list[str] | None = None) -> dict:
     """Adjust a pending/recurring Session-message or broadcast Job.
-
-    完整编排流程见 /pan skill。
     """
     job = agent_message_job_get(job_id)
     if not isinstance(job, dict) or job.get("error") or job.get("ok") is False:
@@ -2364,8 +2185,6 @@ def agent_message_job_update(job_id: str, schedule: dict | None = None,
 @mcp.tool()
 def agent_message_job_cancel(job_id: str) -> dict:
     """Cancel a pending or recurring Session-message Job.
-
-    完整编排流程见 /pan skill。
     """
     job = agent_message_job_get(job_id)
     if not isinstance(job, dict) or job.get("error") or job.get("ok") is False:
@@ -2380,12 +2199,6 @@ def agent_background_get(job_id: str) -> dict:
     Access is limited to a Job targeting the current Agent Session or one of
     its managed Sessions. This reads Runner state; it does not read or consume
     the target Session's queue_pending.
-
-    用途是终态通知后的结果核验，以及用户明确要求的一次性诊断/取消/异常修复；
-    不要循环调用本工具（或 background_list）等待运行进度——启动后台 Job 后
-    应结束回合进入 idle，等终态通知唤醒再验收。
-
-    完整编排流程见 /pan skill。
     """
     job = _api("GET", f"/api/background-jobs/{quote(job_id, safe='')}")
     target = job.get("targetSessionId") if isinstance(job, dict) else None
@@ -2399,10 +2212,6 @@ def agent_background_list(target_session_id: str | None = None) -> dict:
 
     An explicit target must be the current or a managed Session. Returned Jobs
     are Registry facts and may remain visible after the target Session is gone.
-    供盘点/诊断使用；不要循环调用等待某个 Job 的运行进度（见 background_start
-    使用政策）。
-
-    完整编排流程见 /pan skill。
     """
     if target_session_id:
         denied = _check_access(target_session_id)
@@ -2422,8 +2231,6 @@ def agent_background_cancel(job_id: str) -> dict:
 
     The Runner PID/task PID creation time must be verifiable; otherwise the
     operation returns ``cancel_unsafe`` and never kills an unrelated PID.
-
-    完整编排流程见 /pan skill。
     """
     job = agent_background_get(job_id)
     if not isinstance(job, dict) or job.get("error") or job.get("ok") is False:
@@ -2437,8 +2244,6 @@ def agent_background_retry(job_id: str) -> dict:
 
     Only completed, failed, or cancelled Jobs are retryable. starting/running
     Jobs return ``job_not_retryable`` and must be cancelled first.
-
-    完整编排流程见 /pan skill。
     """
     job = agent_background_get(job_id)
     if not isinstance(job, dict) or job.get("error") or job.get("ok") is False:
@@ -2546,9 +2351,6 @@ def scheduler_create(
         enabled: 总开关，False 则完全不参与扫描
         max_runs: 最多触发次数，null = 无限；达到后自动停用
         misfire_policy: 错过触发点的处理，"fire_now"（补派一次）| "skip"（跳过）
-
-    调用链：身份校验 → _check_access(claim=True) → POST /api/scheduler/tasks。
-    完整编排流程见 /pan skill。
     """
     denied = _scheduler_auth(target_session_id, claim=True)
     if denied:
@@ -2587,9 +2389,6 @@ def scheduler_list(target_session_id: str | None = None) -> dict:
     Args:
         target_session_id: 只列出派发目标为该 session 的任务（后端无过滤参数，
             在 MCP 层按 targetSessionId 过滤）；省略 = 全部任务（只读）
-
-    调用链：身份校验 → _check_access(claim=False) → GET /api/scheduler/tasks。
-    完整编排流程见 /pan skill。
     """
     denied = _scheduler_auth(target_session_id, claim=False)
     if denied:
@@ -2613,9 +2412,6 @@ def scheduler_get(task_id: str, target_session_id: str | None = None) -> dict:
     Args:
         task_id: 定时任务 ID（sch_ 前缀）
         target_session_id: 该任务派发的目标 session（省略时按返回体补一次只读鉴权）
-
-    调用链：身份校验 → _check_access(claim=False) → GET /api/scheduler/tasks/{task_id}。
-    完整编排流程见 /pan skill。
     """
     denied = _scheduler_auth(target_session_id, claim=False)
     if denied:
@@ -2655,9 +2451,6 @@ def scheduler_update(
         enabled: 总开关（False 停用）
         max_runs: 最多触发次数（null = 无限）
         misfire_policy: "fire_now" | "skip"
-
-    调用链：身份校验 → _check_access(claim=True) → PATCH /api/scheduler/tasks/{task_id}。
-    完整编排流程见 /pan skill。
     """
     body: dict = {}
     if name is not None:
@@ -2682,9 +2475,6 @@ def scheduler_delete(task_id: str, target_session_id: str | None = None) -> dict
     Args:
         task_id: 定时任务 ID
         target_session_id: 该任务派发的目标 session（省略时先只读解析再鉴权）
-
-    调用链：身份校验 → _check_access(claim=True) → DELETE /api/scheduler/tasks/{task_id}。
-    完整编排流程见 /pan skill。
     """
     return _scheduler_task_call("DELETE", task_id, target_session_id)
 
@@ -2699,9 +2489,6 @@ def scheduler_pause(task_id: str, target_session_id: str | None = None) -> dict:
     Args:
         task_id: 定时任务 ID
         target_session_id: 该任务派发的目标 session（省略时先只读解析再鉴权）
-
-    调用链：身份校验 → _check_access(claim=True) → POST /api/scheduler/tasks/{task_id}/pause。
-    完整编排流程见 /pan skill。
     """
     return _scheduler_task_call("POST", task_id, target_session_id, suffix="/pause")
 
@@ -2713,9 +2500,6 @@ def scheduler_resume(task_id: str, target_session_id: str | None = None) -> dict
     Args:
         task_id: 定时任务 ID
         target_session_id: 该任务派发的目标 session（省略时先只读解析再鉴权）
-
-    调用链：身份校验 → _check_access(claim=True) → POST /api/scheduler/tasks/{task_id}/resume。
-    完整编排流程见 /pan skill。
     """
     return _scheduler_task_call("POST", task_id, target_session_id, suffix="/resume")
 
@@ -2730,9 +2514,6 @@ def scheduler_run_now(task_id: str, target_session_id: str | None = None) -> dic
     Args:
         task_id: 定时任务 ID
         target_session_id: 该任务派发的目标 session（省略时先只读解析再鉴权）
-
-    调用链：身份校验 → _check_access(claim=True) → POST /api/scheduler/tasks/{task_id}/run-now。
-    完整编排流程见 /pan skill。
     """
     return _scheduler_task_call("POST", task_id, target_session_id, suffix="/run-now")
 
@@ -2749,9 +2530,6 @@ def scheduler_runs(task_id: str, target_session_id: str | None = None,
         task_id: 定时任务 ID
         target_session_id: 该任务派发的目标 session（省略时先只读解析再鉴权）
         limit: 返回条数上限
-
-    调用链：身份校验 → _check_access(claim=False) → GET /api/scheduler/tasks/{task_id}/runs。
-    完整编排流程见 /pan skill。
     """
     denied = _scheduler_auth(target_session_id, claim=False)
     if denied:
@@ -2780,8 +2558,6 @@ def agent_restart_delayed(session_id: str) -> dict:
     The delayedRestart receipt is acceptance, not proof of completion: inspect
     agent_restart_delayed_status after an uncertain response rather than replay.
     Intent exists only within this Pan service process.
-
-    完整编排流程见 /pan skill。
     """
     denied = _check_access(session_id)
     if denied:
@@ -2802,8 +2578,6 @@ def agent_restart_delayed_status(session_id: str) -> dict:
     after the old Worker disappears, only within this Pan service process.
     Unknown Session returns an error. Uses the same self/managed access as the
     request tool, without claiming a Session or changing settings/model.
-
-    完整编排流程见 /pan skill。
     """
     denied = _check_access(session_id)
     if denied:
@@ -2823,8 +2597,6 @@ def agent_kill(session_id: str) -> dict:
 
     Args:
         session_id: Agent（= session）ID（杀其当前 worker）
-
-    完整编排流程见 /pan skill。
     """
     denied = _check_access(session_id)
     if denied:
@@ -2844,8 +2616,6 @@ def agent_list(summary: bool = False) -> list[dict] | dict:
     Agent = Session：本工具即 session_list 的别名，按 agent 视角列出全部
     会话摘要。Args/返回形状与 `session_list` 完全一致（summary=true 只返回
     精简字段，context 预算友好）。
-
-    完整编排流程见 /pan skill。
     """
     return session_list(summary=summary)
 
@@ -2871,8 +2641,6 @@ def worker_spawn(session_id: str | None = None, name: str | None = None,
             传不同 adapter 会被拒绝（切换须用 session_handoff）。
         model: Model override（须在该 adapter 的 supported_models 内）
         workdir: Workdir for the new session (only used when name is given)
-
-    完整编排流程见 /pan skill。
     """
     if session_id and not name and not workdir:
         # 委托一等实现，不复制逻辑
@@ -2912,8 +2680,6 @@ def worker_task(session_id: str | None = None, worker_id: str | None = None,
         worker_id: Worker ID (e.g. "worker-1") — legacy addressing
         text: Task text / prompt to send
         source: Source label (default "agent")
-
-    完整编排流程见 /pan skill。
     """
     if worker_id:
         # 遗留路径：worker_id 寻址
@@ -2944,8 +2710,6 @@ def worker_list() -> dict:
     session 视角列出，含无活进程的 agent）。本工具只看物理进程层面；
     受限 caller（restrictToManaged）仅能看到自己管理（managed + 自身
     session）的 worker，避免枚举任意 worker 后绕过隔离检查。
-
-    完整编排流程见 /pan skill。
     """
     result = _api("GET", "/api/list")
     caller = _caller_identity()
@@ -2962,19 +2726,9 @@ def worker_list() -> dict:
 
 @mcp.tool()
 def worker_assign(session_id: str, text: str, task_id: str | None = None) -> dict:
-    """DEPRECATED alias — prefer agent_assign(session_id, text, task_id).
+    """Compatibility alias for agent_assign. Use agent_assign for new calls.
 
-    Exact compat alias of `agent_assign` (delegates to the same
-    implementation, identical contract). Async orchestration primitive:
-    returns {"status": "queued", ...} right away; completion is delivered
-    via the worker.result event — subscribe to /ws/agent with
-    eventTypes=["worker.result"] to catch it, or poll session_get until
-    lastResult.status=="done". Same `task_id` on retry is idempotent
-    (no double-run; returns cached result or {"status": "pending"}).
-
-    调用链（编排主链第 2 步·派发）：立即返回 queued（worker 自动 spawn）；
-    完成后 `session_delete` 收尾。
-    完整编排流程见 /pan skill。
+    Returns a queued admission receipt. A task_id provides idempotency.
     """
     return agent_assign(session_id=session_id, text=text, task_id=task_id)
 
@@ -2999,8 +2753,6 @@ def worker_send(worker_id: str | None = None, text: str = "",
         worker_id: Worker ID (e.g. "worker-1") — legacy addressing; 与 session_id 二选一
         session_id: Session ID (delegates to agent_send)
         text: Task text / prompt
-
-    完整编排流程见 /pan skill。
     """
     if worker_id:
         # 遗留路径：worker_id 寻址，行为不变
@@ -3040,8 +2792,6 @@ def worker_send_force(worker_id: str | None = None, text: str = "",
         text: Task text / prompt
 
         client_message_id: Stable force-send transaction ID; do not resend unknown outcomes.
-
-    完整编排流程见 /pan skill。
     """
     if worker_id:
         target_sid = _worker_session_id(worker_id)
@@ -3066,8 +2816,6 @@ def worker_kill(worker_id: str | None = None, session_id: str | None = None) -> 
     Args:
         worker_id: Worker ID to kill (e.g. "worker-1") — legacy addressing; 与 session_id 二选一
         session_id: Session ID (delegates to agent_kill)
-
-    完整编排流程见 /pan skill。
     """
     if worker_id:
         # 遗留路径：worker_id 寻址，行为不变
@@ -3167,7 +2915,6 @@ def model_catalog(adapter: str | None = None, session_id: str | None = None) -> 
     calls or cache invalidation. model_list retains its discovery compatibility.
     Errors include permission_denied and unknown_adapter; individual adapter
     failures degrade to explicit unknown without returning raw exception text.
-    完整编排流程见 /pan skill。
     """
     target = session_id or os.environ.get("PAN_AGENT_SESSION_ID")
     if target:
@@ -3193,8 +2940,6 @@ def model_list(adapter: str | None = None) -> dict:
         adapter: Registered adapter name (for example ``"codex"``). This is
             required; omitted, empty, or whitespace-only values return the
             registered adapter inventory instead of selecting an adapter.
-
-    完整编排流程见 /pan skill。
     """
     requested = adapter.strip() if isinstance(adapter, str) else ""
     available, discovery_error = _adapter_inventory()
@@ -3227,51 +2972,14 @@ def model_list(adapter: str | None = None) -> dict:
 # Pan handbook (single source of truth: docs/skills/pan/SKILL.md)
 # ---------------------------------------------------------------------------
 
-def _pan_skill_path() -> str:
-    """Locate the pan skill handbook file (single source of truth).
-
-    Main source: docs/skills/pan/SKILL.md at the project root (git versioned),
-    resolved from the module location (packages/mcp/server.py → project root).
-    Falls back to the .codebuddy copy (CodeBuddy editor loads skill from there),
-    then to the current working directory. An explicit PAN_SKILL_PATH env
-    override wins over all candidates.
-    """
-    if env := os.environ.get("PAN_SKILL_PATH"):
-        return env
-    project_root = Path(__file__).resolve().parent.parent.parent
-    candidates = [
-        project_root / "docs" / "skills" / "pan" / "SKILL.md",
-        project_root / ".codebuddy" / "skills" / "pan" / "SKILL.md",
-        Path(".codebuddy") / "skills" / "pan" / "SKILL.md",
-    ]
-    for c in candidates:
-        if c.exists():
-            return str(c)
-    return str(candidates[0])
-
-
 @mcp.tool()
-def pan_handbook() -> dict:
-    """Return the full Pan orchestration handbook.
+def pan_handbook(section: str = "start") -> dict:
+    """Read Pan skill guidance when the corresponding local file is unavailable.
 
-    Reads docs/skills/pan/SKILL.md (the single source of truth) live and
-    returns its raw content — nothing is duplicated here. Covers the
-    orchestration workflow, HTTP API cheat sheet, gotchas and conventions
-    (workdir, watchdog, taskId idempotency, ////by agent prefix, ...).
-
-    调用链：接线完成后若不清楚编排流程，先调本工具拿手册，再按主链
-    session_create → worker_assign → session_get → session_delete 执行。
-    完整编排流程见 /pan skill。
+    Managers can request section="ma" directly. Omit section for the topic index.
+    本地缺失时按需读取。MA 直接使用 section="ma"，TA 用 section="ta"。无参返回目录。
     """
-    path = _pan_skill_path()
-    try:
-        with open(path, encoding="utf-8") as f:
-            content = f.read()
-    except OSError as e:
-        return {"ok": False, "error": {
-            "code": "skill_not_found",
-            "message": f"pan SKILL.md not readable at {path}: {e}"}}
-    return {"ok": True, "name": "pan", "path": path, "content": content}
+    return read_section(section)
 
 
 # ---------------------------------------------------------------------------
@@ -3307,8 +3015,6 @@ def action_drafts(operation: str = 'list', kind: str = 'actions', item: dict | N
     Group fields: optional id, name, action_ids. IDs use lowercase letters/digits/underscores.
     User enables Actions and builds Groups in the core Actions Panel. This tool
     cannot build, unbuild, enable, or execute a draft. Built tools use generic plugins.
-
-    完整编排流程见 /pan skill。
     """
     if operation == 'list':
         return _api('GET', '/api/actions')
@@ -3336,8 +3042,6 @@ def job_config_drafts(operation: str = 'list', kind: str = 'job', config: dict |
     Template instantiate/enable/repair, cancellation and uncertain recovery are
     protected user operations. No Bearer, permission or managed bypass here.
     Unknown creation outcome: list before retry; do not blindly create again.
-
-    完整编排流程见 /pan skill。
     """
     if kind not in ('job', 'template'):
         return {'error': 'kind must be job or template'}
@@ -3382,8 +3086,6 @@ def authorization_objects(kind: str, operation: str, item: dict | None = None,
     deleted; only their separate enable/disable state is configurable with the explicit
     manageSystemActions grant. Trigger matches never grant effects; delegated effects
     also require job.execute. Creation outcome unknown: inspect before retry, never replay.
-
-    完整编排流程见 /pan skill。
     """
     from packages.automation.authorization import object_request
     try:

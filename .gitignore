@@ -156,3 +156,5 @@ packages/web/test-results/
 /artifacts/global-auth/
 # Isolated task evidence stays local; preserve previous commits as history.
 /artifacts/block-agent-control/
+# Codex auto-rotation runtime watch telemetry stays local.
+/artifacts/codex-auto-rotation/

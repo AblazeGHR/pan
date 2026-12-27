@@ -115,6 +115,13 @@
         "packages.cc_switch_bridge.provider"
       ],
       "cwd": "${PLUGIN_DIR}"
+    },
+    {
+      "name": "agent-desktop",
+      "command": "D:\\node_npm\\node_global\\node_modules\\agent-desktop\\bin\\agent-desktop-win32-x64.exe",
+      "args": [
+        "mcp"
+      ]
     }
   ],
   "plugins": [

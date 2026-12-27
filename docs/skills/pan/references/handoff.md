@@ -29,7 +29,7 @@ HTTP 使用 camelCase，MCP 使用 snake_case。省略与 false 的含义取决�
 | `model` | 显式值 > A（copy=true）> 创建默认 | 省略保留 B；显式值经 B adapter 能力校验，仅无活/native Worker 可改 |
 | `permission_mode` / `permissionMode` | 显式值 > A（copy=true）> 创建默认 | 同上；不以交接重启 Worker，不触及 constraint 或账号策略 |
 | `adapter_config`、effort/thinking、MCP/plugin bindings、上下文限额等 | copy=true 从 A 深复制，排除 CLI ID 与 Steer 回执；copy=false 创建默认 | 保留 B 全部值及 CLI ID、Steer 回执；交接无独立覆盖参数 |
-| `pan_access`、`character_id`、`session_template`、`game_id`、通知设置 | copy=true 从 A；copy=false 创建默认 | 保留 B，无交接覆盖参数 |
+| `pan_access`、`character_id`、`game_id`、通知设置 | copy=true 从 A；copy=false 创建默认 | 保留 B，无交接覆盖参数 |
 | `workdir` | 从 A | 保留 B，不切 cwd |
 | original 选择开关 `override_original_prompt` / `overrideOriginalPrompt` | 默认 false，取 A.original_prompt；true 要求本次文本 | 同一选择规则，但结果仅覆盖 B.original_prompt 元数据 |
 | original 文本 `original_prompt` / `originalPrompt` | 开关 true 使用本次字符串；空串明确清空；false 忽略残留文本 | 同左，**覆盖** B 原 original 元数据，不另存代替；永不注入 CLI |
