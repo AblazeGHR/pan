@@ -87,6 +87,7 @@ class WsClient {
     };
 
     this.ws.onmessage = (e: MessageEvent) => {
+      if (this.ws !== socket || closed || socketAuthenticationGeneration !== authenticationGeneration) return;
       this.lastActivityAt = Date.now();
       try {
         const data: StreamEvent = JSON.parse(e.data as string);
@@ -96,6 +97,12 @@ class WsClient {
         const deliverySeq = data.deliverySeq;
         const sourceStart = data.sourceCursorStart ?? data.eventSeq;
         const sourceEnd = data.sourceCursorEnd ?? data.eventSeq;
+        if (isSnapshot && data.liveOutput && this.eventEpoch === sourceEpoch
+            && typeof sourceEnd === 'number' && sourceEnd < this.eventSeq) {
+          // The existing durable snapshot domains use their own revisions.
+          // Active output must never replace a newer observed stream cut.
+          delete data.liveOutput;
+        }
 
         // A delivery cursor is contiguous per socket. A source cursor is
         // global and may advance by a range when the server coalesces adjacent

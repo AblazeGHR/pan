@@ -1344,6 +1344,111 @@ def _is_control_event(data: dict) -> bool:
     return _stream_delta_key(data) is None
 
 
+# A browser reload loses the live projection, while durable history contains
+# only completed blocks. Keep bounded, process-local display events for the
+# active execution. The journal never replays tool actions or permissions.
+_LIVE_OUTPUT_MAX_FRAMES = 512
+_LIVE_OUTPUT_MAX_WEIGHT = 1024 * 1024
+_LIVE_OUTPUT_TYPES = frozenset({
+    "assistant", "thinking", "content.part", "codex.item.completed",
+    "codex.plan", "codex.diff",
+})
+def _live_output_scope(data: dict) -> tuple:
+    return tuple(data.get(key) for key in (
+        "workerId", "generation", "taskSeq", "executionSeq", "taskId",
+    ))
+
+
+def _runtime_live_output_scope(runtime: worker.Worker) -> tuple:
+    return (runtime.worker_id, runtime.generation, runtime._current_seq,
+            runtime._execution_seq or None, runtime._current_task_id)
+
+
+def _live_output_weight(value) -> int:
+    """Conservative retention estimate without serializing growing text twice."""
+    if isinstance(value, str):
+        return len(value) * 4 + 64
+    if isinstance(value, dict):
+        return 128 + sum(_live_output_weight(key) + _live_output_weight(item)
+                         for key, item in value.items())
+    if isinstance(value, list):
+        return 64 + sum(_live_output_weight(item) for item in value)
+    return 32
+
+
+def _record_live_output(data: dict) -> None:
+    sid = data.get("sessionId")
+    etype = data.get("type")
+    if not isinstance(sid, str) or not sid:
+        return
+    runtime = worker.workers.get(data.get("workerId"))
+    if runtime is None or runtime.session_id != sid:
+        return
+    if etype in {"worker.result", "worker.destroyed", "worker.crashed"}:
+        previous = runtime._web_live_output
+        if previous and previous[0][:2] == _live_output_scope(data)[:2]:
+            if etype != "worker.result" or previous[0] == _live_output_scope(data):
+                runtime._web_live_output = None
+        return
+    event = data.get("event")
+    if etype != "worker.stream" or not isinstance(event, dict):
+        return
+    if (event.get("type") not in _LIVE_OUTPUT_TYPES
+            and event.get("role") not in {"assistant", "thinking"}):
+        return
+    scope = _live_output_scope(data)
+    if scope != _runtime_live_output_scope(runtime) or not any(scope[2:]):
+        return
+    old_scope, frames, weight = runtime._web_live_output or (None, [], 0)
+    if scope != old_scope:
+        frames, weight = [], 0
+    if frames is None:
+        return
+    frame = {key: data[key] for key in (
+        "type", "workerId", "sessionId", "generation", "taskSeq", "executionSeq",
+        "taskId", "serverEpoch", "eventSeq", "event",
+    ) if key in data}
+    if frames:
+        previous, previous_weight = frames[-1]
+        key = _stream_delta_key(data)
+        # In particular preserve raw editor-link text if projection changed it.
+        if (key is not None and key == _stream_delta_key(previous)
+                and event.get("type") == previous["event"].get("type")
+                and "rawEvent" not in event and "rawEvent" not in previous["event"]):
+            merged = _merge_stream_deltas(previous, frame)
+            if merged is not None:
+                frames.pop()
+                weight -= previous_weight
+                frame = merged
+    frame_weight = _live_output_weight(frame)
+    if len(frames) >= _LIVE_OUTPUT_MAX_FRAMES or weight + frame_weight > _LIVE_OUTPUT_MAX_WEIGHT:
+        # Never replace a complete client projection with a truncated replay.
+        runtime._web_live_output = (scope, None, 0)
+    else:
+        frames.append((frame, frame_weight))
+        runtime._web_live_output = (scope, frames, weight + frame_weight)
+
+
+def _snapshot_live_output(
+    workers: list[dict], active_workers: dict[str, worker.Worker],
+) -> dict[str, list[dict]]:
+    streams = {}
+    remaining = 4 * _LIVE_OUTPUT_MAX_WEIGHT
+    for runtime in workers:
+        if runtime.get("status") != "running":
+            continue
+        sid = runtime["sessionId"]
+        owner = active_workers.get(sid)
+        previous = owner._web_live_output if owner is not None else None
+        if not previous:
+            continue
+        scope, frames, weight = previous
+        if frames and scope == _live_output_scope(runtime) and weight <= remaining:
+            streams[sid] = [frame for frame, _ in frames]
+            remaining -= weight
+    return streams
+
+
 class _OutboundClient:
     """One bounded FIFO and sender task for one WebSocket connection."""
 
@@ -1824,6 +1929,30 @@ def _project_worker_event(data: dict) -> dict:
     return {**data, "event": event} if changed else data
 
 
+def _worker_event_may_have_editor_links(data: dict) -> bool:
+    """Only submit possible inline links to the filesystem projection pool."""
+    def possible(value: object) -> bool:
+        # MarkdownLinks requires the literal closing-label/open-href delimiter.
+        return isinstance(value, str) and "](" in value
+
+    if data.get("type") == "worker.result":
+        return possible(data.get("result"))
+    event = data.get("event")
+    if data.get("type") != "worker.stream" or not isinstance(event, dict):
+        return False
+    if possible(event.get("content")) or possible(event.get("stream_text")):
+        return True
+    message = event.get("message")
+    if not isinstance(message, dict):
+        return False
+    content = message.get("content")
+    return possible(content) or (
+        isinstance(content, list) and any(
+            isinstance(block, dict) and possible(block.get("text")) for block in content
+        )
+    )
+
+
 def _stamp_ws_event_ts(data: dict):
     """实时消息事件补 ts（本地 ISO-8601），供前端即时显示时间。
 
@@ -1868,7 +1997,7 @@ async def broadcast(data: dict):
     # Resolving local links can stat files and read/write the attachment
     # registry. Never do that on the event loop driving HTTP and Worker IO.
     # The producer awaits its own projection, preserving its event order.
-    if data.get("type") in {"worker.stream", "worker.result"}:
+    if _worker_event_may_have_editor_links(data):
         data = await _runtime_diag.run_in_executor(
             "link-projection", _LINK_PROJECTION_EXECUTOR, _project_worker_event, data)
     # Capture live summary authority after the await, not before another
@@ -1876,6 +2005,7 @@ async def broadcast(data: dict):
     data = _attach_session_summary_patch(data)
     data = _stamp_live_event(data)
     _stamp_ws_event_ts(data)
+    _record_live_output(data)
     for ws in list(ws_clients):
         _client_channel(ws, "dashboard").enqueue(data)
 
@@ -1987,7 +2117,7 @@ def _result_cursor(row: dict) -> int:
 
 def _resync_snapshot(
     session_ids: list[str] | None = None, *, include_all_sessions: bool = False,
-    include_identity: bool = False,
+    include_identity: bool = False, include_live_output: bool = False,
 ) -> dict:
     """Build a bounded authoritative boundary without copying whole Sessions.
 
@@ -2087,6 +2217,7 @@ def _resync_snapshot(
         "sessions": [_session_summary(s, active_workers) for s in visible],
         "sessionsTruncated": len(all_sessions) > len(visible) and not requested,
         "workers": workers,
+        **({"liveOutput": _snapshot_live_output(workers, active_workers)} if include_live_output else {}),
         "details": details,
         "resultCursors": result_cursors,
         "resultsAvailableFrom": results_available_from,
@@ -2096,6 +2227,7 @@ def _resync_snapshot(
 async def _send_resync_snapshot(
     ws: WebSocket, session_ids: list[str] | None = None, *,
     include_all_sessions: bool = False, include_identity: bool = False,
+    include_live_output: bool = False,
 ) -> bool:
     # Warm existing bounded tail caches off the event loop. Build the final
     # snapshot synchronously as before: history_page rechecks file signatures
@@ -2114,6 +2246,7 @@ async def _send_resync_snapshot(
             session_ids,
             include_all_sessions=include_all_sessions,
             include_identity=include_identity,
+            include_live_output=include_live_output,
         ),
         kind="agent" if ws in agent_clients else "dashboard",
     )
@@ -5829,6 +5962,7 @@ async def ws_endpoint(ws: WebSocket):
                     raw_session_ids,
                     include_all_sessions=bool(msg.get("includeAllSessions", True)),
                     include_identity=bool(msg.get("includeIdentity", False)),
+                    include_live_output=msg.get("includeLiveOutput") is True,
                 )
     except WebSocketDisconnect:
         pass

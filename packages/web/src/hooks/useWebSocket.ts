@@ -3,7 +3,7 @@ import { useEffect } from 'react';
 import { lockerRequest } from '@/views/lockerModel';
 import { wsClient } from '@/services/ws';
 import { isMockMode } from '@/demo/mockBackend';
-import { useSessionStore, workerResultMarkerId, markCompletedLiveRows } from '@/stores/sessionStore';
+import { useSessionStore, workerResultMarkerId, markCompletedLiveRows, type LiveStreamMeta } from '@/stores/sessionStore';
 import { useWorkerStore } from '@/stores/workerStore';
 import { useUIStore } from '@/stores/uiStore';
 import { useQueueStore } from '@/stores/queueStore';
@@ -198,6 +198,7 @@ export function useWebSocket() {
         ...(sessionIds.length ? { sessionIds } : {}),
         includeAllSessions: true,
         includeIdentity: true,
+        includeLiveOutput: true,
         ...(cursor.eventEpoch ? { eventEpoch: cursor.eventEpoch } : {}),
         eventSeq: cursor.eventSeq,
       }, recovery ? 'recovery' : 'initial');
@@ -343,6 +344,9 @@ export function useWebSocket() {
           serverEpoch: e.serverEpoch || e.eventEpoch,
           session: snapshotSessions.get(worker.sessionId),
         }, worker.status);
+      }
+      for (const [sessionId, frames] of Object.entries(e.liveOutput ?? {})) {
+        restoreLiveOutput(sessionId, frames, e);
       }
       let selectedHistoryInSnapshot = false;
       for (const [sessionId, detail] of Object.entries(e.details ?? {})) {
@@ -1562,10 +1566,8 @@ function appendEventToMessages(
   return messages;
 }
 
-function appendEvent(sessionId: string, event: StreamEvent['event'], meta: StreamEvent): boolean {
-  if (!event) return false;
-  const store = useSessionStore.getState();
-  const scope = {
+function liveEventScope(event: WorkerEvent, meta: StreamEvent): LiveStreamMeta {
+  return {
     serverEpoch: meta.serverEpoch || meta.eventEpoch,
     workerId: meta.workerId,
     generation: meta.generation,
@@ -1582,15 +1584,11 @@ function appendEvent(sessionId: string, event: StreamEvent['event'], meta: Strea
       ? event.stream_text
       : undefined,
   };
-  // Do this check before resolving native ids/aliases.  A stale frame must
-  // not mutate the transient alias table and then make a later native item
-  // look like a current task, even when applyLiveStream would reject it.
-  if (!store.canApplyLiveStream(sessionId, scope)) return false;
-  const before = store.getLiveStreamMessages(sessionId, scope);
-  // The native alias table is only a transient accelerator. If the durable
-  // live buffer is gone (result/restart or a fresh client state), an alias
-  // from an earlier turn must not attach a new event to that old turn.
-  if (before.length === 0) clearNativeTurnAliases(sessionId);
+}
+
+function foldLiveEvent(
+  sessionId: string, event: WorkerEvent, before: Message[], meta: StreamEvent, scope: LiveStreamMeta,
+): Message[] {
   let messages = appendEventToMessages(sessionId, event, before, meta);
   if (event.turn_id) {
     const unchanged = new Set(before);
@@ -1627,8 +1625,51 @@ function appendEvent(sessionId: string, event: StreamEvent['event'], meta: Strea
     markCompletedLiveRows(completed);
     scope.finalItemId = completed.findLast(row => row.role === 'assistant')?.nativeItemId;
   }
-  const accepted = store.applyLiveStream(sessionId, messages, scope);
-  return accepted;
+  return messages;
+}
+
+function appendEvent(sessionId: string, event: StreamEvent['event'], meta: StreamEvent): boolean {
+  if (!event) return false;
+  const store = useSessionStore.getState();
+  const scope = liveEventScope(event, meta);
+  // Stale events must not change transient item aliases.
+  if (!store.canApplyLiveStream(sessionId, scope)) return false;
+  const before = store.getLiveStreamMessages(sessionId, scope);
+  if (!before.length) clearNativeTurnAliases(sessionId);
+  return store.applyLiveStream(sessionId, foldLiveEvent(sessionId, event, before, meta, scope), scope);
+}
+
+function restoreLiveOutput(sessionId: string, frames: StreamEvent[], snapshot: StreamEvent): void {
+  if (!Array.isArray(frames) || !frames.length) return;
+  const worker = snapshot.workers?.find(row => row.sessionId === sessionId);
+  if (!worker || worker.status !== 'running') return;
+  const epoch = snapshot.serverEpoch || snapshot.eventEpoch;
+  const cutoff = snapshot.sourceCursorEnd ?? snapshot.eventSeq;
+  let lastSeq = -1;
+  for (const frame of frames) {
+    if (frame.sessionId !== sessionId || !frame.event || !epoch || frame.serverEpoch !== epoch
+        || frame.workerId !== worker.workerId || frame.generation !== worker.generation
+        || frame.executionSeq !== worker.executionSeq || frame.taskSeq !== worker.taskSeq
+        || frame.taskId !== worker.taskId
+        || typeof cutoff !== 'number' || typeof frame.eventSeq !== 'number'
+        || frame.eventSeq <= lastSeq || frame.eventSeq > cutoff) return;
+    lastSeq = frame.eventSeq;
+  }
+  const store = useSessionStore.getState();
+  const latest = frames[frames.length - 1]!;
+  const scope = liveEventScope(latest.event!, latest);
+  if (!store.canApplyLiveStream(sessionId, scope)) return;
+  clearNativeTurnAliases(sessionId);
+  let messages: Message[] = [];
+  // Rebuild once at the server cut. Applying as ordinary additive frames
+  // would repeat data delivered before the snapshot on the fresh socket.
+  for (const frame of frames) {
+    const event = frame.event!;
+    const eventScope = liveEventScope(event, frame);
+    messages = foldLiveEvent(sessionId, event, messages, frame, eventScope);
+    if (eventScope.finalItemId) scope.finalItemId = eventScope.finalItemId;
+  }
+  store.applyLiveStream(sessionId, messages, scope);
 }
 
 function clearNativeTurnAliases(sessionId: string): void {

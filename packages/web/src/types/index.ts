@@ -535,6 +535,8 @@ export interface StreamEvent {
   sessionsTruncated?: boolean;
   workers?: Array<Record<string, unknown>>;
   details?: Record<string, Record<string, unknown>>;
+  /** Display events retained by the active Worker at the snapshot boundary. */
+  liveOutput?: Record<string, StreamEvent[]>;
   resultCursors?: Record<string, number>;
   resultsAvailableFrom?: Record<string, number>;
   sessionId?: string;

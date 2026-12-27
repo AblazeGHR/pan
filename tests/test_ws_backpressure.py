@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 import packages.web.server as srv
 
@@ -68,6 +69,42 @@ def _delta(text: str, cumulative: str, *, session="s1", worker="w1", task=1, ite
             "part": {"type": "text", "text": text},
         },
     }
+
+
+def test_live_snapshot_contains_only_the_current_execution_and_drops_at_terminal(monkeypatch):
+    owner = SimpleNamespace(worker_id="w1", session_id="s1", generation=3,
+                            _current_seq=1, _execution_seq=2, _current_task_id=None,
+                            _web_live_output=None)
+    monkeypatch.setitem(srv.worker.workers, "w1", owner)
+    projection = dict(workerId="w1", sessionId="s1", generation=3, status="running",
+                      taskSeq=1, executionSeq=2, taskId=None)
+    for cursor, text, cumulative in [(11, "a", "a"), (12, "b", "ab")]:
+        srv._record_live_output({**_delta(text, cumulative), "executionSeq": 2,
+                                 "eventSeq": cursor, "serverEpoch": "server"})
+    assert srv._snapshot_live_output([projection], {"s1": owner})["s1"][0]["event"]["stream_text"] == "ab"
+    assert srv._snapshot_live_output([{**projection, "generation": 4}], {"s1": owner}) == {}
+    assert srv._snapshot_live_output([{**projection, "executionSeq": 3}], {"s1": owner}) == {}
+    # An older terminal cannot evict the surviving current output.
+    srv._record_live_output({**projection, "type": "worker.result", "executionSeq": 1})
+    assert srv._snapshot_live_output([projection], {"s1": owner})
+    srv._record_live_output({**projection, "type": "worker.result"})
+    assert srv._snapshot_live_output([projection], {"s1": owner}) == {}
+
+
+def test_live_snapshot_never_presents_an_overflowed_suffix_as_complete(monkeypatch):
+    owner = SimpleNamespace(worker_id="w1", session_id="s1", generation=3,
+                            _current_seq=1, _execution_seq=2, _current_task_id=None,
+                            _web_live_output=None)
+    monkeypatch.setitem(srv.worker.workers, "w1", owner)
+    monkeypatch.setattr(srv, "_LIVE_OUTPUT_MAX_FRAMES", 1)
+    projection = dict(workerId="w1", sessionId="s1", generation=3, status="running",
+                      taskSeq=1, executionSeq=2)
+    for item in ("first", "second", "third"):
+        srv._record_live_output({**_delta(item, item, item=item), "executionSeq": 2})
+    assert srv._snapshot_live_output([projection], {"s1": owner}) == {}
+    owner._execution_seq = 3
+    srv._record_live_output({**_delta("new", "new"), "executionSeq": 3})
+    assert srv._snapshot_live_output([{**projection, "executionSeq": 3}], {"s1": owner})["s1"]
 
 
 def test_slow_client_does_not_block_worker_broadcast_and_coalesces_final_text():

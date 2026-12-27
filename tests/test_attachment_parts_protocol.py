@@ -407,7 +407,10 @@ def test_live_link_projection_keeps_event_loop_responsive(monkeypatch):
     monkeypatch.setattr(srv, "agent_clients", set())
 
     async def scenario():
-        task = asyncio.create_task(srv.broadcast({"type": "worker.stream"}))
+        task = asyncio.create_task(srv.broadcast({
+            "type": "worker.stream", "sessionId": "with-link",
+            "event": {"type": "assistant", "content": "[file](test.md)"},
+        }))
         await asyncio.sleep(0.02)
         try:
             assert not task.done(), "projection blocked the event loop"
@@ -417,6 +420,30 @@ def test_live_link_projection_keeps_event_loop_responsive(monkeypatch):
 
     asyncio.run(scenario())
     assert threads and all(thread != main_thread for thread in threads)
+
+
+def test_plain_worker_delta_bypasses_saturated_link_projection(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    release = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        occupied = pool.submit(release.wait)
+        monkeypatch.setattr(srv, "_LINK_PROJECTION_EXECUTOR", pool)
+        monkeypatch.setattr(srv, "ws_clients", set())
+        monkeypatch.setattr(srv, "agent_clients", set())
+
+        async def scenario():
+            await asyncio.wait_for(srv.broadcast({
+                "type": "worker.stream", "sessionId": "plain",
+                "event": {"type": "content.part", "delta": True,
+                          "stream_text": "plain text", "part": {"type": "text", "text": "text"}},
+            }), timeout=0.5)
+            assert not occupied.done()
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            release.set()
 
 
 def test_concurrent_editor_projections_reuse_one_reference(monkeypatch, tmp_path):

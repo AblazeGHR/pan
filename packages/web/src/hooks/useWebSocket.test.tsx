@@ -678,6 +678,34 @@ describe('useWebSocket worker.result wiring', () => {
     expect(apiMock.fetchSessionHistory).not.toHaveBeenCalled();
   });
 
+  it('rebuilds additive live output once when a delta overtakes the initial snapshot', () => {
+    apiMock.fetchSessions.mockImplementation(() => new Promise(() => {}));
+    apiMock.fetchSessionHistory.mockImplementation(() => new Promise(() => {}));
+    renderHook(() => useWebSocket());
+    const scope = { sessionId: 'A', workerId: 'w1', generation: 1, taskSeq: 1, executionSeq: 2 };
+    const frame = (text: string, eventSeq: number) => ({
+      ...scope, type: 'worker.stream', serverEpoch: 'boot', eventSeq,
+      event: { type: 'assistant', delta: true, message: { content: [{ type: 'text', text }] } },
+    });
+    const snapshot = {
+      type: 'resync.snapshot', serverEpoch: 'boot', eventSeq: 3,
+      workers: [{ ...scope, status: 'running' }],
+      liveOutput: { A: [frame('prefix ', 1), frame('seen', 2)] },
+    };
+    act(() => wsMock.trigger('worker.stream', frame('seen', 2)));
+    act(() => wsMock.trigger('resync.snapshot', snapshot));
+    act(() => wsMock.trigger('resync.snapshot', snapshot));
+    act(() => wsMock.trigger('worker.stream', frame(' once', 4)));
+    expect(useSessionStore.getState().liveStreamBuffers.A?.messages.map(row => row.content))
+      .toEqual(['prefix seen once']);
+    act(() => wsMock.trigger('resync.snapshot', {
+      ...snapshot, eventSeq: 5,
+      liveOutput: { A: [{ ...frame('old worker', 1), generation: 0 }] },
+    }));
+    expect(useSessionStore.getState().liveStreamBuffers.A?.messages.map(row => row.content))
+      .toEqual(['prefix seen once']);
+  });
+
   it('keeps one list request in flight and retains one follow-up during bursts', async () => {
     vi.useFakeTimers();
     apiMock.fetchSessions.mockResolvedValue([mk('A', 'A')]);

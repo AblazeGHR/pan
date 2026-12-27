@@ -354,6 +354,8 @@ class Worker:
     _hist_wake_count: int = 0          # 未消费的「提前落盘」唤醒计数（权威信号，防 ev.set 被 clear 冲掉）
     _hist_flush_event: asyncio.Event | None = None  # 防抖唤醒（仅作阻塞唤醒；计数为准）
     _hist_save_task: asyncio.Task | None = None     # 防抖落盘任务（单写者）
+    # WebSocket recovery only; never persisted as conversation history.
+    _web_live_output: tuple[tuple, list[tuple[dict, int]] | None, int] | None = None
     # A restart reuses the public worker id, so stale background tasks must be
     # fully stopped before a new generation starts.  This counter makes that
     # ownership boundary explicit for delayed interrupt fallbacks.

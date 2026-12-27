@@ -272,3 +272,36 @@ processTreeEnded=true、notificationState=delivered。runner v4 在基线阶段�
 真实用户现场数据、远端三平台 CI 或 MA 独立验收；这些不冒充本轮已通过。
 后端同 nativeItemId 的重复完成事件落为不同 durable messageId 的问题仍只读
 报告，未修改或掩盖。候选仅供 MA 独立验收，未合并、未 push、未部署。
+
+## 2026-12-27：刷新时 CLI 暂停在增量之间
+
+冻结 Practical `97323f73063da040621e2c76e11b84db70597c63` 已包含 `464c38cf`。
+原用例在刷新后先释放 CLI，让它发出新的累计文本，再断言正文恢复。这个用例能验证
+迟到快照与终态收敛，但没有要求浏览器在完全没有新 provider 事件时恢复输入前缀。
+当正文仍处于未完成的增量、CLI 正在等工具时，历史页没有这一段，重连快照过去也没有。
+
+新红测的同一个 Worker 先发部分正文并停在 `refresh-prefix-ready`。真实
+`page.reload()` 后，等待登录态、Session 选择及新 WebSocket 快照；保持 provider
+闸门关闭，要求聊天正文节点和 store 两者恢复。冻结版两者均未恢复。诊断日志与截图
+入口为 `.workflow/practical-delta-recovery-latency-20261227/baseline-silent-owned/runtime`。
+首版令 store 与正文恢复，随后冷历史载入时有 236 个正文节点缺失采样，store 未丢；
+这是虚拟窗口定位的另一段故障。保留原检查，补上冷历史首次到达时只对仍在跟随尾部的
+读者完成初次定位，用户自己的滚动和导航仍拥有优先权。
+
+恢复使用活跃 Worker 内存中的有界展示事件，绑定服务器 epoch、Worker 世代和执行
+序号。客户端在快照边界一次重建，随后继续应用新事件；同连接收到更新的事件后不以
+旧边界回滚。设置、工具命令、审批和队列不会通过此恢复路径重放。完成记录仍由持久
+history/result 承担。超出单 Worker 或快照容量时不把截断的事件冒充完整恢复。
+浏览器跨服务重启的未完成正文恢复不属于该进程内契约。
+
+生产构建后运行既有 `packages/web/e2e/delta-block-regression.e2e.mjs`
+的 `--transcript-refresh --cold-summary`（默认含静默窗口红绿检查）和
+`--transcript-refresh --snapshot-race`（真实 Delta 先于快照）；另以 Vitest
+覆盖 additive Delta 已先到、重复快照及世代不匹配。必须核对中间可见帧、store、
+持久终态、测试进程及端口清理，不能只凭最终正文出现。
+
+同轮性能调查发现 `broadcast` 在继续读取下一批 Worker 输出前，会等待
+`link-projection` 两线程池，即使当前回复没有潜在行内链接。用占满的处理池
+构造可重复的等待。纯文本现在跳过该池，可能含链接的事件保留原投影与文件权限路径。
+真实环境是否还同时受历史读盘、落盘、WebSocket 发送队列或 Markdown 排版拖慢，
+需要按阶段计时。此单项改动不证明所有现场卡顿均已消除。

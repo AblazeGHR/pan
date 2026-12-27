@@ -15,6 +15,7 @@ const runtime = process.env.PAN_REFRESH_EVIDENCE || path.resolve(import.meta.dir
 const refreshMode = process.argv.includes('--transcript-refresh');
 const snapshotRace = process.argv.includes('--snapshot-race');
 const coldSummary = process.argv.includes('--cold-summary');
+const silentReload = !snapshotRace || process.argv.includes('--silent-reload');
 const port = 8765;
 const base = `http://127.0.0.1:${port}`;
 const python = process.env.PAN_E2E_PYTHON || 'D:/project/Pan/.venv/Scripts/python.exe';
@@ -142,6 +143,20 @@ async function transcriptRefresh(id) {
   await select('E2E-A');
   await Promise.all(summaryDeliveries);
   await page.unroute(summaryPattern);
+  if (silentReload) {
+    // The CLI is still parked at refresh-prefix-ready. No post-reload
+    // provider event can repair the transcript during this assertion.
+    await page.waitForFunction(() => window.__panSessionStore.getState().serverEpoch !== null);
+    const seen = await poll(() => page.evaluate(() => {
+      const store = window.__panSessionStore.getState();
+      return {
+        store: store.currentMessages.some(message => message.content.startsWith('REFRESH')),
+        dom: [...document.querySelectorAll('.message-row-assistant .msg.assistant')]
+          .some(element => element.textContent.startsWith('REFRESH')),
+      };
+    }), value => value.store && value.dom, 'live prefix restored without any new Delta', 5000);
+    evidence.silentReload = seen;
+  }
   await release('refresh-prefix-release');
   await gate('refresh-resumed-ready');
   await poll(() => page.evaluate(() => window.__panSessionStore.getState().currentMessages.some(m => m.content.includes('growing 0'))), Boolean, 'first resumed prefix restored');
