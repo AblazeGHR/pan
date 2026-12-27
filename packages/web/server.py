@@ -3143,8 +3143,6 @@ def _build_session_params(
             )
 
     adapter_name = data.get("adapter") or (template.adapter if template else "") or "cbc"
-    if adapter_name == "agy" and data.get("permissionMode") and is_agent():
-        raise ValueError("Changing AGY mode requires confirmation by the Pan user.")
     a = resolve_adapter(adapter_name)
     config = load_config().get(adapter_name, {})
 
@@ -3159,7 +3157,7 @@ def _build_session_params(
             model=(config.get("model")
                    if config.get("model") in a.supported_models else None)
             or a.default_model,
-            permission_mode=config.get("permission_mode") if adapter_name != "agy" else None,
+            permission_mode=config.get("permission_mode"),
             system_prompt="",
             mcp_mode="always",
             mcp_servers=["pan"],
@@ -3260,7 +3258,7 @@ def _build_session_params(
         _thinking = _config_thinking if (_declared is None or "thinking" in _declared) else False
 
     _effort = data.get("effort") or ""
-    if not _effort and adapter_name != "agy":
+    if not _effort:
         _effort = config.get("effort", "") or ""
         if _effort:
             try:
@@ -3283,7 +3281,7 @@ def _build_session_params(
         "model": _final_model if adapter_name != "agy" or "model" in explicit_settings else None,
         "permission_mode": data.get("permissionMode")
         or _guarded_permission_mode(a, template.permission_mode)
-        or (_guarded_permission_mode(a, config.get("permission_mode")) if adapter_name != "agy" else None)
+        or _guarded_permission_mode(a, config.get("permission_mode"))
         or None,
         "workdir": str(_resolve_workdir(workdir_name, strict_workdir=bool(explicit_workdir))) if resolve_workdir else "",
         "adapter_config": {
@@ -10109,8 +10107,6 @@ async def _update_session_settings(session_id: str, data: dict):
         if len(keys) != 1 or not isinstance(runtime, dict) or set(data) != keys | {"runtimeSettings"}:
             return {"error": "Update one live AGY setting with its current runtime revision."}
         key = next(iter(keys))
-        if key == "permissionMode" and (is_agent() or runtime.get("confirmMode") is not True):
-            return {"error": "Changing AGY mode requires confirmation by the Pan user."}
         if key == "permissionMode" and (
             data[key] == "bypass"
             or s.permission_mode == "bypass"
@@ -10119,15 +10115,12 @@ async def _update_session_settings(session_id: str, data: dict):
             return {"error": "Switching AGY bypass mode requires a Worker restart; use standard Session settings PATCH."}
         receipt = await worker.agy_settings_command(session_id, {
             **runtime, "action": "set", "configId": fields[key], "value": data[key],
-            "requireReady": is_agent(),
         })
         if receipt["outcome"] != "confirmed":
             return receipt
         result = _session_to_api(s, include_history=False, include_raw_usage=False)
         return {**_with_session_runtime_settings(s, result), "outcome": "confirmed"}
     if s.adapter == "agy" and ({"model", "effort", "permissionMode"} & data.keys()):
-        if "permissionMode" in data and is_agent():
-            return {"error": "Changing AGY mode requires confirmation by the Pan user."}
         snapshot = worker.agy_settings_snapshot(session_id)
         if snapshot.get("pending"):
             return {"error": "AGY is applying another settings request. Wait for it to finish."}
@@ -10346,8 +10339,6 @@ async def api_branch_session(session_id: str, data: dict):
 
     cwd = s.workdir or ""
     if s.adapter == "agy":
-        if is_agent():
-            return {"error": "Only the Pan user can fork an AGY Session."}
         expected = data.get("agyRuntime")
         if not isinstance(expected, dict):
             return {"error": "Open the AGY Session settings before forking."}
@@ -14900,8 +14891,6 @@ async def api_session_interrupt(session_id: str):
 
 @app.get("/api/sessions/{session_id}/agy-settings")
 async def api_agy_settings(session_id: str):
-    if is_agent():
-        raise HTTPException(403, "Use the Session metadata view for AGY settings.")
     s = _summary_session_get(session_id)
     if s is None or s.adapter != "agy":
         raise HTTPException(404, "AGY Session not found.")
@@ -14910,8 +14899,6 @@ async def api_agy_settings(session_id: str):
 
 @app.post("/api/sessions/{session_id}/agy-settings")
 async def api_update_agy_settings(session_id: str, data: dict):
-    if is_agent():
-        raise HTTPException(403, "AGY settings are available to the Pan user.")
     if data.get("action") not in ("open", "set", "cancel"):
         raise HTTPException(422, "Unsupported AGY settings action.")
     return await worker.agy_settings_command(session_id, data)

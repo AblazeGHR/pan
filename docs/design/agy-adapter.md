@@ -131,8 +131,10 @@ Model / Mode 字段，Effort 作为每个 Pan Session 的设置保存。目录�
   HTTP/WS 创建、导入和模板保存通过既有线程边界查目录，离线 PATCH 的校验只用本次取得的
   快照。目录刷新和会话保存分别保留自己的锁与所有权。
 - Pan 自动化用 `session_get(view="metadata")` 读取配置和 `runtimeSettings`，
-  `model_catalog` 投影已有目录快照，不启动 CLI。受原权限限制的调用方可保存离线 Model
-  或 Effort，在线修改仍带版本。AGY 没有发布的档位不可选。
+  `model_catalog` 投影已有目录快照，不启动 CLI。AGY 与 Codex 等其它 adapter 使用同一套
+  Pan 调用方权限与设置机制，不再设置 AGY 专属的 `is_agent()` 或 `confirmMode` 限制
+  （包括 `permissionMode` / `bypass` 创建与修改、分支、审批及 `agy-settings` 端点）。
+  AGY 没有发布的档位不可选。
 
 ### 缺陷与防回归
 

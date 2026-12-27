@@ -626,16 +626,18 @@ def test_standard_session_settings_use_live_ownership_and_provider_receipts(runt
     assert runtime.request("PATCH", path, json=selection(first, effort="balanced"))["outcome"] == "rejected"
     current = selected["runtimeSettings"]
     assert runtime.request("PATCH", path, json=selection(current, effort="balanced"))["outcome"] == "rejected"
-    assert runtime.request("PATCH", path, json=selection(current, permissionMode="plan"))["error"]
-    assert methods(runtime) == ["initialize", "session/new", "session/set_config_option"]
+    mode_changed = runtime.request("PATCH", path, json=selection(current, permissionMode="plan"))
+    assert (mode_changed["outcome"], mode_changed["permissionMode"]) == ("confirmed", "plan")
+    assert methods(runtime) == ["initialize", "session/new", "session/set_config_option", "session/set_config_option"]
+    current = mode_changed["runtimeSettings"]
     changed = runtime.request("PATCH", path, json=selection(current, effort="max"))
     assert changed["effort"] == "max"
     latest = runtime.request("GET", path + "?view=metadata")
     assert latest["model"] == "fixture-large"
     assert latest["effort"] == "max"
-    assert latest["permissionMode"] == "default"
+    assert latest["permissionMode"] == "plan"
     assert [e["params"]["value"] for e in runtime.calls() if e.get("method") == "session/set_config_option"] == [
-        "fixture-large", "max",
+        "fixture-large", "plan", "max",
     ]
 
 
@@ -671,8 +673,14 @@ def test_agy_standard_mcp_settings_read_apply_and_approval_boundary(runtime):
             assert initial["runtimeSettings"]["status"] == "unopened"
             saved = await call("session_update", {"session_id": sid, "model": "fixture-small", "effort": "balanced"})
             assert saved["model"] == "fixture-small" and saved["effort"] == "balanced"
-            denied = await call("session_update", {"session_id": sid, "permission_mode": "plan"})
-            assert "confirmation" in denied["error"]
+            mode_saved = await call("session_update", {"session_id": sid, "permission_mode": "plan"})
+            assert mode_saved["permissionMode"] == "plan"
+            bypass_saved = await call("session_update", {"session_id": sid, "permission_mode": "bypass"})
+            assert bypass_saved["permissionMode"] == "bypass"
+            created_bypass = await call("session_create", {
+                "name": "mcp-agy-bypass", "adapter": "agy", "permission_mode": "bypass", "plugin_bindings": [],
+            })
+            assert created_bypass["permissionMode"] == "bypass"
             assert methods(runtime) == []
             assert (await asyncio.to_thread(config_command, runtime, private_path, "open"))["outcome"] == "confirmed"
             snapshot = (await call("session_get", metadata))["runtimeSettings"]
@@ -680,15 +688,28 @@ def test_agy_standard_mcp_settings_read_apply_and_approval_boundary(runtime):
             assert catalog["runtimeSettings"] == snapshot
             version = {key: snapshot[key] for key in ("workerId", "generation", "connectionId", "revision")}
             change = {"session_id": sid, "runtime_settings": {**version, "requestId": uuid4().hex}}
-            denied = await call("session_update", {**change, "permission_mode": "plan"})
-            assert "confirmation" in denied["error"]
             changed = await call("session_update", {**change, "model": "fixture-large"})
             assert changed["outcome"] == "confirmed" and changed["effort"] == "deep"
             assert (await call("session_get", metadata))["model"] == "fixture-large"
             assert (await call("session_update", {**change, "effort": "balanced"}))["outcome"] == "rejected"
+            # Switch off bypass via ordinary PATCH (requires Worker restart), then change mode live.
+            cleared = await call("session_update", {"session_id": sid, "permission_mode": "default"})
+            assert cleared["permissionMode"] == "default"
+            await asyncio.to_thread(wait_for, lambda: not runtime.request("GET", private_path).get("bypassPermissions"))
+            assert (await asyncio.to_thread(config_command, runtime, private_path, "open"))["outcome"] == "confirmed"
+            fresh = (await call("session_get", metadata))["runtimeSettings"]
+            fresh_version = {key: fresh[key] for key in ("workerId", "generation", "connectionId", "revision")}
+            live_mode = await call("session_update", {
+                "session_id": sid, "permission_mode": "plan",
+                "runtime_settings": {**fresh_version, "requestId": uuid4().hex},
+            })
+            assert live_mode["outcome"] == "confirmed" and live_mode["permissionMode"] == "plan"
 
     asyncio.run(exercise())
-    assert methods(runtime) == ["initialize", "session/new", "session/set_config_option", "session/set_config_option"]
+    assert methods(runtime) == [
+        "initialize", "session/new", "session/set_config_option", "session/set_config_option",
+        "initialize", "session/load", "session/set_config_option",
+    ]
 
 
 def test_agy_live_config_auth_new_load_and_stale_selection(runtime):
@@ -1276,7 +1297,7 @@ def test_agy_preview_selection_takes_precedence_over_saved_value(
     identity = {key: preview[key] for key in ("workerId", "generation", "connectionId", "revision")}
     receipt = runtime.request("PATCH", session, json={
         field: value,
-        "runtimeSettings": {**identity, "requestId": uuid4().hex, "confirmMode": True},
+        "runtimeSettings": {**identity, "requestId": uuid4().hex},
     })
     assert receipt.get("outcome") == "confirmed", receipt
     assert option_snapshot(runtime, path)["model"][0] == effective[0]

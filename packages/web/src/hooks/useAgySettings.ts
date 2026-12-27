@@ -124,7 +124,6 @@ export function useAgySettings(sessionId?: string) {
           runtimeSettings: {
             requestId, workerId: snapshot?.workerId, generation: snapshot?.generation,
             connectionId: snapshot?.connectionId, revision: snapshot?.revision,
-            confirmMode: selection.key === 'permissionMode',
           },
           })
         : await actionRequest<Receipt>(path, 'POST', { action: 'open', requestId });

@@ -10380,18 +10380,14 @@ async def _send_control_message_unlocked(worker_id: str, control: dict, *, drain
     }:
         return "Unsupported worker control"
 
-    if w.adapter.name == "agy" and control["type"] in {"elicitation_response", "permission_response"}:
-        from .agent_control import is_agent
-        if is_agent():
-            return "AGY approvals and choices require the Pan user"
-        if control["type"] == "elicitation_response":
-            from .adapters.agy.elicitation import valid_response
-            token = control.get("request_id")
-            pending = w.pending_interactions.get(f"request:{token}") if isinstance(token, str) else None
-            if (w.status != "running" or w._terminal_handled
-                    or not pending or pending.get("type") != "agy.elicitation"
-                    or not valid_response(pending["params"]["requestedSchema"], control.get("action"), control.get("content"))):
-                return "AGY form is no longer pending or the response is invalid"
+    if w.adapter.name == "agy" and control["type"] == "elicitation_response":
+        from .adapters.agy.elicitation import valid_response
+        token = control.get("request_id")
+        pending = w.pending_interactions.get(f"request:{token}") if isinstance(token, str) else None
+        if (w.status != "running" or w._terminal_handled
+                or not pending or pending.get("type") != "agy.elicitation"
+                or not valid_response(pending["params"]["requestedSchema"], control.get("action"), control.get("content"))):
+            return "AGY form is no longer pending or the response is invalid"
 
     # Claude Code invokes the permission prompt through MCP, so its response
     # resolves the waiting HTTP/MCP future rather than being written to stdin.
