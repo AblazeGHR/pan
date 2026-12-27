@@ -679,6 +679,7 @@ describe('useWebSocket worker.result wiring', () => {
   });
 
   it('rebuilds additive live output once when a delta overtakes the initial snapshot', () => {
+    useSessionStore.setState({ sessions: [mk('A', 'A', { history: [], historyTotal: 0 })] });
     apiMock.fetchSessions.mockImplementation(() => new Promise(() => {}));
     apiMock.fetchSessionHistory.mockImplementation(() => new Promise(() => {}));
     renderHook(() => useWebSocket());
@@ -689,7 +690,7 @@ describe('useWebSocket worker.result wiring', () => {
     });
     const snapshot = {
       type: 'resync.snapshot', serverEpoch: 'boot', eventSeq: 3,
-      workers: [{ ...scope, status: 'running' }],
+      workers: [{ ...scope, status: 'running', executionHistoryStart: 12 }],
       liveOutput: { A: [frame('prefix ', 1), frame('seen', 2)] },
     };
     act(() => wsMock.trigger('worker.stream', frame('seen', 2)));
@@ -698,6 +699,12 @@ describe('useWebSocket worker.result wiring', () => {
     act(() => wsMock.trigger('worker.stream', frame(' once', 4)));
     expect(useSessionStore.getState().liveStreamBuffers.A?.messages.map(row => row.content))
       .toEqual(['prefix seen once']);
+    act(() => useSessionStore.getState().applyHistoryPage('A', {
+      history: [msg('assistant', 'older answer'), msg('user', 'active prompt')],
+      start: 11, total: 13, hasMore: true, historyEpoch: 'history', historyRevision: 1,
+    }));
+    expect(useSessionStore.getState().currentMessages.map(row => row.content))
+      .toEqual(['older answer', 'active prompt', 'prefix seen once']);
     act(() => wsMock.trigger('resync.snapshot', {
       ...snapshot, eventSeq: 5,
       liveOutput: { A: [{ ...frame('old worker', 1), generation: 0 }] },

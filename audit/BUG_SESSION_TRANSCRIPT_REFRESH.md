@@ -284,9 +284,12 @@ processTreeEnded=true、notificationState=delivered。runner v4 在基线阶段�
 `page.reload()` 后，等待登录态、Session 选择及新 WebSocket 快照；保持 provider
 闸门关闭，要求聊天正文节点和 store 两者恢复。冻结版两者均未恢复。诊断日志与截图
 入口为 `.workflow/practical-delta-recovery-latency-20261227/baseline-silent-owned/runtime`。
-首版令 store 与正文恢复，随后冷历史载入时有 236 个正文节点缺失采样，store 未丢；
-这是虚拟窗口定位的另一段故障。保留原检查，补上冷历史首次到达时只对仍在跟随尾部的
-读者完成初次定位，用户自己的滚动和导航仍拥有优先权。
+首版能恢复 store 和正文，随后冷历史载入时正文节点仍可能消失。附加几何探针显示，
+丢失时浏览器已在底部，store 保有正文；尝试强制初始滚动依然未修复。实际是冷端没有
+历史窗口时回退到 offset 0，迟到的持久页从较高 offset 开始，恢复行被排在已加载
+历史之前。快照现在附带 Worker 已记录的本轮历史起点，只给本轮恢复行确定顺序。
+同一冷启动时序中，旧页、工具输出与终态交错后正文缺失采样降到 0。原浏览器断言和
+阅读定位保持原样。
 
 恢复使用活跃 Worker 内存中的有界展示事件，绑定服务器 epoch、Worker 世代和执行
 序号。客户端在快照边界一次重建，随后继续应用新事件；同连接收到更新的事件后不以

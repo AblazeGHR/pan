@@ -1210,15 +1210,8 @@ export const ChatMessages = forwardRef<ChatMessagesHandle, ChatMessagesProps>(fu
   // virtualizer measures the real heights (totalSize changes) — we scroll only
   // when the container is truly at the bottom, except for that initial history
   // render.
-  const coldHistorySessionRef = useRef<string | null>(null);
   useEffect(() => {
     if (sessionSwitchWaitingForSettingsRef.current) return;
-    // A restored live block can mount the scroll container before the cold
-    // history page arrives. Its first positioning must not consume the
-    // initial pin for that page, which may prepend hundreds of rows.
-    const coldHistoryArrived = !initialLoading && currentSessionId !== null
-      && coldHistorySessionRef.current === currentSessionId;
-    coldHistorySessionRef.current = initialLoading ? currentSessionId : null;
     const el = parentRef.current;
     markLayoutChange();
     const previous = lastScrollMetricsRef.current;
@@ -1237,7 +1230,6 @@ export const ChatMessages = forwardRef<ChatMessagesHandle, ChatMessagesProps>(fu
       shouldFollowBottomRef.current &&
       (
         initialScrollPendingRef.current ||
-        (coldHistoryArrived && !userScrollStateRef.current.active) ||
         nearBottom ||
         grewWhilePinned ||
         (layoutDrivenUpdate && !userScrollStateRef.current.active)
@@ -1249,7 +1241,7 @@ export const ChatMessages = forwardRef<ChatMessagesHandle, ChatMessagesProps>(fu
     }
     setIsNearBottom(followedBottom || nearBottom || grewWhilePinned);
     captureScrollMetrics();
-  }, [currentMessages, currentSessionId, initialLoading, totalSize, captureScrollMetrics, isNearBottomPosition, markLayoutChange, scrollToBottom, settingsLoaded]);
+  }, [currentMessages, totalSize, captureScrollMetrics, isNearBottomPosition, markLayoutChange, scrollToBottom, settingsLoaded]);
 
   // Coming back from another route: put the remembered row back under the
   // reader's eyes before the first paint, then hand the anchor to the shared

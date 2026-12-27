@@ -1658,6 +1658,11 @@ function restoreLiveOutput(sessionId: string, frames: StreamEvent[], snapshot: S
   const store = useSessionStore.getState();
   const latest = frames[frames.length - 1]!;
   const scope = liveEventScope(latest.event!, latest);
+  if (typeof worker.executionHistoryStart === 'number'
+      && Number.isSafeInteger(worker.executionHistoryStart)
+      && worker.executionHistoryStart >= 0) {
+    scope.restoredHistoryStart = worker.executionHistoryStart;
+  }
   if (!store.canApplyLiveStream(sessionId, scope)) return;
   clearNativeTurnAliases(sessionId);
   let messages: Message[] = [];

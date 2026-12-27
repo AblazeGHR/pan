@@ -2196,6 +2196,8 @@ def _resync_snapshot(
             "taskId": getattr(runtime, "_current_task_id", None),
             "taskSeq": getattr(runtime, "_current_seq", None),
             "executionSeq": getattr(runtime, "_execution_seq", 0) or None,
+            **({"executionHistoryStart": runtime._execution_history_start}
+               if include_live_output else {}),
         })
 
     return {

@@ -99,6 +99,15 @@ async function transcriptRefresh(id) {
       const text = [...document.querySelectorAll('.message-row-assistant .msg.assistant')]
         .map(node => node.textContent).join('\n');
       const point = { source, time: performance.now(), selected: Boolean(s.currentSessionId),
+        initialLoading: s.initialLoading,
+        transcriptLength: s.currentMessages.length,
+        prefixIndex: s.currentMessages.findIndex(m => m.role === 'assistant' && m.content.startsWith('REFRESH visible prefix')),
+        viewport: (() => {
+          const row = document.querySelector('[data-scroll-anchor-key]');
+          const scroller = row?.parentElement?.parentElement;
+          return scroller ? { top: scroller.scrollTop, height: scroller.scrollHeight,
+            client: scroller.clientHeight, firstIndex: row.getAttribute('data-index') } : null;
+        })(),
         rows: messages.map(m => ({ role: m.role, id: m.nativeItemId, content: m.content })),
         serverEpoch: s.serverEpoch,
         buffer: s.currentSessionId && (() => { const b = s.liveStreamBuffers[s.currentSessionId];

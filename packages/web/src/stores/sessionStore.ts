@@ -725,6 +725,8 @@ export interface LiveStreamMeta {
   /** Item identity of a completed assistant envelope, scoped to this task. */
   finalItemId?: string;
   streamText?: string;
+  /** Canonical offset before this execution handed its prompt to the Worker. */
+  restoredHistoryStart?: number;
 }
 
 interface TerminalWatermark extends LiveStreamMeta {
@@ -3523,11 +3525,20 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         base = deferRetiredProjection(base, previous);
         if (previous.messages.length) queueMicrotask(() => { void get().recoverSessionHistory(sessionId); });
       }
+      const restoredStart = meta.restoredHistoryStart;
+      // A cold client may know about a live turn before it has loaded any
+      // history. Keeping its fallback offset of zero puts recovered rows
+      // above the first loaded page when that page starts at a later offset.
+      // A recovery cut may relocate this run, never an unrelated pending run.
+      const canPlaceRecoveredRun = restoredStart !== undefined
+        && base.runtime.every(row => runtimeKeyOf(row)?.startsWith(`slot:${taskKey}:`));
+      if (canPlaceRecoveredRun) base = { ...base, anchorOffset: restoredStart };
       const buffer: LiveStreamBuffer = {
         ...meta,
         finalItemId: meta.finalItemId ?? (!replacing ? previous?.finalItemId : undefined),
         taskKey,
-        historyStartOffset: replacing ? Math.max(base.window.total, base.anchorOffset)
+        historyStartOffset: canPlaceRecoveredRun ? restoredStart
+          : replacing ? Math.max(base.window.total, base.anchorOffset)
           : previous?.historyStartOffset ?? base.anchorOffset,
         summaryBaseTotal: (!replacing ? previous?.summaryBaseTotal : undefined)
           ?? Math.max(session?.historyTotal ?? 0, base.window.total, base.anchorOffset),
